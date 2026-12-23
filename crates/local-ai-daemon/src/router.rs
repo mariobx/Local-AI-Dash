@@ -157,6 +157,35 @@ fn invalid_json_response(message: impl Into<String>) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
+fn resolve_remote_node<'a>(
+    remote_nodes: &'a [local_ai_core::RemoteNode],
+    asked_model: &'a str,
+) -> Option<(&'a local_ai_core::RemoteNode, &'a str)> {
+    let (prefix, rest) = asked_model.split_once('/')?;
+    let prefix = prefix.trim();
+    let rest = rest.trim();
+    if prefix.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let node = remote_nodes
+        .iter()
+        .find(|n| !n.url.is_empty() && n.name.eq_ignore_ascii_case(prefix))?;
+    Some((node, rest))
+}
+
+enum ProxyTarget {
+    Local {
+        backend: BackendKind,
+        target_model: String,
+        base_url: String,
+    },
+    Remote {
+        node_name: String,
+        target_model: String,
+        base_url: String,
+    },
+}
+
 async fn proxy_openai_request(
     state: Arc<DaemonState>,
     path: &str,
@@ -179,39 +208,75 @@ async fn proxy_openai_request(
         .unwrap_or("")
         .to_string();
 
-    let probe = state.prober.probe_all(&state.config, false).await;
-    let decision = state
-        .registry
-        .resolve_route(&asked_model, is_image_req, &probe.probes);
+    let target = if let Some((node, stripped_model)) =
+        resolve_remote_node(&state.config.remote_nodes, &asked_model)
+    {
+        ProxyTarget::Remote {
+            node_name: node.name.clone(),
+            target_model: stripped_model.to_string(),
+            base_url: node.url.trim_end_matches('/').to_string(),
+        }
+    } else {
+        let probe = state.prober.probe_all(&state.config, false).await;
+        let decision = state
+            .registry
+            .resolve_route(&asked_model, is_image_req, &probe.probes);
 
-    let (backend, target_model, backend_online) = match decision {
-        RouteDecision::NotFound { requested } => {
+        let (backend, target_model, backend_online) = match decision {
+            RouteDecision::NotFound { requested } => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(OpenAiErrorResponse::model_not_found(&requested)),
+                )
+                    .into_response();
+            }
+            RouteDecision::Matched {
+                backend,
+                target_model,
+                backend_online,
+                ..
+            } => (backend, target_model, backend_online),
+        };
+
+        let base_url = backend_base_url(&state.config, backend)
+            .trim_end_matches('/')
+            .to_string();
+        if !backend_online {
             return (
-                StatusCode::NOT_FOUND,
-                Json(OpenAiErrorResponse::model_not_found(&requested)),
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(OpenAiErrorResponse::backend_unavailable(
+                    backend,
+                    &base_url,
+                    "backend is offline",
+                )),
             )
                 .into_response();
         }
-        RouteDecision::Matched {
+        ProxyTarget::Local {
             backend,
             target_model,
-            backend_online,
-            ..
-        } => (backend, target_model, backend_online),
+            base_url,
+        }
     };
 
-    let base_url = backend_base_url(&state.config, backend).trim_end_matches('/');
-    if !backend_online {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(OpenAiErrorResponse::backend_unavailable(
-                backend,
-                base_url,
-                "backend is offline",
-            )),
-        )
-            .into_response();
-    }
+    let (target_model, base_url, provider_label, local_target) = match target {
+        ProxyTarget::Local {
+            backend,
+            target_model,
+            base_url,
+        } => {
+            let label = backend.to_string();
+            (target_model, base_url, label, Some(backend))
+        }
+        ProxyTarget::Remote {
+            node_name,
+            target_model,
+            base_url,
+        } => {
+            let label = format!("remote:{node_name}");
+            (target_model, base_url, label, None)
+        }
+    };
 
     obj.insert("model".to_string(), Value::String(target_model.clone()));
     let rewritten_body = match serde_json::to_vec(&payload) {
@@ -234,7 +299,7 @@ async fn proxy_openai_request(
     }
     req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
 
-    if backend == BackendKind::Unsloth
+    if local_target == Some(BackendKind::Unsloth)
         && let Some(api_key) = state.config.resolve_unsloth_api_key()
         && !api_key.is_empty()
     {
@@ -242,31 +307,36 @@ async fn proxy_openai_request(
     }
 
     debug!(
-        backend = %backend,
+        provider = %provider_label,
         model = %target_model,
         path = %path,
         "proxying OpenAI-compatible request"
     );
 
-    // Hold wake lock and active request guard for the entire request + streaming lifetime.
+    // Hold wake lock (and active request guard for local backends) for the entire request + streaming lifetime.
     let wake_guard = state.wake_lock.acquire_inference().await;
-    let active_guard = state.enter_request(backend, &target_model);
+    let active_guard = local_target.map(|backend| state.enter_request(backend, &target_model));
+    let local_metrics = local_target.map(|backend| (backend, target_model.clone()));
 
     let mut tracer = if matches!(path, "/v1/chat/completions" | "/v1/completions") {
-        state.config.otlp_traces_endpoint.as_ref().and_then(|endpoint| {
-            payload.as_object().map(|map| {
-                LlmTraceCollector::new(
-                    endpoint.clone(),
-                    state.config.otlp_project_name.clone(),
-                    state.client.clone(),
-                    path,
-                    &asked_model,
-                    &target_model,
-                    backend,
-                    map,
-                )
+        state
+            .config
+            .otlp_traces_endpoint
+            .as_ref()
+            .and_then(|endpoint| {
+                payload.as_object().map(|map| {
+                    LlmTraceCollector::new(
+                        endpoint.clone(),
+                        state.config.otlp_project_name.clone(),
+                        state.client.clone(),
+                        path,
+                        &asked_model,
+                        &target_model,
+                        provider_label.clone(),
+                        map,
+                    )
+                })
             })
-        })
     } else {
         None
     };
@@ -285,14 +355,34 @@ async fn proxy_openai_request(
                 t.record_error(Some(StatusCode::BAD_GATEWAY.as_u16()), &reason);
                 t.finish();
             }
-            warn!(backend = %backend, model = %target_model, reason = %reason, "upstream proxy error");
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(OpenAiErrorResponse::backend_unavailable(
-                    backend, base_url, &reason,
-                )),
-            )
-                .into_response();
+            warn!(provider = %provider_label, model = %target_model, reason = %reason, "upstream proxy error");
+            return if let Some(backend) = local_target {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(OpenAiErrorResponse::backend_unavailable(
+                        backend, &base_url, &reason,
+                    )),
+                )
+                    .into_response()
+            } else {
+                let node_name = provider_label
+                    .strip_prefix("remote:")
+                    .unwrap_or(&provider_label);
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(OpenAiErrorResponse {
+                        error: OpenAiErrorBody {
+                            message: format!(
+                                "Remote node '{node_name}' at {base_url} is unavailable: {reason}"
+                            ),
+                            error_type: "api_error".to_string(),
+                            param: None,
+                            code: Some("remote_node_unavailable".to_string()),
+                        },
+                    }),
+                )
+                    .into_response()
+            };
         }
     };
 
@@ -313,7 +403,7 @@ async fn proxy_openai_request(
         }
         resp_headers.append(name.clone(), value.clone());
     }
-    if let Ok(val) = HeaderValue::from_str(&backend.to_string()) {
+    if let Ok(val) = HeaderValue::from_str(&provider_label) {
         resp_headers.insert(HeaderName::from_static("x-local-ai-backend"), val);
     }
 
@@ -321,8 +411,7 @@ async fn proxy_openai_request(
     let stream_state = PassThroughState {
         inner: upstream_stream,
         state: Arc::clone(&state),
-        backend,
-        model: target_model,
+        local_metrics,
         is_sse,
         line_buf: Vec::new(),
         tracer,
@@ -338,8 +427,7 @@ async fn proxy_openai_request(
                         &mut st.line_buf,
                         &chunk,
                         &st.state,
-                        st.backend,
-                        &st.model,
+                        st.local_metrics.as_ref(),
                         st.tracer.as_mut(),
                     );
                 } else if let Some(ref mut t) = st.tracer {
@@ -360,8 +448,7 @@ async fn proxy_openai_request(
                     process_sse_line(
                         &st.line_buf,
                         &st.state,
-                        st.backend,
-                        &st.model,
+                        st.local_metrics.as_ref(),
                         st.tracer.as_mut(),
                     );
                     st.line_buf.clear();
@@ -383,26 +470,24 @@ async fn proxy_openai_request(
 struct PassThroughState<S> {
     inner: S,
     state: Arc<DaemonState>,
-    backend: BackendKind,
-    model: String,
+    local_metrics: Option<(BackendKind, String)>,
     is_sse: bool,
     line_buf: Vec<u8>,
     tracer: Option<LlmTraceCollector>,
     _wake_guard: InferenceGuard,
-    _active_guard: ActiveRequestGuard,
+    _active_guard: Option<ActiveRequestGuard>,
 }
 
 fn tap_sse_chunk(
     line_buf: &mut Vec<u8>,
     chunk: &[u8],
     state: &DaemonState,
-    backend: BackendKind,
-    model: &str,
+    local_metrics: Option<&(BackendKind, String)>,
     mut tracer: Option<&mut LlmTraceCollector>,
 ) {
     for &b in chunk {
         if b == b'\n' {
-            process_sse_line(line_buf, state, backend, model, tracer.as_deref_mut());
+            process_sse_line(line_buf, state, local_metrics, tracer.as_deref_mut());
             line_buf.clear();
         } else if b != b'\r' && line_buf.len() < MAX_SSE_LINE_BYTES {
             line_buf.push(b);
@@ -430,8 +515,7 @@ fn extract_sse_token(json: &Value) -> Option<&str> {
 fn process_sse_line(
     line_bytes: &[u8],
     state: &DaemonState,
-    backend: BackendKind,
-    model: &str,
+    local_metrics: Option<&(BackendKind, String)>,
     tracer: Option<&mut LlmTraceCollector>,
 ) {
     let Ok(line) = std::str::from_utf8(line_bytes) else {
@@ -446,7 +530,9 @@ fn process_sse_line(
         return;
     }
     if data == "[DONE]" {
-        state.record_token_peek(backend, model, "", true);
+        if let Some((backend, model)) = local_metrics {
+            state.record_token_peek(*backend, model, "", true);
+        }
         return;
     }
     let Ok(json) = serde_json::from_str::<Value>(data) else {
@@ -455,8 +541,10 @@ fn process_sse_line(
     if let Some(t) = tracer {
         t.record_sse_json(&json);
     }
-    if let Some(tok) = extract_sse_token(&json) {
-        state.record_token_peek(backend, model, tok, false);
+    if let Some((backend, model)) = local_metrics
+        && let Some(tok) = extract_sse_token(&json)
+    {
+        state.record_token_peek(*backend, model, tok, false);
     }
 }
 
@@ -520,5 +608,30 @@ mod tests {
             }]
         });
         assert_eq!(extract_sse_token(&j), None);
+    }
+
+    #[test]
+    fn resolve_remote_node_matches_case_insensitively_and_rejects_invalid() {
+        let nodes = vec![
+            local_ai_core::RemoteNode {
+                name: "RemoteBox".to_string(),
+                url: "http://100.64.0.99:11435".to_string(),
+            },
+            local_ai_core::RemoteNode {
+                name: "EmptyUrl".to_string(),
+                url: String::new(),
+            },
+        ];
+
+        let (node, model) =
+            resolve_remote_node(&nodes, "remotebox/qwen4-35b-a3b-ultra").expect("match");
+        assert_eq!(node.name, "RemoteBox");
+        assert_eq!(model, "qwen4-35b-a3b-ultra");
+
+        assert!(resolve_remote_node(&nodes, "unknown/model").is_none());
+        assert!(resolve_remote_node(&nodes, "remotebox/").is_none());
+        assert!(resolve_remote_node(&nodes, "remotebox/   ").is_none());
+        assert!(resolve_remote_node(&nodes, "emptyurl/model").is_none());
+        assert!(resolve_remote_node(&nodes, "qwen4").is_none());
     }
 }

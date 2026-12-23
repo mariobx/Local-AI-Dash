@@ -928,3 +928,124 @@ async fn llama_server_router_mode_and_models_dir_discovery() {
         .expect("json");
     assert!(unload_resp.ok);
 }
+
+#[tokio::test]
+async fn remote_node_prefix_routes_and_emits_otlp_protobuf() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let env_file = dir.path().join(".env");
+    fs::write(&env_file, "").expect("write env");
+
+    let seen_model = Arc::new(Mutex::new(None::<String>));
+    let seen_model_srv = Arc::clone(&seen_model);
+    let mock_remote = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let seen_model_srv = Arc::clone(&seen_model_srv);
+            async move {
+                let model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                *seen_model_srv.lock().expect("lock") = Some(model.clone());
+                Json(json!({
+                    "id": "chatcmpl-remote",
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "REMOTE_PROXY_OK"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+                }))
+            }
+        }),
+    );
+    let (mock_remote_url, _r_h) = spawn_axum(mock_remote).await;
+
+    let otlp_seen = Arc::new(Mutex::new(None::<(String, usize)>));
+    let otlp_notify = Arc::new(Notify::new());
+    let otlp_seen_srv = Arc::clone(&otlp_seen);
+    let otlp_notify_srv = Arc::clone(&otlp_notify);
+    let mock_otlp = Router::new().route(
+        "/v1/traces",
+        post(move |headers: HeaderMap, body: bytes::Bytes| {
+            let otlp_seen_srv = Arc::clone(&otlp_seen_srv);
+            let otlp_notify_srv = Arc::clone(&otlp_notify_srv);
+            async move {
+                let ct = headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                *otlp_seen_srv.lock().expect("lock") = Some((ct, body.len()));
+                otlp_notify_srv.notify_one();
+                StatusCode::OK
+            }
+        }),
+    );
+    let (mock_otlp_url, _o_h) = spawn_axum(mock_otlp).await;
+
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        models_dir: None,
+        hermes_env_path: env_file,
+        wake_lock: Some(WakeLockMode::Off),
+        otlp_traces_endpoint: Some(format!("{mock_otlp_url}/v1/traces")),
+        otlp_project_name: "test-project".to_string(),
+        remote_nodes: vec![local_ai_core::RemoteNode {
+            name: "RemoteBox".to_string(),
+            url: mock_remote_url,
+        }],
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "remotebox/test-35b",
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-local-ai-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("remote:RemoteBox")
+    );
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "REMOTE_PROXY_OK"
+    );
+    assert_eq!(
+        seen_model.lock().expect("lock").as_deref(),
+        Some("test-35b")
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), otlp_notify.notified())
+        .await
+        .expect("OTLP trace should arrive within 2s");
+    let (ct, len) = otlp_seen
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("otlp payload");
+    assert_eq!(ct, "application/x-protobuf");
+    assert!(len > 0);
+}

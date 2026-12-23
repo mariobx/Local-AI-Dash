@@ -6,7 +6,6 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use local_ai_core::BackendKind;
 use serde_json::{Map, Value};
 use tracing::debug;
 
@@ -226,7 +225,7 @@ pub struct LlmTraceCollector {
     span_name: &'static str,
     asked_model: String,
     target_model: String,
-    backend: BackendKind,
+    provider: String,
     start_time_unix_nano: u64,
     invocation_params: Option<String>,
     input_messages: Vec<CapturedMessage>,
@@ -252,7 +251,7 @@ impl LlmTraceCollector {
         path: &str,
         asked_model: &str,
         target_model: &str,
-        backend: BackendKind,
+        provider: impl Into<String>,
         payload: &Map<String, Value>,
     ) -> Self {
         let span_name = if path == "/v1/completions" {
@@ -330,7 +329,7 @@ impl LlmTraceCollector {
             span_name,
             asked_model: asked_model.to_string(),
             target_model: target_model.to_string(),
-            backend,
+            provider: provider.into(),
             start_time_unix_nano: now_unix_nanos(),
             invocation_params,
             input_messages,
@@ -508,9 +507,9 @@ impl LlmTraceCollector {
         let mut attrs = vec![
             SpanAttr::string("openinference.span.kind", "LLM"),
             SpanAttr::string("llm.model_name", self.target_model.clone()),
-            SpanAttr::string("llm.provider", self.backend.to_string()),
+            SpanAttr::string("llm.provider", self.provider.clone()),
             SpanAttr::string("local_ai.asked_model", self.asked_model.clone()),
-            SpanAttr::string("local_ai.backend", self.backend.to_string()),
+            SpanAttr::string("local_ai.backend", self.provider.clone()),
         ];
 
         if let Some(code) = self.status_code {
@@ -972,7 +971,7 @@ mod tests {
             "/v1/chat/completions",
             "gemma-4-12B-agentic-v2",
             "gemma-4-12B-agentic-v2",
-            BackendKind::LlamaServer,
+            "llama-server",
             payload.as_object().unwrap(),
         );
         collector.set_status(200);
@@ -1046,7 +1045,7 @@ mod tests {
             "/v1/chat/completions",
             "test-model",
             "test-model",
-            BackendKind::Ollama,
+            "ollama",
             payload.as_object().unwrap(),
         );
         collector.set_status(200);
