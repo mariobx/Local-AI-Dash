@@ -66,6 +66,7 @@ wake_lock = "on-inference"
 
 [backends]
 unsloth_url = "http://127.0.0.1:8888"
+llama_server_url = "http://127.0.0.1:8080"
 strata_url = "http://127.0.0.1:11436"
 ollama_url = "http://127.0.0.1:11434"
 
@@ -93,6 +94,7 @@ url = "http://100.64.0.10:11435"
 | `LOCAL_AI_HOST` | Bind host for the HTTP server. | `0.0.0.0` |
 | `LOCAL_AI_PORT` | Bind port, valid range `1` to `65535`. | `11435` |
 | `UNSLOTH_URL` | Base URL for the Unsloth Studio backend. | `http://127.0.0.1:8888` |
+| `LLAMA_SERVER_URL` | Base URL for the llama.cpp `llama-server` backend. | `http://127.0.0.1:8080` |
 | `STRATA_URL` | Base URL for the Strata backend. | `http://127.0.0.1:11436` |
 | `OLLAMA_URL` | Base URL for the Ollama backend. | `http://127.0.0.1:11434` |
 | `MODELS_DIR` | Directory scanned for local model folders. | Unset |

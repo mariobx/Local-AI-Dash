@@ -325,6 +325,7 @@ fn build_test_daemon(
         port: 0,
         backends: BackendConfig {
             unsloth_url,
+            llama_server_url: closed_local_url(),
             strata_url,
             ollama_url,
         },
@@ -739,4 +740,191 @@ async fn strata_online_strips_unsloth_auth_header() {
             .all(|(_, auth)| auth.is_none()),
         "Authorization must be stripped for Strata: {auths:?}"
     );
+}
+
+#[tokio::test]
+async fn llama_server_router_mode_and_models_dir_discovery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let models_dir = dir.path().join("models");
+    let falcon_dir = models_dir.join("Falcon-H1R-7B");
+    fs::create_dir_all(&falcon_dir).expect("mkdir");
+    fs::File::create(falcon_dir.join("Falcon-H1R-7B-Q4_K_M.gguf"))
+        .expect("create gguf")
+        .set_len(51 * 1024 * 1024)
+        .expect("set_len");
+
+    let loaded_flag = Arc::new(Mutex::new(false));
+    let loaded_for_models = Arc::clone(&loaded_flag);
+    let loaded_for_load = Arc::clone(&loaded_flag);
+    let loaded_for_unload = Arc::clone(&loaded_flag);
+
+    let mock_llama = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let is_loaded = *loaded_for_models.lock().expect("lock");
+                async move {
+                    Json(json!({
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "Falcon-H1R-7B",
+                                "status": { "value": if is_loaded { "loaded" } else { "unloaded" } }
+                            }
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/models/load",
+            post(move |Json(body): Json<Value>| {
+                let flag = Arc::clone(&loaded_for_load);
+                async move {
+                    assert_eq!(body.get("model").and_then(Value::as_str), Some("Falcon-H1R-7B"));
+                    *flag.lock().expect("lock") = true;
+                    Json(json!({ "success": true }))
+                }
+            }),
+        )
+        .route(
+            "/models/unload",
+            post(move |Json(body): Json<Value>| {
+                let flag = Arc::clone(&loaded_for_unload);
+                async move {
+                    assert_eq!(body.get("model").and_then(Value::as_str), Some("Falcon-H1R-7B"));
+                    *flag.lock().expect("lock") = false;
+                    Json(json!({ "success": true }))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({
+                    "id": "chatcmpl-llama",
+                    "object": "chat.completion",
+                    "model": body.get("model").cloned().unwrap_or(json!("")),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "router-ok"}, "finish_reason": "stop"}]
+                }))
+            }),
+        );
+
+    let (llama_url, _l_h) = spawn_axum(mock_llama).await;
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: llama_url,
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        models_dir: Some(models_dir),
+        hermes_env_path: dir.path().join("missing.env"),
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // /health exposes llama-server online
+    let health: HealthResponse = client
+        .get(format!("{daemon_url}/health"))
+        .send()
+        .await
+        .expect("health")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(health.backends["llama-server"].online);
+    assert_eq!(health.backends["llama-server"].models, 1);
+
+    // /api/v1/snapshot includes auto-discovered Falcon-H1R-7B
+    let snap: DashboardSnapshot = client
+        .get(format!("{daemon_url}/api/v1/snapshot"))
+        .send()
+        .await
+        .expect("snapshot")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    let falcon = snap
+        .models
+        .iter()
+        .find(|m| m.id == "Falcon-H1R-7B")
+        .expect("Falcon-H1R-7B auto-discovered");
+    assert_eq!(falcon.backend, BackendKind::LlamaServer);
+    assert!(falcon.backend_online);
+    assert!(!falcon.loaded);
+
+    // Load model via daemon
+    let load_resp: ModelActionResponse = client
+        .post(format!("{daemon_url}/api/v1/models/load"))
+        .json(&json!({"model": "Falcon-H1R-7B", "backend": "llama-server"}))
+        .send()
+        .await
+        .expect("load")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(load_resp.ok);
+
+    // Route chat completion to llama-server
+    let chat_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .json(&json!({"model": "Falcon-H1R-7B", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .expect("chat");
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-local-ai-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("llama-server")
+    );
+
+    // Snapshot now shows loaded
+    let snap2: DashboardSnapshot = client
+        .get(format!("{daemon_url}/api/v1/snapshot"))
+        .send()
+        .await
+        .expect("snapshot2")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        snap2
+            .models
+            .iter()
+            .find(|m| m.id == "Falcon-H1R-7B")
+            .expect("falcon")
+            .loaded
+    );
+
+    // Unload model via daemon
+    let unload_resp: ModelActionResponse = client
+        .post(format!("{daemon_url}/api/v1/models/unload"))
+        .json(&json!({"model": "Falcon-H1R-7B", "backend": "llama-server"}))
+        .send()
+        .await
+        .expect("unload")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(unload_resp.ok);
 }

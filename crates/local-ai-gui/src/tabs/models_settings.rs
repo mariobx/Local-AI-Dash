@@ -546,6 +546,7 @@ fn draw_daemon_section(
 
         let backend_entries = [
             ("Unsloth Studio", "unsloth", config.backends.unsloth_url.as_str()),
+            ("llama.cpp", "llama-server", config.backends.llama_server_url.as_str()),
             ("Strata Engine", "strata", config.backends.strata_url.as_str()),
             ("Ollama", "ollama", config.backends.ollama_url.as_str()),
         ];

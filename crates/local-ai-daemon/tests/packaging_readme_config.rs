@@ -43,6 +43,7 @@ fn readme_toml_example_deserializes_into_app_config() {
     assert_eq!(cfg.hermes_env_path, PathBuf::from("/home/you/.hermes/.env"));
     assert_eq!(cfg.wake_lock, Some(WakeLockMode::OnInference));
     assert_eq!(cfg.backends.unsloth_url, "http://127.0.0.1:8888");
+    assert_eq!(cfg.backends.llama_server_url, "http://127.0.0.1:8080");
     assert_eq!(cfg.backends.strata_url, "http://127.0.0.1:11436");
     assert_eq!(cfg.backends.ollama_url, "http://127.0.0.1:11434");
     assert_eq!(

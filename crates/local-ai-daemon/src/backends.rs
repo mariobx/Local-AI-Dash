@@ -32,6 +32,7 @@ pub struct ProbeSnapshot {
     pub probes: BackendProbes,
     pub unsloth_latency_ms: f64,
     pub unsloth_meta: BTreeMap<String, ModelRuntimeMeta>,
+    pub llama_server_meta: BTreeMap<String, ModelRuntimeMeta>,
     pub strata_meta: BTreeMap<String, ModelRuntimeMeta>,
     pub ollama_meta: BTreeMap<String, ModelRuntimeMeta>,
 }
@@ -45,6 +46,14 @@ impl ProbeSnapshot {
                 online: self.probes.unsloth.online,
                 models: count_primary_models(&self.probes.unsloth.models),
                 url: Some(config.backends.unsloth_url.clone()),
+            },
+        );
+        map.insert(
+            "llama-server".to_string(),
+            BackendHealth {
+                online: self.probes.llama_server.online,
+                models: count_primary_models(&self.probes.llama_server.models),
+                url: Some(config.backends.llama_server_url.clone()),
             },
         );
         map.insert(
@@ -69,9 +78,9 @@ impl ProbeSnapshot {
     pub fn backend_meta(&self, backend: BackendKind) -> &BTreeMap<String, ModelRuntimeMeta> {
         match backend {
             BackendKind::Unsloth => &self.unsloth_meta,
+            BackendKind::LlamaServer => &self.llama_server_meta,
             BackendKind::Strata => &self.strata_meta,
             BackendKind::Ollama => &self.ollama_meta,
-            BackendKind::LlamaServer => &self.unsloth_meta,
         }
     }
 
@@ -88,13 +97,19 @@ impl ProbeSnapshot {
             .filter(|m| m.loaded)
             .map(|m| if m.vram_gb > 0.0 { m.vram_gb } else { m.size_gb })
             .sum();
+        let llama_gb: f64 = self
+            .llama_server_meta
+            .values()
+            .filter(|m| m.loaded)
+            .map(|m| if m.vram_gb > 0.0 { m.vram_gb } else { m.size_gb })
+            .sum();
         let unsloth_gb: f64 = self
             .unsloth_meta
             .values()
             .filter(|m| m.loaded)
             .map(|m| if m.vram_gb > 0.0 { m.vram_gb } else { m.size_gb })
             .sum();
-        (unsloth_gb + strata_gb + ollama_gb, strata_gb, ollama_gb)
+        (unsloth_gb + llama_gb + strata_gb + ollama_gb, strata_gb, ollama_gb)
     }
 
     pub fn build_slots(
@@ -112,6 +127,11 @@ impl ProbeSnapshot {
                 BackendKind::Unsloth,
                 &self.probes.unsloth,
                 &self.unsloth_meta,
+            ),
+            (
+                BackendKind::LlamaServer,
+                &self.probes.llama_server,
+                &self.llama_server_meta,
             ),
             (BackendKind::Strata, &self.probes.strata, &self.strata_meta),
             (BackendKind::Ollama, &self.probes.ollama, &self.ollama_meta),
@@ -265,6 +285,7 @@ fn next_backoff(current: Duration) -> Duration {
 #[derive(Debug, Default)]
 struct ProberInner {
     unsloth: BackendCacheEntry,
+    llama_server: BackendCacheEntry,
     strata: BackendCacheEntry,
     ollama: BackendCacheEntry,
 }
@@ -299,9 +320,9 @@ impl BackendProber {
         let mut inner = self.inner.lock().await;
         match backend {
             BackendKind::Unsloth => inner.unsloth.invalidate(),
+            BackendKind::LlamaServer => inner.llama_server.invalidate(),
             BackendKind::Strata => inner.strata.invalidate(),
             BackendKind::Ollama => inner.ollama.invalidate(),
-            BackendKind::LlamaServer => {}
         }
     }
 
@@ -310,12 +331,13 @@ impl BackendProber {
         ProbeSnapshot {
             probes: BackendProbes {
                 unsloth: inner.unsloth.state.clone(),
-                llama_server: BackendProbeState::default(),
+                llama_server: inner.llama_server.state.clone(),
                 strata: inner.strata.state.clone(),
                 ollama: inner.ollama.state.clone(),
             },
             unsloth_latency_ms: inner.unsloth.latency_ms,
             unsloth_meta: inner.unsloth.meta.clone(),
+            llama_server_meta: inner.llama_server.meta.clone(),
             strata_meta: inner.strata.meta.clone(),
             ollama_meta: inner.ollama.meta.clone(),
         }
@@ -323,28 +345,37 @@ impl BackendProber {
 
     pub async fn probe_all(&self, config: &AppConfig, force: bool) -> ProbeSnapshot {
         let now = Instant::now();
-        let (do_unsloth, do_strata, do_ollama) = {
+        let (do_unsloth, do_llama, do_strata, do_ollama) = {
             let inner = self.inner.lock().await;
             (
                 inner.unsloth.should_probe(now, force),
+                inner.llama_server.should_probe(now, force),
                 inner.strata.should_probe(now, force),
                 inner.ollama.should_probe(now, force),
             )
         };
 
-        if !do_unsloth && !do_strata && !do_ollama {
+        if !do_unsloth && !do_llama && !do_strata && !do_ollama {
             return self.cached_snapshot().await;
         }
 
         let unsloth_key = config.resolve_unsloth_api_key();
         let unsloth_url = config.backends.unsloth_url.clone();
+        let llama_url = config.backends.llama_server_url.clone();
         let strata_url = config.backends.strata_url.clone();
         let ollama_url = config.backends.ollama_url.clone();
 
-        let (unsloth_res, strata_res, ollama_res) = tokio::join!(
+        let (unsloth_res, llama_res, strata_res, ollama_res) = tokio::join!(
             async {
                 if do_unsloth {
                     Some(probe_openai_backend(&self.client, &unsloth_url, unsloth_key.as_ref(), true).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if do_llama {
+                    Some(probe_openai_backend(&self.client, &llama_url, None, false).await)
                 } else {
                     None
                 }
@@ -379,6 +410,17 @@ impl BackendProber {
                 }
             }
         }
+        if let Some(res) = llama_res {
+            match res {
+                Some((state, meta, latency_ms)) => {
+                    inner.llama_server.record_success(finished, state, meta, latency_ms);
+                }
+                None => {
+                    debug!("llama-server backend offline; backing off");
+                    inner.llama_server.record_offline(finished);
+                }
+            }
+        }
         if let Some(res) = strata_res {
             match res {
                 Some((state, meta, latency_ms)) => {
@@ -405,12 +447,13 @@ impl BackendProber {
         ProbeSnapshot {
             probes: BackendProbes {
                 unsloth: inner.unsloth.state.clone(),
-                llama_server: BackendProbeState::default(),
+                llama_server: inner.llama_server.state.clone(),
                 strata: inner.strata.state.clone(),
                 ollama: inner.ollama.state.clone(),
             },
             unsloth_latency_ms: inner.unsloth.latency_ms,
             unsloth_meta: inner.unsloth.meta.clone(),
+            llama_server_meta: inner.llama_server.meta.clone(),
             strata_meta: inner.strata.meta.clone(),
             ollama_meta: inner.ollama.meta.clone(),
         }
@@ -493,9 +536,20 @@ fn parse_openai_models_payload(body: &Value) -> (BackendProbeState, BTreeMap<Str
     let mut loaded_models = Vec::new();
     let mut meta = BTreeMap::new();
 
-    if let Some(arr) = body.get("data").and_then(Value::as_array) {
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .or_else(|| body.get("models").and_then(Value::as_array));
+
+    if let Some(arr) = items {
         for item in arr {
-            let Some(id) = item.get("id").and_then(Value::as_str) else {
+            let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)
+            else {
                 continue;
             };
             if id.is_empty() {
@@ -671,9 +725,9 @@ fn round_2(val: f64) -> f64 {
 pub fn backend_base_url(config: &AppConfig, backend: BackendKind) -> &str {
     match backend {
         BackendKind::Unsloth => config.backends.unsloth_url.as_str(),
+        BackendKind::LlamaServer => config.backends.llama_server_url.as_str(),
         BackendKind::Strata => config.backends.strata_url.as_str(),
         BackendKind::Ollama => config.backends.ollama_url.as_str(),
-        BackendKind::LlamaServer => config.backends.unsloth_url.as_str(),
     }
 }
 
@@ -778,10 +832,34 @@ pub async fn load_model(
                 })
             }
         }
-        BackendKind::LlamaServer => Err(ModelActionError {
-            kind: ModelActionErrorKind::Unsupported,
-            message: "llama-server is managed externally; load control is unsupported".to_string(),
-        }),
+        BackendKind::LlamaServer => {
+            let url = format!("{base}/models/load");
+            let payload = serde_json::json!({ "model": model_id });
+            let resp = client
+                .post(&url)
+                .timeout(ACTION_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_err(backend, e))?;
+            let status = resp.status();
+            if status.is_success() {
+                Ok(format!("Loaded '{model_id}' on llama-server"))
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                || status == reqwest::StatusCode::NOT_IMPLEMENTED
+            {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Unsupported,
+                    message: format!("llama-server at {base} is not in router mode (HTTP {status})"),
+                })
+            } else {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("llama-server returned HTTP {status} while loading '{model_id}'"),
+                })
+            }
+        }
     }
 }
 
@@ -873,10 +951,34 @@ pub async fn unload_model(
                 })
             }
         }
-        BackendKind::LlamaServer => Err(ModelActionError {
-            kind: ModelActionErrorKind::Unsupported,
-            message: "llama-server is managed externally; unload control is unsupported".to_string(),
-        }),
+        BackendKind::LlamaServer => {
+            let url = format!("{base}/models/unload");
+            let payload = serde_json::json!({ "model": model_id });
+            let resp = client
+                .post(&url)
+                .timeout(ACTION_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_err(backend, e))?;
+            let status = resp.status();
+            if status.is_success() {
+                Ok(format!("Unloaded '{model_id}' from llama-server"))
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                || status == reqwest::StatusCode::NOT_IMPLEMENTED
+            {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Unsupported,
+                    message: format!("llama-server at {base} is not in router mode (HTTP {status})"),
+                })
+            } else {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("llama-server returned HTTP {status} while unloading '{model_id}'"),
+                })
+            }
+        }
     }
 }
 
@@ -929,5 +1031,22 @@ mod tests {
                 .and_then(|m| m.context_length),
             Some(65536)
         );
+    }
+
+    #[test]
+    fn parse_llama_server_router_models_payload() {
+        let payload = serde_json::json!({
+            "object": "list",
+            "data": [
+                {"id": "Falcon-H1R-7B", "status": {"value": "loaded"}},
+                {"id": "molmoweb2-4B", "status": {"value": "unloaded"}}
+            ]
+        });
+        let (state, meta) = parse_openai_models_payload(&payload);
+        assert!(state.online);
+        assert_eq!(state.models, vec!["Falcon-H1R-7B", "molmoweb2-4B"]);
+        assert_eq!(state.loaded_models, vec!["Falcon-H1R-7B"]);
+        assert!(meta["Falcon-H1R-7B"].loaded);
+        assert!(!meta["molmoweb2-4B"].loaded);
     }
 }

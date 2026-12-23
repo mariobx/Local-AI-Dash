@@ -86,6 +86,7 @@ pub struct RemoteNode {
 #[serde(default)]
 pub struct BackendConfig {
     pub unsloth_url: String,
+    pub llama_server_url: String,
     pub strata_url: String,
     pub ollama_url: String,
 }
@@ -94,6 +95,7 @@ impl Default for BackendConfig {
     fn default() -> Self {
         Self {
             unsloth_url: "http://127.0.0.1:8888".to_string(),
+            llama_server_url: "http://127.0.0.1:8080".to_string(),
             strata_url: "http://127.0.0.1:11436".to_string(),
             ollama_url: "http://127.0.0.1:11434".to_string(),
         }
@@ -209,6 +211,7 @@ impl AppConfig {
     pub fn normalize(&mut self) {
         self.host = self.host.trim().to_string();
         self.backends.unsloth_url = trim_trailing_slashes(&self.backends.unsloth_url);
+        self.backends.llama_server_url = trim_trailing_slashes(&self.backends.llama_server_url);
         self.backends.strata_url = trim_trailing_slashes(&self.backends.strata_url);
         self.backends.ollama_url = trim_trailing_slashes(&self.backends.ollama_url);
         for node in &mut self.remote_nodes {
@@ -252,6 +255,9 @@ impl AppConfig {
         }
         if let Some(url) = first_nonempty_env(&get_env, "UNSLOTH_URL", None) {
             self.backends.unsloth_url = url;
+        }
+        if let Some(url) = first_nonempty_env(&get_env, "LLAMA_SERVER_URL", None) {
+            self.backends.llama_server_url = url;
         }
         if let Some(url) = first_nonempty_env(&get_env, "STRATA_URL", None) {
             self.backends.strata_url = url;
@@ -388,6 +394,7 @@ mod tests {
         assert_eq!(partial.port, 12345);
         assert_eq!(partial.host, "0.0.0.0");
         assert_eq!(partial.backends.ollama_url, "http://127.0.0.1:11434");
+        assert_eq!(partial.backends.llama_server_url, "http://127.0.0.1:8080");
     }
 
     #[test]
@@ -397,6 +404,7 @@ mod tests {
             ("LOCAL_AI_HOST", "127.0.0.1"),
             ("LOCAL_AI_PORT", "11500"),
             ("UNSLOTH_URL", "http://127.0.0.1:9999/"),
+            ("LLAMA_SERVER_URL", "http://127.0.0.1:8088/"),
             ("STRATA_URL", "http://127.0.0.1:11499/"),
             ("OLLAMA_URL", "http://127.0.0.1:11439/"),
             ("MODELS_DIR", "/data/models"),
@@ -408,6 +416,7 @@ mod tests {
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 11500);
         assert_eq!(cfg.backends.unsloth_url, "http://127.0.0.1:9999");
+        assert_eq!(cfg.backends.llama_server_url, "http://127.0.0.1:8088");
         assert_eq!(cfg.backends.strata_url, "http://127.0.0.1:11499");
         assert_eq!(cfg.backends.ollama_url, "http://127.0.0.1:11439");
         assert_eq!(cfg.models_dir, Some(PathBuf::from("/data/models")));

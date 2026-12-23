@@ -311,11 +311,44 @@ fn has_nonempty_incomplete_download(dir: &Path) -> bool {
     false
 }
 
-fn scan_weights_recursive(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedModelFormat {
+    Strata,
+    Gguf,
+    Safetensors,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FolderDetails {
+    readiness: FolderReadiness,
+    format: Option<DetectedModelFormat>,
+    has_vision: bool,
+    weight_stems: Vec<String>,
+}
+
+fn is_auxiliary_weight_filename(name_lower: &str) -> bool {
+    name_lower.contains("mmproj")
+        || name_lower.starts_with("mtp-")
+        || name_lower.contains("-mtp.")
+        || name_lower.contains("dspark-")
+}
+
+fn strip_gguf_ext(name: &str) -> &str {
+    if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        &name[..name.len() - 5]
+    } else {
+        name
+    }
+}
+
+fn scan_weights_recursive_details(
     dir: &Path,
     min_weight_bytes: u64,
     total_bytes: &mut u64,
     has_weight: &mut bool,
+    format: &mut Option<DetectedModelFormat>,
+    has_vision: &mut bool,
+    weight_stems: &mut Vec<String>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -330,26 +363,117 @@ fn scan_weights_recursive(
             continue;
         };
         if meta.is_dir() {
-            scan_weights_recursive(&path, min_weight_bytes, total_bytes, has_weight);
+            scan_weights_recursive_details(
+                &path,
+                min_weight_bytes,
+                total_bytes,
+                has_weight,
+                format,
+                has_vision,
+                weight_stems,
+            );
             continue;
         }
         if !meta.is_file() {
             continue;
         }
-        let name_l = name.to_string_lossy().to_ascii_lowercase();
+        let name_str = name.to_string_lossy();
+        let name_l = name_str.to_ascii_lowercase();
         if name_l.ends_with(".incomplete") || name_l.ends_with(".lock") {
             continue;
         }
         let sz = meta.len();
         *total_bytes = total_bytes.saturating_add(sz);
-        if sz > min_weight_bytes
-            && (name_l.ends_with(".gguf")
-                || name_l.ends_with(".strata")
-                || name_l.ends_with(".safetensors")
-                || is_strata_part_name(&name_l))
+        if (name_l.contains("mmproj") && name_l.ends_with(".gguf"))
+            || (name_l.contains("vision") && name_l.ends_with(".strata"))
         {
-            *has_weight = true;
+            *has_vision = true;
         }
+        if sz > min_weight_bytes {
+            if name_l.ends_with(".strata") || is_strata_part_name(&name_l) {
+                *has_weight = true;
+                *format = Some(DetectedModelFormat::Strata);
+            } else if name_l.ends_with(".gguf") {
+                *has_weight = true;
+                if *format != Some(DetectedModelFormat::Strata) {
+                    *format = Some(DetectedModelFormat::Gguf);
+                }
+                if !is_auxiliary_weight_filename(&name_l) {
+                    let stem = strip_gguf_ext(&name_str);
+                    if !stem.is_empty() && !weight_stems.iter().any(|s| s.eq_ignore_ascii_case(stem)) {
+                        weight_stems.push(stem.to_string());
+                    }
+                }
+            } else if name_l.ends_with(".safetensors") {
+                *has_weight = true;
+                if format.is_none() {
+                    *format = Some(DetectedModelFormat::Safetensors);
+                }
+            }
+        }
+    }
+}
+
+fn scan_folder_details_with_threshold(
+    models_dir: &Path,
+    folder_name: &str,
+    min_weight_bytes: u64,
+) -> FolderDetails {
+    let dir = models_dir.join(folder_name);
+    if !dir.is_dir() {
+        return FolderDetails {
+            readiness: FolderReadiness {
+                ready: false,
+                size_bytes: 0,
+                size_gb: 0.0,
+                has_incomplete: false,
+            },
+            format: None,
+            has_vision: false,
+            weight_stems: Vec::new(),
+        };
+    }
+
+    let cache_dl = dir.join(".cache").join("huggingface").join("download");
+    if cache_dl.is_dir() && has_nonempty_incomplete_download(&cache_dl) {
+        return FolderDetails {
+            readiness: FolderReadiness {
+                ready: false,
+                size_bytes: 0,
+                size_gb: 0.0,
+                has_incomplete: true,
+            },
+            format: None,
+            has_vision: false,
+            weight_stems: Vec::new(),
+        };
+    }
+
+    let mut total_bytes = 0u64;
+    let mut has_weight = false;
+    let mut format = None;
+    let mut has_vision = false;
+    let mut weight_stems = Vec::new();
+    scan_weights_recursive_details(
+        &dir,
+        min_weight_bytes,
+        &mut total_bytes,
+        &mut has_weight,
+        &mut format,
+        &mut has_vision,
+        &mut weight_stems,
+    );
+    let size_gb = ((total_bytes as f64 / BYTES_PER_GIB) * 100.0).round() / 100.0;
+    FolderDetails {
+        readiness: FolderReadiness {
+            ready: has_weight,
+            size_bytes: total_bytes,
+            size_gb,
+            has_incomplete: false,
+        },
+        format,
+        has_vision,
+        weight_stems,
     }
 }
 
@@ -362,36 +486,7 @@ pub fn scan_folder_readiness_with_threshold(
     folder_name: &str,
     min_weight_bytes: u64,
 ) -> FolderReadiness {
-    let dir = models_dir.join(folder_name);
-    if !dir.is_dir() {
-        return FolderReadiness {
-            ready: false,
-            size_bytes: 0,
-            size_gb: 0.0,
-            has_incomplete: false,
-        };
-    }
-
-    let cache_dl = dir.join(".cache").join("huggingface").join("download");
-    if cache_dl.is_dir() && has_nonempty_incomplete_download(&cache_dl) {
-        return FolderReadiness {
-            ready: false,
-            size_bytes: 0,
-            size_gb: 0.0,
-            has_incomplete: true,
-        };
-    }
-
-    let mut total_bytes = 0u64;
-    let mut has_weight = false;
-    scan_weights_recursive(&dir, min_weight_bytes, &mut total_bytes, &mut has_weight);
-    let size_gb = ((total_bytes as f64 / BYTES_PER_GIB) * 100.0).round() / 100.0;
-    FolderReadiness {
-        ready: has_weight,
-        size_bytes: total_bytes,
-        size_gb,
-        has_incomplete: false,
-    }
+    scan_folder_details_with_threshold(models_dir, folder_name, min_weight_bytes).readiness
 }
 
 #[derive(Debug, Clone)]
@@ -448,7 +543,10 @@ impl ModelRegistry {
 
     pub fn is_auxiliary_artifact(id: &str) -> bool {
         let lower = id.trim().to_ascii_lowercase();
-        lower.ends_with("/vae") || lower.ends_with("/tokenizer") || lower.ends_with("/mmproj")
+        lower.ends_with("/vae")
+            || lower.ends_with("/tokenizer")
+            || lower.ends_with("/mmproj")
+            || lower.contains("mmproj")
     }
 
     /// Looks up a model using exact case-insensitive matches first and then
@@ -488,15 +586,18 @@ impl ModelRegistry {
         if live_ids.is_empty() {
             return None;
         }
-        let asked_l = Self::strip_provider_prefix(asked).to_ascii_lowercase();
-        let folder_l = folder.to_ascii_lowercase();
+        let asked_l = strip_gguf_ext(Self::strip_provider_prefix(asked)).to_ascii_lowercase();
+        let folder_l = strip_gguf_ext(folder).to_ascii_lowercase();
 
         for mid in live_ids {
             if Self::is_auxiliary_artifact(mid) {
                 continue;
             }
             let ml = mid.to_ascii_lowercase();
-            if (!asked_l.is_empty() && ml == asked_l) || (!folder_l.is_empty() && ml == folder_l) {
+            let ml_no_ext = strip_gguf_ext(&ml);
+            if (!asked_l.is_empty() && (ml == asked_l || ml_no_ext == asked_l))
+                || (!folder_l.is_empty() && (ml == folder_l || ml_no_ext == folder_l))
+            {
                 return Some(mid.clone());
             }
         }
@@ -509,12 +610,50 @@ impl ModelRegistry {
                     continue;
                 }
                 let ml = mid.to_ascii_lowercase();
-                if ml.starts_with(&prefix) || ml.ends_with(&suffix) {
+                let ml_no_ext = strip_gguf_ext(&ml);
+                if ml.starts_with(&prefix) || ml.ends_with(&suffix) || ml_no_ext.ends_with(&suffix)
+                {
                     return Some(mid.clone());
                 }
             }
         }
 
+        None
+    }
+
+    fn match_upstream_with_stems(
+        asked: &str,
+        folder: &str,
+        stems: &[String],
+        live_ids: &[String],
+    ) -> Option<String> {
+        if let Some(m) = Self::match_upstream_id(asked, folder, live_ids) {
+            return Some(m);
+        }
+        if live_ids.is_empty() || stems.is_empty() {
+            return None;
+        }
+        let folder_l = folder.to_ascii_lowercase();
+        for stem in stems {
+            let stem_l = stem.to_ascii_lowercase();
+            let folder_stem = format!("{folder_l}/{stem_l}");
+            let suffix = format!("/{stem_l}");
+            for mid in live_ids {
+                if Self::is_auxiliary_artifact(mid) {
+                    continue;
+                }
+                let ml = mid.to_ascii_lowercase();
+                let ml_no_ext = strip_gguf_ext(&ml);
+                if ml == stem_l
+                    || ml_no_ext == stem_l
+                    || ml == folder_stem
+                    || ml_no_ext == folder_stem
+                    || ml_no_ext.ends_with(&suffix)
+                {
+                    return Some(mid.clone());
+                }
+            }
+        }
         None
     }
 
@@ -660,51 +799,254 @@ impl ModelRegistry {
     ) -> Vec<UnifiedModelInfo> {
         let mut items = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let mut seen_folders: HashSet<String> = HashSet::new();
 
+        // Pass 1: Curated registry entries.
         for entry in &self.entries {
-            let readiness = models_dir
-                .map(|dir| scan_folder_readiness(dir, &entry.folder))
-                .unwrap_or(FolderReadiness {
-                    ready: false,
-                    size_bytes: 0,
-                    size_gb: 0.0,
-                    has_incomplete: false,
+            let details = models_dir
+                .map(|dir| scan_folder_details_with_threshold(dir, &entry.folder, MIN_WEIGHT_BYTES))
+                .unwrap_or(FolderDetails {
+                    readiness: FolderReadiness {
+                        ready: false,
+                        size_bytes: 0,
+                        size_gb: 0.0,
+                        has_incomplete: false,
+                    },
+                    format: None,
+                    has_vision: false,
+                    weight_stems: Vec::new(),
                 });
 
-            let state = probes.get(entry.backend);
-            let live_match = Self::match_upstream_id(&entry.alias, &entry.folder, &state.models);
-            if !readiness.ready && live_match.is_none() {
+            let matched_live: Option<(BackendKind, String, bool)> = if entry.backend
+                == BackendKind::Strata
+            {
+                let st = probes.strata.online;
+                Self::match_upstream_with_stems(
+                    &entry.alias,
+                    &entry.folder,
+                    &details.weight_stems,
+                    &probes.strata.models,
+                )
+                .map(|id| {
+                    let loaded = Self::match_upstream_with_stems(
+                        &entry.alias,
+                        &entry.folder,
+                        &details.weight_stems,
+                        &probes.strata.loaded_models,
+                    )
+                    .is_some();
+                    (BackendKind::Strata, id, st && loaded)
+                })
+            } else {
+                let mut found = None;
+                for backend in [
+                    BackendKind::Unsloth,
+                    BackendKind::LlamaServer,
+                    BackendKind::Ollama,
+                ] {
+                    let state = probes.get(backend);
+                    if !state.online {
+                        continue;
+                    }
+                    if let Some(id) = Self::match_upstream_with_stems(
+                        &entry.alias,
+                        &entry.folder,
+                        &details.weight_stems,
+                        &state.models,
+                    ) {
+                        let loaded = Self::match_upstream_with_stems(
+                            &entry.alias,
+                            &entry.folder,
+                            &details.weight_stems,
+                            &state.loaded_models,
+                        )
+                        .is_some();
+                        found = Some((backend, id, loaded));
+                        break;
+                    }
+                }
+                found
+            };
+
+            if !details.readiness.ready && matched_live.is_none() {
                 continue;
             }
 
-            let loaded = Self::match_upstream_id(&entry.alias, &entry.folder, &state.loaded_models)
-                .is_some();
-            let upstream_id = live_match.clone().unwrap_or_else(|| entry.folder.clone());
-            let available = live_match.is_some() || readiness.ready;
+            let (effective_backend, upstream_id, loaded, backend_online) =
+                if let Some((b, id, is_loaded)) = matched_live.clone() {
+                    (b, id, is_loaded, true)
+                } else {
+                    let fallback_backend = if entry.backend == BackendKind::Unsloth
+                        && !probes.unsloth.online
+                        && probes.llama_server.online
+                        && details.format == Some(DetectedModelFormat::Gguf)
+                    {
+                        BackendKind::LlamaServer
+                    } else {
+                        entry.backend
+                    };
+                    let st = probes.get(fallback_backend);
+                    (fallback_backend, entry.folder.clone(), false, st.online)
+                };
 
             items.push(UnifiedModelInfo {
                 id: entry.alias.clone(),
                 object: "model".to_string(),
                 created: now_epoch,
-                owned_by: entry.backend,
-                backend: entry.backend,
-                backend_online: state.online,
+                owned_by: effective_backend,
+                backend: effective_backend,
+                backend_online,
                 loaded,
-                available,
-                upstream_id,
+                available: true,
+                upstream_id: upstream_id.clone(),
                 folder: Some(entry.folder.clone()),
-                size_gb: readiness.size_gb,
+                size_gb: details.readiness.size_gb,
                 aliases: entry.extra_aliases.clone(),
                 description: entry.description.clone(),
                 model_type: entry.model_type,
             });
 
+            seen_folders.insert(entry.folder.to_ascii_lowercase());
             seen.insert(entry.alias.to_ascii_lowercase());
-            if let Some(lm) = live_match {
+            seen.insert(entry.folder.to_ascii_lowercase());
+            seen.insert(upstream_id.to_ascii_lowercase());
+            if let Some((_, lm, _)) = matched_live {
                 seen.insert(lm.to_ascii_lowercase());
             }
         }
 
+        // Pass 2: Generic auto-discovery for unregistered folders in models_dir.
+        if let Some(dir) = models_dir
+            && dir.is_dir()
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            let mut folders: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    e.metadata().ok().filter(|m| m.is_dir()).map(|_| name)
+                })
+                .collect();
+            folders.sort_by_key(|a| a.to_ascii_lowercase());
+
+            for folder_name in folders {
+                let folder_l = folder_name.to_ascii_lowercase();
+                if seen_folders.contains(&folder_l) {
+                    continue;
+                }
+                let details =
+                    scan_folder_details_with_threshold(dir, &folder_name, MIN_WEIGHT_BYTES);
+                if !details.readiness.ready {
+                    continue;
+                }
+
+                let (candidate_order, default_backend): (&[BackendKind], BackendKind) =
+                    match details.format {
+                        Some(DetectedModelFormat::Strata) => {
+                            (&[BackendKind::Strata], BackendKind::Strata)
+                        }
+                        Some(DetectedModelFormat::Gguf) => (
+                            &[
+                                BackendKind::LlamaServer,
+                                BackendKind::Unsloth,
+                                BackendKind::Ollama,
+                            ],
+                            if probes.llama_server.online || !probes.unsloth.online {
+                                BackendKind::LlamaServer
+                            } else {
+                                BackendKind::Unsloth
+                            },
+                        ),
+                        Some(DetectedModelFormat::Safetensors) | None => (
+                            &[BackendKind::Unsloth, BackendKind::LlamaServer],
+                            if probes.unsloth.online {
+                                BackendKind::Unsloth
+                            } else {
+                                BackendKind::LlamaServer
+                            },
+                        ),
+                    };
+
+                let mut matched_live = None;
+                for &backend in candidate_order {
+                    let state = probes.get(backend);
+                    if !state.online {
+                        continue;
+                    }
+                    if let Some(id) = Self::match_upstream_with_stems(
+                        &folder_name,
+                        &folder_name,
+                        &details.weight_stems,
+                        &state.models,
+                    ) {
+                        let loaded = Self::match_upstream_with_stems(
+                            &folder_name,
+                            &folder_name,
+                            &details.weight_stems,
+                            &state.loaded_models,
+                        )
+                        .is_some();
+                        matched_live = Some((backend, id, loaded));
+                        break;
+                    }
+                }
+
+                let (backend, upstream_id, loaded, backend_online) =
+                    if let Some((b, id, is_loaded)) = matched_live {
+                        (b, id, is_loaded, true)
+                    } else {
+                        let st = probes.get(default_backend);
+                        (default_backend, folder_name.clone(), false, st.online)
+                    };
+
+                let description = match (details.format, details.has_vision) {
+                    (Some(DetectedModelFormat::Strata), true) => {
+                        "Local Strata pack (vision)".to_string()
+                    }
+                    (Some(DetectedModelFormat::Strata), false) => "Local Strata pack".to_string(),
+                    (Some(DetectedModelFormat::Gguf), true) => {
+                        "Local GGUF model (vision)".to_string()
+                    }
+                    (Some(DetectedModelFormat::Gguf), false) => "Local GGUF model".to_string(),
+                    (Some(DetectedModelFormat::Safetensors), _) | (None, _) => {
+                        "Local safetensors pack".to_string()
+                    }
+                };
+                let model_type = if folder_l.contains("embed") {
+                    ModelType::Embedding
+                } else if folder_l.contains("image") {
+                    ModelType::Image
+                } else {
+                    ModelType::Chat
+                };
+
+                items.push(UnifiedModelInfo {
+                    id: folder_name.clone(),
+                    object: "model".to_string(),
+                    created: now_epoch,
+                    owned_by: backend,
+                    backend,
+                    backend_online,
+                    loaded,
+                    available: true,
+                    upstream_id: upstream_id.clone(),
+                    folder: Some(folder_name.clone()),
+                    size_gb: details.readiness.size_gb,
+                    aliases: Vec::new(),
+                    description,
+                    model_type,
+                });
+
+                seen_folders.insert(folder_l.clone());
+                seen.insert(folder_l);
+                seen.insert(upstream_id.to_ascii_lowercase());
+            }
+        }
+
+        // Pass 3: Any remaining live backend models not already represented.
         for backend in [
             BackendKind::Unsloth,
             BackendKind::LlamaServer,
@@ -718,6 +1060,11 @@ impl ModelRegistry {
                 }
                 let ml = mid.to_ascii_lowercase();
                 if seen.contains(&ml) {
+                    continue;
+                }
+                if let Some((prefix, _)) = ml.split_once('/')
+                    && seen_folders.contains(prefix)
+                {
                     continue;
                 }
                 let loaded = Self::match_upstream_id(mid, mid, &state.loaded_models).is_some();
@@ -981,5 +1328,104 @@ mod tests {
         assert_eq!(reg.lookup("qwen4").unwrap().folder, "Custom-Qwen4");
         assert_eq!(reg.lookup("qwen3-cpsa").unwrap().alias, "cpsa");
         assert_eq!(default_registry().len(), 17);
+    }
+
+    #[test]
+    fn auto_discovers_unregistered_models_dir_folders_and_skips_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = 51 * 1024 * 1024u64;
+
+        // Unregistered GGUF folder with vision mmproj.
+        let falcon = dir.path().join("Falcon-H1R-7B");
+        fs::create_dir_all(&falcon).unwrap();
+        fs::File::create(falcon.join("Falcon-H1R-7B-Q4_K_M.gguf"))
+            .unwrap()
+            .set_len(big)
+            .unwrap();
+        fs::File::create(falcon.join("mmproj-falcon-bf16.gguf"))
+            .unwrap()
+            .set_len(1024)
+            .unwrap();
+
+        // Incomplete download folder must be skipped.
+        let inc = dir.path().join("Still-Downloading");
+        let inc_cache = inc.join(".cache").join("huggingface").join("download");
+        fs::create_dir_all(&inc_cache).unwrap();
+        fs::File::create(inc.join("partial.gguf"))
+            .unwrap()
+            .set_len(big)
+            .unwrap();
+        fs::write(inc_cache.join("blob.incomplete"), vec![1u8; 32]).unwrap();
+
+        // Hidden folder and plain file must be skipped.
+        fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+        fs::write(dir.path().join("download.log"), "log").unwrap();
+
+        let reg = ModelRegistry::with_defaults();
+        let probes = BackendProbes::default();
+        let list = reg.build_unified_model_list(Some(dir.path()), &probes, 1_700_000_000);
+
+        assert_eq!(list.len(), 1);
+        let item = &list[0];
+        assert_eq!(item.id, "Falcon-H1R-7B");
+        assert_eq!(item.backend, BackendKind::LlamaServer);
+        assert!(item.available);
+        assert!(!item.backend_online);
+        assert_eq!(item.description, "Local GGUF model (vision)");
+        assert!(item.size_gb > 0.04);
+    }
+
+    #[test]
+    fn registry_and_discovered_ggufs_bind_to_online_llama_server_without_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = 51 * 1024 * 1024u64;
+
+        // Curated entry (SmolSwarm-9B -> alias "swarm")
+        let swarm = dir.path().join("SmolSwarm-9B");
+        fs::create_dir_all(&swarm).unwrap();
+        fs::File::create(swarm.join("SmolSwarm-9B-Q4_K_M.gguf"))
+            .unwrap()
+            .set_len(big)
+            .unwrap();
+
+        // Unregistered entry (Falcon-H1R-7B)
+        let falcon = dir.path().join("Falcon-H1R-7B");
+        fs::create_dir_all(&falcon).unwrap();
+        fs::File::create(falcon.join("Falcon-H1R-7B-Q4_K_M.gguf"))
+            .unwrap()
+            .set_len(big)
+            .unwrap();
+
+        let probes = BackendProbes {
+            llama_server: BackendProbeState {
+                online: true,
+                models: vec![
+                    "SmolSwarm-9B".to_string(),
+                    "Falcon-H1R-7B/Falcon-H1R-7B-Q4_K_M.gguf".to_string(),
+                    "mmproj-something.gguf".to_string(),
+                ],
+                loaded_models: vec!["Falcon-H1R-7B/Falcon-H1R-7B-Q4_K_M.gguf".to_string()],
+            },
+            ..BackendProbes::default()
+        };
+
+        let reg = ModelRegistry::with_defaults();
+        let list = reg.build_unified_model_list(Some(dir.path()), &probes, 1_700_000_000);
+
+        assert_eq!(list.len(), 2, "expected no duplicates: {list:?}");
+        let swarm_item = list.iter().find(|m| m.id == "swarm").unwrap();
+        assert_eq!(swarm_item.backend, BackendKind::LlamaServer);
+        assert!(swarm_item.backend_online);
+        assert!(!swarm_item.loaded);
+        assert_eq!(swarm_item.upstream_id, "SmolSwarm-9B");
+
+        let falcon_item = list.iter().find(|m| m.id == "Falcon-H1R-7B").unwrap();
+        assert_eq!(falcon_item.backend, BackendKind::LlamaServer);
+        assert!(falcon_item.backend_online);
+        assert!(falcon_item.loaded);
+        assert_eq!(
+            falcon_item.upstream_id,
+            "Falcon-H1R-7B/Falcon-H1R-7B-Q4_K_M.gguf"
+        );
     }
 }

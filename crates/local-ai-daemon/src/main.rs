@@ -51,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         is_laptop = profile.is_laptop,
         wake_lock = %wake_mode,
         unsloth_url = %config.backends.unsloth_url,
+        llama_server_url = %config.backends.llama_server_url,
         strata_url = %config.backends.strata_url,
         ollama_url = %config.backends.ollama_url,
         "local-ai-daemon listening"
