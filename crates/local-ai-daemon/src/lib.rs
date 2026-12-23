@@ -3,6 +3,7 @@
 pub mod api;
 pub mod backends;
 pub mod benchmark;
+pub mod otlp;
 pub mod router;
 pub mod state;
 pub mod wakelock;

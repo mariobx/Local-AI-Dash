@@ -18,6 +18,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::backends::backend_base_url;
+use crate::otlp::LlmTraceCollector;
 use crate::state::{ActiveRequestGuard, DaemonState, now_epoch};
 use crate::wakelock::InferenceGuard;
 
@@ -251,6 +252,25 @@ async fn proxy_openai_request(
     let wake_guard = state.wake_lock.acquire_inference().await;
     let active_guard = state.enter_request(backend, &target_model);
 
+    let mut tracer = if matches!(path, "/v1/chat/completions" | "/v1/completions") {
+        state.config.otlp_traces_endpoint.as_ref().and_then(|endpoint| {
+            payload.as_object().map(|map| {
+                LlmTraceCollector::new(
+                    endpoint.clone(),
+                    state.config.otlp_project_name.clone(),
+                    state.client.clone(),
+                    path,
+                    &asked_model,
+                    &target_model,
+                    backend,
+                    map,
+                )
+            })
+        })
+    } else {
+        None
+    };
+
     let upstream_resp = match req_builder.body(rewritten_body).send().await {
         Ok(resp) => resp,
         Err(err) => {
@@ -261,6 +281,10 @@ async fn proxy_openai_request(
             } else {
                 err.without_url().to_string()
             };
+            if let Some(ref mut t) = tracer {
+                t.record_error(Some(StatusCode::BAD_GATEWAY.as_u16()), &reason);
+                t.finish();
+            }
             warn!(backend = %backend, model = %target_model, reason = %reason, "upstream proxy error");
             return (
                 StatusCode::BAD_GATEWAY,
@@ -273,6 +297,9 @@ async fn proxy_openai_request(
     };
 
     let status = upstream_resp.status();
+    if let Some(ref mut t) = tracer {
+        t.set_status(status.as_u16());
+    }
     let is_sse = upstream_resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -298,6 +325,7 @@ async fn proxy_openai_request(
         model: target_model,
         is_sse,
         line_buf: Vec::new(),
+        tracer,
         _wake_guard: wake_guard,
         _active_guard: active_guard,
     };
@@ -306,12 +334,43 @@ async fn proxy_openai_request(
         match st.inner.next().await {
             Some(Ok(chunk)) => {
                 if st.is_sse {
-                    tap_sse_chunk(&mut st.line_buf, &chunk, &st.state, st.backend, &st.model);
+                    tap_sse_chunk(
+                        &mut st.line_buf,
+                        &chunk,
+                        &st.state,
+                        st.backend,
+                        &st.model,
+                        st.tracer.as_mut(),
+                    );
+                } else if let Some(ref mut t) = st.tracer {
+                    t.record_non_stream_chunk(&chunk);
                 }
                 Some((Ok::<Bytes, reqwest::Error>(chunk), st))
             }
-            Some(Err(err)) => Some((Err(err), st)),
-            None => None,
+            Some(Err(err)) => {
+                let err = err.without_url();
+                if let Some(ref mut t) = st.tracer {
+                    t.record_error(None, err.to_string());
+                    t.finish();
+                }
+                Some((Err(err), st))
+            }
+            None => {
+                if st.is_sse && !st.line_buf.is_empty() {
+                    process_sse_line(
+                        &st.line_buf,
+                        &st.state,
+                        st.backend,
+                        &st.model,
+                        st.tracer.as_mut(),
+                    );
+                    st.line_buf.clear();
+                }
+                if let Some(ref mut t) = st.tracer {
+                    t.finish();
+                }
+                None
+            }
         }
     });
 
@@ -328,6 +387,7 @@ struct PassThroughState<S> {
     model: String,
     is_sse: bool,
     line_buf: Vec<u8>,
+    tracer: Option<LlmTraceCollector>,
     _wake_guard: InferenceGuard,
     _active_guard: ActiveRequestGuard,
 }
@@ -338,10 +398,11 @@ fn tap_sse_chunk(
     state: &DaemonState,
     backend: BackendKind,
     model: &str,
+    mut tracer: Option<&mut LlmTraceCollector>,
 ) {
     for &b in chunk {
         if b == b'\n' {
-            process_sse_line(line_buf, state, backend, model);
+            process_sse_line(line_buf, state, backend, model, tracer.as_deref_mut());
             line_buf.clear();
         } else if b != b'\r' && line_buf.len() < MAX_SSE_LINE_BYTES {
             line_buf.push(b);
@@ -366,7 +427,13 @@ fn extract_sse_token(json: &Value) -> Option<&str> {
         .or_else(|| nonempty(choice.get("text")))
 }
 
-fn process_sse_line(line_bytes: &[u8], state: &DaemonState, backend: BackendKind, model: &str) {
+fn process_sse_line(
+    line_bytes: &[u8],
+    state: &DaemonState,
+    backend: BackendKind,
+    model: &str,
+    tracer: Option<&mut LlmTraceCollector>,
+) {
     let Ok(line) = std::str::from_utf8(line_bytes) else {
         return;
     };
@@ -385,6 +452,9 @@ fn process_sse_line(line_bytes: &[u8], state: &DaemonState, backend: BackendKind
     let Ok(json) = serde_json::from_str::<Value>(data) else {
         return;
     };
+    if let Some(t) = tracer {
+        t.record_sse_json(&json);
+    }
     if let Some(tok) = extract_sse_token(&json) {
         state.record_token_peek(backend, model, tok, false);
     }

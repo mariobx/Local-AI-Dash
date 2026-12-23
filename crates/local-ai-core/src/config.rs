@@ -154,6 +154,8 @@ pub struct AppConfig {
     pub models_dir: Option<PathBuf>,
     pub hermes_env_path: PathBuf,
     pub wake_lock: Option<WakeLockMode>,
+    pub otlp_traces_endpoint: Option<String>,
+    pub otlp_project_name: String,
     pub remote_nodes: Vec<RemoteNode>,
     pub storage: StorageConfig,
     pub ui: UiConfig,
@@ -173,6 +175,8 @@ impl Default for AppConfig {
             models_dir: None,
             hermes_env_path,
             wake_lock: None,
+            otlp_traces_endpoint: None,
+            otlp_project_name: "local-ai-dash".to_string(),
             remote_nodes: Vec::new(),
             storage: StorageConfig::default(),
             ui: UiConfig::default(),
@@ -214,6 +218,17 @@ impl AppConfig {
         self.backends.llama_server_url = trim_trailing_slashes(&self.backends.llama_server_url);
         self.backends.strata_url = trim_trailing_slashes(&self.backends.strata_url);
         self.backends.ollama_url = trim_trailing_slashes(&self.backends.ollama_url);
+        self.otlp_traces_endpoint = self
+            .otlp_traces_endpoint
+            .take()
+            .map(|url| trim_trailing_slashes(&url))
+            .filter(|url| !url.is_empty());
+        let project = self.otlp_project_name.trim().to_string();
+        self.otlp_project_name = if project.is_empty() {
+            "local-ai-dash".to_string()
+        } else {
+            project
+        };
         for node in &mut self.remote_nodes {
             node.name = node.name.trim().to_string();
             node.url = trim_trailing_slashes(&node.url);
@@ -279,6 +294,12 @@ impl AppConfig {
         }
         if let Some(wl) = first_nonempty_env(&get_env, "LOCAL_AI_WAKE_LOCK", None) {
             self.wake_lock = Some(wl.parse::<WakeLockMode>()?);
+        }
+        if let Some(ep) = first_nonempty_env(&get_env, "LOCAL_AI_OTLP_ENDPOINT", None) {
+            self.otlp_traces_endpoint = Some(ep);
+        }
+        if let Some(proj) = first_nonempty_env(&get_env, "LOCAL_AI_OTLP_PROJECT", None) {
+            self.otlp_project_name = proj;
         }
         self.normalize();
         Ok(())
@@ -476,5 +497,40 @@ mod tests {
         cfg.wake_lock = Some(WakeLockMode::Off);
         assert_eq!(cfg.effective_wake_lock_mode(true), WakeLockMode::Off);
         assert_eq!(cfg.effective_wake_lock_mode(false), WakeLockMode::Off);
+    }
+
+    #[test]
+    fn otlp_config_defaults_toml_and_env_overrides() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.otlp_traces_endpoint, None);
+        assert_eq!(cfg.otlp_project_name, "local-ai-dash");
+
+        let parsed: AppConfig = toml::from_str(
+            "otlp_traces_endpoint = \" http://127.0.0.1:6006/v1/traces/ \"\notlp_project_name = \"   \"\n",
+        )
+        .unwrap();
+        let mut parsed = parsed;
+        parsed.normalize();
+        assert_eq!(
+            parsed.otlp_traces_endpoint.as_deref(),
+            Some("http://127.0.0.1:6006/v1/traces")
+        );
+        assert_eq!(parsed.otlp_project_name, "local-ai-dash");
+
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("LOCAL_AI_OTLP_ENDPOINT", "http://127.0.0.1:6006/v1/traces/"),
+            ("LOCAL_AI_OTLP_PROJECT", "nyx-workers"),
+        ]);
+        cfg.apply_env_with(|k| env.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        assert_eq!(
+            cfg.otlp_traces_endpoint.as_deref(),
+            Some("http://127.0.0.1:6006/v1/traces")
+        );
+        assert_eq!(cfg.otlp_project_name, "nyx-workers");
+
+        cfg.otlp_traces_endpoint = Some("   ".to_string());
+        cfg.normalize();
+        assert_eq!(cfg.otlp_traces_endpoint, None);
     }
 }
