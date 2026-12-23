@@ -1,0 +1,21 @@
+[Unit]
+Description=Local AI Dash telemetry daemon and OpenAI router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.hermes/.env
+ExecStart=%h/.local/bin/local-ai-daemon
+Restart=on-failure
+RestartSec=3
+
+# Optional overrides: run `systemctl --user edit local-ai-daemon` and add a
+# [Service] block with lines such as:
+#   Environment=LOCAL_AI_HOST=127.0.0.1
+#   Environment=LOCAL_AI_PORT=11435
+#   Environment=LOCAL_AI_WAKE_LOCK=on-inference
+# Valid values for LOCAL_AI_WAKE_LOCK are: always, on-inference, off.
+
+[Install]
+WantedBy=default.target
