@@ -1,0 +1,1253 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use local_ai_core::{
+    AppConfig, BackendHealth, BackendKind, BenchmarkRecord, DashboardSnapshot, HardwareSnapshot,
+    HistoryBucket, HostProfile, InferenceMetrics, MemoryHeadroom, ModelSlotInfo, ModelType,
+    RemoteNode, SlotResidencyStatus, TelemetrySample, UnifiedModelInfo, WakeLockMode,
+    WakeLockStatus,
+};
+use rust_glass::prelude::*;
+
+use crate::client::{ClientCommand, DaemonClientHandle, LiveDataState, NodeTarget};
+use crate::tabs::benchmarks::{BenchTabState, show_benchmarks_tab};
+use crate::tabs::models_settings::{
+    ModelsSettingsState, NodeEditAction, UiAppearanceState, show_models_settings_tab,
+};
+use crate::tabs::performance::{PerfTabState, show_performance_tab};
+use crate::tabs::slots::{SlotsTabState, show_slots_tab};
+use crate::theme::{
+    AccentPreset, BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, apply_theme, draw_ambient_backdrop, draw_header_stat_pill, draw_status_dot,
+    draw_top_tab_bar, format_tps, header_glass_material, measure_top_tab_bar_width,
+    truncate_chars,
+};
+
+const TAB_COUNT: usize = 4;
+
+struct StatPillSpec {
+    label: Option<&'static str>,
+    value: String,
+    dot_color: Option<Color>,
+    value_color: Color,
+}
+
+pub struct DashApp {
+    config: AppConfig,
+    nodes: Vec<NodeTarget>,
+    selected_node: usize,
+    selected_tab: usize,
+    appearance: UiAppearanceState,
+    perf_state: PerfTabState,
+    slots_state: SlotsTabState,
+    models_state: ModelsSettingsState,
+    bench_state: BenchTabState,
+    client: Option<DaemonClientHandle>,
+    demo_state: Option<LiveDataState>,
+    waker_registered: bool,
+}
+
+impl DashApp {
+    /// Creates a live desktop app connected to the local daemon (and any remote nodes).
+    pub fn new(config: AppConfig) -> Self {
+        let mut nodes = vec![NodeTarget {
+            name: "Local".to_string(),
+            base_url: format!("http://127.0.0.1:{}", config.port),
+        }];
+        for rn in &config.remote_nodes {
+            nodes.push(NodeTarget {
+                name: rn.name.clone(),
+                base_url: rn.url.clone(),
+            });
+        }
+
+        let appearance = UiAppearanceState {
+            accent_preset: AccentPreset::from_config_str(&config.ui.accent_preset),
+            glass_tint: config.ui.glass_tint.clamp(0.0, 1.0),
+            reduce_transparency: config.ui.reduce_transparency,
+            reduce_motion: config.ui.reduce_motion,
+        };
+
+        let client = DaemonClientHandle::spawn(nodes[0].clone());
+
+        Self {
+            config,
+            nodes,
+            selected_node: 0,
+            selected_tab: 0,
+            appearance,
+            perf_state: PerfTabState::default(),
+            slots_state: SlotsTabState::default(),
+            models_state: ModelsSettingsState::default(),
+            bench_state: BenchTabState::default(),
+            client: Some(client),
+            demo_state: None,
+            waker_registered: false,
+        }
+    }
+
+    /// Creates a deterministic, offline app populated with realistic demo
+    /// telemetry for headless screenshot verification and UI layout testing.
+    pub fn with_demo_data(tab: usize) -> Self {
+        let config = AppConfig::default();
+        let nodes = vec![
+            NodeTarget {
+                name: "Local".to_string(),
+                base_url: "http://127.0.0.1:11435".to_string(),
+            },
+            NodeTarget {
+                name: "GPU Box".to_string(),
+                base_url: "http://100.64.0.10:11435".to_string(),
+            },
+        ];
+        Self {
+            config,
+            nodes,
+            selected_node: 0,
+            selected_tab: tab.min(TAB_COUNT - 1),
+            appearance: UiAppearanceState::default(),
+            perf_state: PerfTabState::default(),
+            slots_state: SlotsTabState::default(),
+            models_state: ModelsSettingsState::default(),
+            bench_state: BenchTabState::default(),
+            client: None,
+            demo_state: Some(build_demo_live_state()),
+            waker_registered: true,
+        }
+    }
+
+    pub fn set_accent_preset(&mut self, preset: AccentPreset) {
+        self.appearance.accent_preset = preset;
+    }
+
+    pub fn set_tab(&mut self, tab: usize) {
+        self.selected_tab = tab.min(TAB_COUNT - 1);
+    }
+
+    pub fn set_appearance(
+        &mut self,
+        preset: AccentPreset,
+        glass_tint: f32,
+        reduce_transparency: bool,
+        reduce_motion: bool,
+    ) {
+        self.appearance.accent_preset = preset;
+        self.appearance.glass_tint = glass_tint.clamp(0.0, 1.0);
+        self.appearance.reduce_transparency = reduce_transparency;
+        self.appearance.reduce_motion = reduce_motion;
+    }
+
+    fn current_live_state(&self) -> LiveDataState {
+        if let Some(ref client) = self.client {
+            client.snapshot_state()
+        } else if let Some(ref demo) = self.demo_state {
+            demo.clone()
+        } else {
+            LiveDataState::default()
+        }
+    }
+}
+
+fn measure_stat_pill(ui: &mut Ui, spec: &StatPillSpec) -> f32 {
+    let lbl_st = TextStyle::new(10.5).weight(Weight::Medium).mono();
+    let val_st = TextStyle::new(11.0).weight(Weight::Semibold).mono();
+    let lbl_w = spec
+        .label
+        .map(|l| ui.layout_text(l, &lbl_st).size.x + 5.0)
+        .unwrap_or(0.0);
+    let val_w = ui.layout_text(&spec.value, &val_st).size.x;
+    let dot_w = if spec.dot_color.is_some() { 12.0 } else { 0.0 };
+    9.0 + dot_w + lbl_w + val_w + 9.0
+}
+
+fn draw_stat_pills_in_rect(
+    ui: &mut Ui,
+    id_tag: &str,
+    area: Rect,
+    pills: &[StatPillSpec],
+    show_refresh: bool,
+    refresh_clicked: &mut bool,
+) {
+    let gap = 6.0;
+    ui.row_in_rect(id_tag, area, |ui| {
+        ui.spacing = 0.0;
+        for (i, spec) in pills.iter().enumerate() {
+            if i > 0 {
+                ui.space(gap);
+            }
+            draw_header_stat_pill(
+                ui,
+                spec.label,
+                &spec.value,
+                spec.dot_color,
+                spec.value_color,
+            );
+        }
+        if show_refresh {
+            ui.space(gap);
+            if ui
+                .icon_button(Icon::Forward)
+                .on_hover_text(ui, "Refresh snapshot now")
+                .clicked()
+            {
+                *refresh_clicked = true;
+            }
+        }
+    });
+}
+
+impl App for DashApp {
+    fn setup(&mut self, ctx: &mut Context) {
+        apply_theme(
+            ctx,
+            self.appearance.accent_preset,
+            self.appearance.glass_tint,
+            self.appearance.reduce_transparency,
+            self.appearance.reduce_motion,
+        );
+        if let Some(ref client) = self.client {
+            client.set_waker(ctx.waker());
+            self.waker_registered = true;
+        }
+    }
+
+    fn update(&mut self, ctx: &mut Context, _info: &FrameInfo) {
+        if !self.waker_registered
+            && let Some(ref client) = self.client
+        {
+            client.set_waker(ctx.waker());
+            self.waker_registered = true;
+        }
+
+        // Apply latest appearance settings before drawing any layer.
+        apply_theme(
+            ctx,
+            self.appearance.accent_preset,
+            self.appearance.glass_tint,
+            self.appearance.reduce_transparency,
+            self.appearance.reduce_motion,
+        );
+
+        // Drain any background toast notifications.
+        if let Some(ref client) = self.client
+            && let Some(toast) = client.take_toast()
+        {
+            ctx.toast(Some(Icon::Info), toast);
+        }
+
+        let live = self.current_live_state();
+        let mut pending_cmds: Vec<ClientCommand> = Vec::new();
+        let mut pending_window: Option<String> = None;
+
+        // 1. Pure #000000 OLED backdrop with subtle top highlight for frosted glass rim catch
+        draw_ambient_backdrop(ctx, self.appearance.accent_preset);
+
+        let screen = ctx.screen;
+        let is_wide = screen.width() >= 1080.0;
+        let pad_x = if is_wide { 18.0 } else { 12.0 };
+        let header_h = if is_wide { 58.0 } else { 96.0 };
+        let header_rect = rect(pad_x, 10.0, screen.width() - pad_x * 2.0, header_h);
+        let main_rect = rect(pad_x, 0.0, screen.width() - pad_x * 2.0, screen.height());
+
+        // 2. Main scrollable workspace — full laptop height with zero bottom tab obstruction
+        let scroll_id = match self.selected_tab {
+            0 => "main_scroll_slots",
+            1 => "main_scroll_perf",
+            2 => "main_scroll_models",
+            _ => "main_scroll_bench",
+        };
+        region(ctx, "main_page", main_rect, |ui| {
+            ScrollArea::new()
+                .id(scroll_id)
+                .insets(header_h + 22.0, 20.0)
+                .fade(14.0, 10.0)
+                .show(ui, |ui| {
+                    match self.selected_tab {
+                        0 => show_slots_tab(ui, &mut self.slots_state, &live, &mut pending_cmds),
+                        1 => show_performance_tab(
+                            ui,
+                            &mut self.perf_state,
+                            live.snapshot.as_ref(),
+                            &live.history,
+                            &mut pending_window,
+                        ),
+                        2 => show_models_settings_tab(
+                            ui,
+                            &mut self.models_state,
+                            &mut self.appearance,
+                            &self.config,
+                            &self.nodes,
+                            live.snapshot.as_ref(),
+                            &mut pending_cmds,
+                        ),
+                        3 => show_benchmarks_tab(ui, &mut self.bench_state, &live, &mut pending_cmds),
+                        _ => {}
+                    }
+                });
+        });
+
+        // Precompute header data cleanly before entering panel closure.
+        let snap = live.snapshot.as_ref();
+        let slots_count = snap.map(|s| s.slots.len()).unwrap_or(0);
+        let models_count = snap.map(|s| s.models.len()).unwrap_or(0);
+        let bench_count = live.benchmarks.len();
+        let tabs: [(Icon, &str, Option<usize>); TAB_COUNT] = [
+            (Icon::Flash, "Slots", Some(slots_count)),
+            (Icon::Sliders, "Performance", None),
+            (Icon::Layers, "Models", Some(models_count)),
+            (Icon::Star, "Benchmarks", Some(bench_count)),
+        ];
+
+        let active_model = snap
+            .and_then(|s| {
+                s.slots
+                    .iter()
+                    .find(|sl| sl.status == SlotResidencyStatus::Hot)
+                    .or_else(|| {
+                        s.slots
+                            .iter()
+                            .find(|sl| sl.status == SlotResidencyStatus::Warm)
+                    })
+            })
+            .map(|s| truncate_chars(&s.id, 12));
+        let tps = snap.map(|s| s.inference.decode_tps).unwrap_or(0.0);
+        let (used_gb, total_gb) = snap
+            .map(|s| {
+                let used =
+                    (s.headroom.total_gpu_pool_gb - s.headroom.available_gpu_pool_gb).max(0.0);
+                (used, s.headroom.total_gpu_pool_gb)
+            })
+            .unwrap_or((0.0, 0.0));
+        let power_w = snap.and_then(|s| s.hardware.gpu_power_w).unwrap_or(0.0);
+        let wl_active = snap.map(|s| s.wake_lock.active).unwrap_or(false);
+        let accent = self.appearance.accent_preset.accent_color();
+        let is_mono = self.appearance.accent_preset.is_monochrome();
+        let active_value_color = if is_mono {
+            TEXT_PRIMARY
+        } else {
+            accent.lerp(Color::WHITE, 0.22)
+        };
+        let show_refresh = self.client.is_some();
+
+        let header_mat = header_glass_material(
+            self.appearance.accent_preset,
+            self.appearance.glass_tint,
+            self.appearance.reduce_transparency,
+        );
+
+        let mut tab_changed = false;
+        let mut refresh_clicked = false;
+        let node_names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
+        let connected = live.connected;
+
+        // 3. Top Rounded Liquid Glass Header Bar with Integrated Segmented Navigation
+        Panel::new("header_bar", header_rect)
+            .corner(Corner::Radius(16.0))
+            .material(header_mat)
+            .padding(0.0)
+            .show(ctx, |ui| {
+                let avail = ui.available();
+                let side_pad = 14.0;
+                let title_st = TextStyle::new(14.0).weight(Weight::Bold);
+                let title_w = ui.layout_text("Local AI Dash", &title_st).size.x;
+                let combo_w = if is_wide { 114.0 } else { 116.0 };
+                let left_w = 10.0 + 7.0 + title_w + 10.0 + combo_w;
+                let tab_w = measure_top_tab_bar_width(ui, &tabs);
+
+                if is_wide {
+                    let row_cy = avail.center().y;
+                    let row_h = 34.0;
+                    let row_y = row_cy - row_h * 0.5;
+                    let use_full_kpis = avail.width() >= 1135.0;
+
+                    let pills = if use_full_kpis {
+                        let model_tps = match (active_model.as_deref(), tps > 0.0) {
+                            (Some(m), true) => format!("{m} · {}", format_tps(tps)),
+                            (Some(m), false) => m.to_string(),
+                            (None, _) => "Idle".to_string(),
+                        };
+                        let mut v = vec![
+                            StatPillSpec {
+                                label: None,
+                                value: model_tps,
+                                dot_color: Some(if tps > 0.0 { DOT_OK } else { DOT_IDLE }),
+                                value_color: if active_model.is_some() {
+                                    active_value_color
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            },
+                            StatPillSpec {
+                                label: Some("UMA"),
+                                value: if total_gb > 0.0 {
+                                    format!("{used_gb:.1}/{total_gb:.0} GiB")
+                                } else {
+                                    "—".to_string()
+                                },
+                                dot_color: None,
+                                value_color: TEXT_PRIMARY,
+                            },
+                            StatPillSpec {
+                                label: None,
+                                value: if power_w > 0.0 {
+                                    format!("{power_w:.0} W")
+                                } else {
+                                    "—".to_string()
+                                },
+                                dot_color: None,
+                                value_color: TEXT_SECONDARY,
+                            },
+                            StatPillSpec {
+                                label: None,
+                                value: if wl_active {
+                                    "ON".to_string()
+                                } else {
+                                    "OFF".to_string()
+                                },
+                                dot_color: Some(if wl_active { DOT_OK } else { DOT_IDLE }),
+                                value_color: if wl_active { TEXT_PRIMARY } else { TEXT_MUTED },
+                            },
+                        ];
+                        // Ensure total fits comfortably; drop power pill if font metrics run wide.
+                        let est_right: f32 = v.iter().map(|s| measure_stat_pill(ui, s)).sum::<f32>()
+                            + (v.len().saturating_sub(1) as f32) * 6.0
+                            + if show_refresh { 36.0 } else { 0.0 };
+                        if side_pad * 2.0 + left_w + tab_w + est_right + 32.0 > avail.width() {
+                            v.remove(2);
+                        }
+                        v
+                    } else {
+                        vec![
+                            StatPillSpec {
+                                label: None,
+                                value: if tps > 0.0 {
+                                    format!("{tps:.1} t/s")
+                                } else {
+                                    active_model.clone().unwrap_or_else(|| "Idle".to_string())
+                                },
+                                dot_color: Some(if tps > 0.0 { DOT_OK } else { DOT_IDLE }),
+                                value_color: if tps > 0.0 || active_model.is_some() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                },
+                            },
+                            StatPillSpec {
+                                label: None,
+                                value: if total_gb > 0.0 {
+                                    format!("{used_gb:.0}/{total_gb:.0}G")
+                                } else {
+                                    "—".to_string()
+                                },
+                                dot_color: None,
+                                value_color: TEXT_SECONDARY,
+                            },
+                            StatPillSpec {
+                                label: None,
+                                value: if wl_active {
+                                    "ON".to_string()
+                                } else {
+                                    "OFF".to_string()
+                                },
+                                dot_color: Some(if wl_active { DOT_OK } else { DOT_IDLE }),
+                                value_color: if wl_active { TEXT_PRIMARY } else { TEXT_MUTED },
+                            },
+                        ]
+                    };
+
+                    let right_w: f32 = pills.iter().map(|s| measure_stat_pill(ui, s)).sum::<f32>()
+                        + (pills.len().saturating_sub(1) as f32) * 6.0
+                        + if show_refresh { 36.0 } else { 0.0 };
+
+                    let left_rect = rect(avail.min.x + side_pad, row_y, left_w, row_h);
+                    let right_x = (avail.max.x - side_pad - right_w).max(left_rect.max.x + 12.0);
+                    let right_rect = rect(right_x, row_y, right_w, row_h);
+
+                    // Center tab bar mathematically without ever colliding with left or right groups.
+                    let ideal_tab_x = avail.center().x - tab_w * 0.5;
+                    let min_tab_x = left_rect.max.x + 12.0;
+                    let max_tab_x = (right_rect.min.x - 12.0 - tab_w).max(min_tab_x);
+                    let tab_x = ideal_tab_x.clamp(min_tab_x, max_tab_x);
+                    let tab_rect = rect(tab_x, row_y, tab_w, row_h);
+
+                    // Left: live status dot + brand + Node selector
+                    ui.row_in_rect("hdr_left", left_rect, |ui| {
+                        ui.spacing = 0.0;
+                        let dot_r = ui.allocate(vec2(10.0, 22.0));
+                        let dot_color = if connected { DOT_OK } else { DOT_BAD };
+                        draw_status_dot(&mut ui.painter(), dot_r.center(), 3.6, dot_color);
+                        ui.space(7.0);
+                        ui.styled_text("Local AI Dash", title_st, TEXT_PRIMARY);
+                        ui.space(10.0);
+                        if ComboBox::new(&mut self.selected_node, &node_names)
+                            .width(combo_w)
+                            .show(ui)
+                            && let Some(node) = self.nodes.get(self.selected_node)
+                        {
+                            pending_cmds.push(ClientCommand::SwitchNode {
+                                name: node.name.clone(),
+                                base_url: node.base_url.clone(),
+                            });
+                        }
+                    });
+
+                    // Center: RFC-LLM recessed segmented navigation
+                    ui.row_in_rect("hdr_tabs", tab_rect, |ui| {
+                        if draw_top_tab_bar(ui, &mut self.selected_tab, &tabs, accent) {
+                            tab_changed = true;
+                        }
+                    });
+
+                    // Right: compact monochrome .hdr-stat-pill readouts
+                    draw_stat_pills_in_rect(
+                        ui,
+                        "hdr_right",
+                        right_rect,
+                        &pills,
+                        show_refresh,
+                        &mut refresh_clicked,
+                    );
+                } else {
+                    // Compact 2-row 96pt top Liquid Glass bar (e.g., 960x640 laptop window)
+                    let row1_y = avail.min.y + 8.0;
+                    let row1_h = 34.0;
+                    let div_y = avail.min.y + 47.5;
+                    let row2_y = avail.min.y + 53.0;
+                    let row2_h = 34.0;
+
+                    let left_rect = rect(avail.min.x + side_pad, row1_y, left_w, row1_h);
+                    let pills = vec![
+                        StatPillSpec {
+                            label: None,
+                            value: if tps > 0.0 {
+                                format_tps(tps)
+                            } else {
+                                active_model.clone().unwrap_or_else(|| "Idle".to_string())
+                            },
+                            dot_color: Some(if tps > 0.0 {
+                                DOT_OK
+                            } else if active_model.is_some() {
+                                DOT_LIVE
+                            } else {
+                                DOT_IDLE
+                            }),
+                            value_color: if tps > 0.0 || active_model.is_some() {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        },
+                        StatPillSpec {
+                            label: Some("UMA"),
+                            value: if total_gb > 0.0 {
+                                format!("{used_gb:.0}/{total_gb:.0} GiB")
+                            } else {
+                                "—".to_string()
+                            },
+                            dot_color: None,
+                            value_color: TEXT_SECONDARY,
+                        },
+                        StatPillSpec {
+                            label: None,
+                            value: if wl_active {
+                                "ON".to_string()
+                            } else {
+                                "OFF".to_string()
+                            },
+                            dot_color: Some(if wl_active { DOT_OK } else { DOT_IDLE }),
+                            value_color: if wl_active { TEXT_PRIMARY } else { TEXT_MUTED },
+                        },
+                    ];
+
+                    let right_w: f32 = pills.iter().map(|s| measure_stat_pill(ui, s)).sum::<f32>()
+                        + (pills.len().saturating_sub(1) as f32) * 6.0
+                        + if show_refresh { 36.0 } else { 0.0 };
+                    let right_rect = rect(
+                        (avail.max.x - side_pad - right_w).max(left_rect.max.x + 10.0),
+                        row1_y,
+                        right_w,
+                        row1_h,
+                    );
+
+                    // Row 1: Brand + Node ComboBox + right-aligned KPI pills
+                    ui.row_in_rect("hdr_c_left", left_rect, |ui| {
+                        ui.spacing = 0.0;
+                        let dot_r = ui.allocate(vec2(10.0, 22.0));
+                        let dot_color = if connected { DOT_OK } else { DOT_BAD };
+                        draw_status_dot(&mut ui.painter(), dot_r.center(), 3.6, dot_color);
+                        ui.space(7.0);
+                        ui.styled_text("Local AI Dash", title_st, TEXT_PRIMARY);
+                        ui.space(10.0);
+                        if ComboBox::new(&mut self.selected_node, &node_names)
+                            .width(combo_w)
+                            .show(ui)
+                            && let Some(node) = self.nodes.get(self.selected_node)
+                        {
+                            pending_cmds.push(ClientCommand::SwitchNode {
+                                name: node.name.clone(),
+                                base_url: node.base_url.clone(),
+                            });
+                        }
+                    });
+
+                    draw_stat_pills_in_rect(
+                        ui,
+                        "hdr_c_right",
+                        right_rect,
+                        &pills,
+                        show_refresh,
+                        &mut refresh_clicked,
+                    );
+
+                    // Subtle hairline separator between Row 1 and Row 2
+                    ui.painter().line(
+                        vec2(avail.min.x + side_pad, div_y),
+                        vec2(avail.max.x - side_pad, div_y),
+                        1.0,
+                        BORDER_SUBTLE,
+                    );
+
+                    // Row 2: centered top segmented tab bar
+                    let tab_x = (avail.center().x - tab_w * 0.5).max(avail.min.x + side_pad);
+                    let tab_rect = rect(tab_x, row2_y, tab_w, row2_h);
+                    ui.row_in_rect("hdr_c_tabs", tab_rect, |ui| {
+                        if draw_top_tab_bar(ui, &mut self.selected_tab, &tabs, accent) {
+                            tab_changed = true;
+                        }
+                    });
+                }
+            });
+
+        if tab_changed {
+            ctx.request_relayout();
+        }
+        if refresh_clicked {
+            pending_cmds.push(ClientCommand::RefreshNow);
+        }
+
+        // Handle Add/Remove Remote Node edits cleanly and persist in live mode
+        if let Some(action) = self.models_state.node_action.take() {
+            match action {
+                NodeEditAction::Add { name, url } => {
+                    let valid_scheme =
+                        url.starts_with("http://") || url.starts_with("https://");
+                    if !valid_scheme {
+                        ctx.toast(
+                            Some(Icon::Warning),
+                            "Node URL must start with http:// or https://",
+                        );
+                    } else {
+                        self.config.remote_nodes.push(RemoteNode {
+                            name: name.clone(),
+                            url: url.clone(),
+                        });
+                        self.nodes.push(NodeTarget {
+                            name: name.clone(),
+                            base_url: url,
+                        });
+                        self.models_state.new_node_name.clear();
+                        self.models_state.new_node_url.clear();
+                        if self.client.is_some() {
+                            let path = AppConfig::default_config_path();
+                            if let Err(err) = self.config.save(&path) {
+                                ctx.toast(
+                                    Some(Icon::Warning),
+                                    format!("Saved in session only: {err}"),
+                                );
+                            } else {
+                                ctx.toast(Some(Icon::Check), format!("Added node '{name}'"));
+                            }
+                        }
+                    }
+                }
+                NodeEditAction::Remove(idx) => {
+                    if idx > 0 && idx < self.nodes.len() {
+                        let removed = self.nodes.remove(idx);
+                        let remote_idx = idx - 1;
+                        if remote_idx < self.config.remote_nodes.len() {
+                            self.config.remote_nodes.remove(remote_idx);
+                        }
+                        if self.selected_node >= self.nodes.len() {
+                            self.selected_node = 0;
+                            if let Some(local) = self.nodes.first() {
+                                pending_cmds.push(ClientCommand::SwitchNode {
+                                    name: local.name.clone(),
+                                    base_url: local.base_url.clone(),
+                                });
+                            }
+                        } else if self.selected_node > idx {
+                            self.selected_node -= 1;
+                        }
+                        if self.client.is_some() {
+                            let path = AppConfig::default_config_path();
+                            if let Err(err) = self.config.save(&path) {
+                                ctx.toast(
+                                    Some(Icon::Warning),
+                                    format!("Removed in session only: {err}"),
+                                );
+                            } else {
+                                ctx.toast(
+                                    Some(Icon::Check),
+                                    format!("Removed node '{}'", removed.name),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Dispatch UI side effects cleanly outside borrow closures
+        if self.slots_state.clear_peek_requested {
+            self.slots_state.clear_peek_requested = false;
+            if let Some(ref client) = self.client {
+                client.clear_peek();
+            } else if let Some(ref mut demo) = self.demo_state {
+                demo.peek_buffer.clear();
+                demo.peek_tps = 0.0;
+            }
+        }
+        if let Some(win) = pending_window {
+            pending_cmds.push(ClientCommand::FetchHistory(win));
+        }
+        if let Some(ref client) = self.client {
+            for cmd in pending_cmds {
+                client.send(cmd);
+            }
+        } else if !pending_cmds.is_empty() {
+            // In demo mode surface feedback via toast so controls still feel alive.
+            for cmd in pending_cmds {
+                match cmd {
+                    ClientCommand::LoadModel { model, .. } => {
+                        ctx.toast(Some(Icon::Check), format!("Demo: load requested for {model}"));
+                    }
+                    ClientCommand::UnloadModel { model, .. } => {
+                        ctx.toast(Some(Icon::Info), format!("Demo: unload requested for {model}"));
+                    }
+                    ClientCommand::RunBenchmark { model, max_tokens, .. } => {
+                        ctx.toast(
+                            Some(Icon::Play),
+                            format!("Demo: benchmark {model} ({max_tokens} tok)"),
+                        );
+                    }
+                    ClientCommand::SendQuickPrompt { model, .. } => {
+                        ctx.toast(Some(Icon::Flash), format!("Demo: prompt queued for {model}"));
+                    }
+                    ClientCommand::FetchHistory(win) => {
+                        if let Some(ref mut demo) = self.demo_state {
+                            demo.current_window = win;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn gib(v: f64) -> u64 {
+    (v * 1024.0 * 1024.0 * 1024.0) as u64
+}
+
+fn build_demo_live_state() -> LiveDataState {
+    let hw = HardwareSnapshot {
+        ts_epoch: 1_766_500_000.0,
+        cpu_busy_pct: 28.4,
+        cpu_freq_mhz: Some(4650.0),
+        load_1m: 2.14,
+        load_5m: 1.88,
+        load_15m: 1.62,
+        mem_total_bytes: gib(54.7),
+        mem_available_bytes: gib(26.8),
+        mem_free_bytes: gib(11.4),
+        mem_used_bytes: gib(27.9),
+        cached_bytes: gib(15.4),
+        buffers_bytes: gib(0.8),
+        swap_total_bytes: gib(54.7),
+        swap_used_bytes: gib(0.0),
+        gpu_busy_pct: Some(74.2),
+        vram_total_bytes: gib(8.0),
+        vram_used_bytes: gib(6.8),
+        gtt_total_bytes: gib(27.36),
+        gtt_used_bytes: gib(14.9),
+        sclk_mhz: Some(2540.0),
+        gpu_power_w: Some(82.5),
+        vddgfx_mv: Some(985.0),
+        vddnb_mv: Some(812.0),
+        gpu_temp_c: Some(67.4),
+        cpu_temp_c: Some(71.2),
+        ram_temp_c: Some(46.0),
+        nvme_temp_c: Some(41.5),
+        ambient_temp_c: Some(29.0),
+        fans_rpm: vec![("Fan 1".to_string(), 2480), ("Fan 2".to_string(), 2390)],
+        max_fan_rpm: Some(2480),
+        disk_read_mb_s: 142.0,
+        disk_write_mb_s: 18.5,
+        net_rx_mb_s: 4.2,
+        net_tx_mb_s: 1.1,
+        zfs_arc: None,
+        battery: None,
+        sensors: Vec::new(),
+    };
+    let headroom = MemoryHeadroom::from_hardware(&hw);
+
+    let mut backends = BTreeMap::new();
+    backends.insert(
+        "unsloth".to_string(),
+        BackendHealth {
+            online: true,
+            models: 6,
+            url: Some("http://127.0.0.1:8888".to_string()),
+        },
+    );
+    backends.insert(
+        "strata".to_string(),
+        BackendHealth {
+            online: true,
+            models: 2,
+            url: Some("http://127.0.0.1:11436".to_string()),
+        },
+    );
+    backends.insert(
+        "ollama".to_string(),
+        BackendHealth {
+            online: true,
+            models: 3,
+            url: Some("http://127.0.0.1:11434".to_string()),
+        },
+    );
+
+    let slots = vec![
+        ModelSlotInfo {
+            id: "qwen4".to_string(),
+            display_name: "Qwen4 35B-A3B MoE".to_string(),
+            backend: BackendKind::Unsloth,
+            status: SlotResidencyStatus::Hot,
+            vram_gb: 21.4,
+            size_gb: 20.1,
+            context_length: Some(65536),
+            decode_tps: 48.6,
+            prefill_tps: 1120.0,
+            active_requests: 1,
+        },
+        ModelSlotInfo {
+            id: "ling".to_string(),
+            display_name: "Strata Ling 3.2 Air".to_string(),
+            backend: BackendKind::Strata,
+            status: SlotResidencyStatus::Warm,
+            vram_gb: 9.8,
+            size_gb: 9.1,
+            context_length: Some(32768),
+            decode_tps: 0.0,
+            prefill_tps: 0.0,
+            active_requests: 0,
+        },
+        ModelSlotInfo {
+            id: "qwen3:8b".to_string(),
+            display_name: "Qwen3 8B Instruct".to_string(),
+            backend: BackendKind::Ollama,
+            status: SlotResidencyStatus::Idle,
+            vram_gb: 0.0,
+            size_gb: 5.2,
+            context_length: Some(16384),
+            decode_tps: 0.0,
+            prefill_tps: 0.0,
+            active_requests: 0,
+        },
+    ];
+
+    let mk_model = |id: &str,
+                    backend: BackendKind,
+                    loaded: bool,
+                    available: bool,
+                    size_gb: f64,
+                    aliases: &[&str],
+                    desc: &str| UnifiedModelInfo {
+        id: id.to_string(),
+        object: "model".to_string(),
+        created: 1_766_400_000,
+        owned_by: backend,
+        backend,
+        backend_online: true,
+        loaded,
+        available,
+        upstream_id: id.to_string(),
+        folder: Some(id.to_string()),
+        size_gb,
+        aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+        description: desc.to_string(),
+        model_type: ModelType::Chat,
+    };
+
+    let models = vec![
+        mk_model(
+            "qwen4",
+            BackendKind::Unsloth,
+            true,
+            true,
+            20.1,
+            &["qwen4-35b", "qwen4-gguf"],
+            "Qwen4 35B-A3B MoE (UD-Q4_K_XL, vision+MTP)",
+        ),
+        mk_model(
+            "ling",
+            BackendKind::Strata,
+            true,
+            true,
+            9.1,
+            &["ling-air", "strata-ling"],
+            "Strata Ling 3.2 Air (.strata pack)",
+        ),
+        mk_model(
+            "swarm",
+            BackendKind::Unsloth,
+            false,
+            true,
+            9.4,
+            &["smolswarm"],
+            "HuggingFaceSwarms 9B (Q8_0)",
+        ),
+        mk_model(
+            "inkling",
+            BackendKind::Unsloth,
+            false,
+            true,
+            11.2,
+            &["inkling-2", "inkling-mini"],
+            "Inkling 2 Mini (UD-Q4_K_XL, vision+DSpark)",
+        ),
+        mk_model(
+            "muse",
+            BackendKind::Unsloth,
+            false,
+            true,
+            18.4,
+            &["muse-glimmer", "glimmer"],
+            "Meta Muse Glimmer 1.5 30B dense (UD-Q4_K_XL)",
+        ),
+        mk_model(
+            "cascade",
+            BackendKind::Unsloth,
+            false,
+            true,
+            31.5,
+            &["nemotron", "cascade-3"],
+            "NVIDIA Nemotron Cascade 3 30B-A3B (Q8_0)",
+        ),
+        mk_model(
+            "nemochonk",
+            BackendKind::Unsloth,
+            false,
+            true,
+            49.2,
+            &["mistral", "nemo"],
+            "Mistral 5 Nano 95B-A7B MoE (UD-Q8_K_XL)",
+        ),
+        mk_model(
+            "qwen3:8b",
+            BackendKind::Ollama,
+            false,
+            true,
+            5.2,
+            &["qwen3"],
+            "Qwen3 8B Q4_K_M local Ollama model",
+        ),
+    ];
+
+    let snapshot = DashboardSnapshot {
+        ts_epoch: hw.ts_epoch,
+        host: HostProfile {
+            hostname: "workstation".to_string(),
+            cpu_model: "AMD Ryzen 7 7840HS w/ Radeon 780M".to_string(),
+            cpu_cores: 16,
+            drm_card_name: Some("card1".to_string()),
+            gpu_vendor: Some("AMD".to_string()),
+            gpu_device: Some("Radeon 780M".to_string()),
+            gpu_driver: Some("amdgpu".to_string()),
+            total_ram_bytes: gib(54.7),
+            vram_total_bytes: gib(8.0),
+            gtt_total_bytes: gib(27.36),
+            has_zfs: false,
+            is_laptop: false,
+        },
+        hardware: hw,
+        headroom,
+        inference: InferenceMetrics {
+            ai_mem_gb: 21.4,
+            strata_mem_gb: 9.8,
+            ollama_mem_gb: 0.0,
+            decode_tps: 48.6,
+            prefill_tps: 1120.0,
+            strata_decode_tps: 0.0,
+            ollama_decode_tps: 0.0,
+            ms_per_tok: 20.6,
+            mtp_accept_pct: 68.5,
+            unsloth_online: true,
+            unsloth_latency_ms: 4.2,
+            local_gguf_count: 14,
+        },
+        wake_lock: WakeLockStatus {
+            mode: WakeLockMode::OnInference,
+            active: true,
+            inhibitor_who: "local-ai-dash".to_string(),
+            error: None,
+        },
+        backends,
+        slots,
+        models,
+    };
+
+    // 60 realistic history buckets spanning 15 minutes
+    let mut history = Vec::with_capacity(60);
+    let base_ts = snapshot.ts_epoch - 900.0;
+    for i in 0..60 {
+        let t = i as f64;
+        let burst = if (18..=32).contains(&i) || i >= 46 {
+            1.0
+        } else {
+            0.18
+        };
+        let wave = (t * 0.25).sin();
+        let gpu_busy = (12.0 + burst * 66.0 + wave * 6.5).clamp(2.0, 99.0);
+        let decode_tps = if burst > 0.5 {
+            (46.0 + (t * 0.4).cos() * 4.5).max(0.0)
+        } else {
+            0.0
+        };
+        let prefill_tps = if (18..=21).contains(&i) || (46..=49).contains(&i) {
+            1080.0 + (t * 0.7).sin() * 90.0
+        } else {
+            0.0
+        };
+        let power_w = 24.0 + burst * 62.0 + wave * 5.0;
+        let avg = TelemetrySample {
+            ts: base_ts + t * 15.0,
+            total_mem_gb: 54.7,
+            ai_mem_gb: if i < 16 { 9.8 } else { 21.4 },
+            strata_mem_gb: 9.8,
+            ollama_mem_gb: 0.0,
+            system_mem_gb: 6.4 + wave * 0.4,
+            free_mem_gb: (54.7_f64 - (if i < 16 { 16.2 } else { 27.8 })).max(4.0),
+            gtt_used_gb: if i < 16 { 5.4 } else { 14.9 },
+            vram_used_gb: if i < 16 { 3.1 } else { 6.8 },
+            cached_gb: 15.4,
+            swap_used_gb: 0.0,
+            zfs_arc_gb: 0.0,
+            decode_tps,
+            prefill_tps,
+            strata_decode_tps: 0.0,
+            ollama_decode_tps: 0.0,
+            ms_per_tok: if decode_tps > 0.0 {
+                1000.0 / decode_tps
+            } else {
+                0.0
+            },
+            mtp_accept_pct: if decode_tps > 0.0 {
+                67.0 + wave * 4.0
+            } else {
+                0.0
+            },
+            energy_tok_per_w: if power_w > 0.0 && decode_tps > 0.0 {
+                decode_tps / power_w
+            } else {
+                0.0
+            },
+            gpu_busy,
+            sclk_mhz: 1100.0 + burst * 1450.0,
+            power_w,
+            vddgfx_mv: 780.0 + burst * 210.0,
+            vddnb_mv: 790.0 + burst * 24.0,
+            gpu_temp: 44.0 + burst * 24.0 + wave * 1.8,
+            cpu_busy: 14.0 + burst * 18.0 + (t * 0.31).cos() * 4.0,
+            cpu_freq_mhz: 3600.0 + burst * 1050.0,
+            load_1m: 1.2 + burst * 1.1,
+            cpu_temp: 47.0 + burst * 23.0 + wave * 1.5,
+            ram_temp: 39.0 + burst * 7.0,
+            nvme_temp: 38.0 + burst * 3.5,
+            ambient_temp: 28.5 + wave * 0.4,
+            fan_rpm: 1150.0 + burst * 1350.0,
+            disk_read_mb_s: if i == 16 || i == 17 {
+                1480.0
+            } else {
+                14.0 + wave.abs() * 18.0
+            },
+            disk_write_mb_s: 6.0 + (t * 0.5).sin().abs() * 12.0,
+            net_rx_mb_s: 2.2 + wave.abs() * 3.4,
+            net_tx_mb_s: 0.9 + (t * 0.3).cos().abs() * 1.4,
+            unsloth_online: 1.0,
+            unsloth_latency_ms: 3.8 + wave.abs() * 1.2,
+            local_gguf_count: 14.0,
+        };
+        let mut max = avg.clone();
+        max.gpu_busy = (avg.gpu_busy + 5.5).min(100.0);
+        max.decode_tps = if avg.decode_tps > 0.0 {
+            avg.decode_tps + 3.2
+        } else {
+            0.0
+        };
+        max.power_w = avg.power_w + 6.5;
+        let mut min = avg.clone();
+        min.gpu_busy = (avg.gpu_busy - 4.0).max(0.0);
+        history.push(HistoryBucket {
+            ts: avg.ts,
+            sample_count: 15,
+            avg,
+            max,
+            min,
+        });
+    }
+
+    let benchmarks = vec![
+        BenchmarkRecord {
+            engine: "strata".to_string(),
+            model_id: "ling".to_string(),
+            display_name: "Strata Ling 3.2 Air".to_string(),
+            quant: "Strata-Q4".to_string(),
+            size_gb: 9.1,
+            context_tested: 32768,
+            total_tokens: 256,
+            decode_tok_s: 74.8,
+            prefill_tok_s: 1640.0,
+            ttft_ms: 148.0,
+            elapsed_s: 3.57,
+            draft_accept_pct: 0.0,
+            peak_mem_gb: 11.4,
+            avg_power_w: 71.0,
+            tok_per_w: 1.05,
+            joules_per_tok: 0.95,
+            status: "PASSED".to_string(),
+            error: String::new(),
+            tags: vec!["fast".to_string()],
+            last_tested: "2026-12-23T14:20:00Z".to_string(),
+        },
+        BenchmarkRecord {
+            engine: "ollama".to_string(),
+            model_id: "qwen3:8b".to_string(),
+            display_name: "Qwen3 8B Instruct".to_string(),
+            quant: "Q4_K_M".to_string(),
+            size_gb: 5.2,
+            context_tested: 16384,
+            total_tokens: 256,
+            decode_tok_s: 61.3,
+            prefill_tok_s: 1320.0,
+            ttft_ms: 184.0,
+            elapsed_s: 4.35,
+            draft_accept_pct: 0.0,
+            peak_mem_gb: 7.4,
+            avg_power_w: 62.5,
+            tok_per_w: 0.98,
+            joules_per_tok: 1.02,
+            status: "PASSED".to_string(),
+            error: String::new(),
+            tags: Vec::new(),
+            last_tested: "2026-12-23T12:15:00Z".to_string(),
+        },
+        BenchmarkRecord {
+            engine: "unsloth".to_string(),
+            model_id: "qwen4".to_string(),
+            display_name: "Qwen4 35B-A3B MoE".to_string(),
+            quant: "UD-Q4_K_XL".to_string(),
+            size_gb: 20.1,
+            context_tested: 65536,
+            total_tokens: 256,
+            decode_tok_s: 48.6,
+            prefill_tok_s: 1120.0,
+            ttft_ms: 215.0,
+            elapsed_s: 5.48,
+            draft_accept_pct: 68.5,
+            peak_mem_gb: 23.8,
+            avg_power_w: 82.5,
+            tok_per_w: 0.59,
+            joules_per_tok: 1.70,
+            status: "PASSED".to_string(),
+            error: String::new(),
+            tags: vec!["mtp".to_string()],
+            last_tested: "2026-12-23T16:10:00Z".to_string(),
+        },
+        BenchmarkRecord {
+            engine: "unsloth".to_string(),
+            model_id: "inkling".to_string(),
+            display_name: "Inkling 2 Mini".to_string(),
+            quant: "UD-Q4_K_XL".to_string(),
+            size_gb: 11.2,
+            context_tested: 32768,
+            total_tokens: 256,
+            decode_tok_s: 42.1,
+            prefill_tok_s: 980.0,
+            ttft_ms: 242.0,
+            elapsed_s: 6.32,
+            draft_accept_pct: 54.0,
+            peak_mem_gb: 13.6,
+            avg_power_w: 76.0,
+            tok_per_w: 0.55,
+            joules_per_tok: 1.81,
+            status: "PASSED".to_string(),
+            error: String::new(),
+            tags: Vec::new(),
+            last_tested: "2026-12-23T11:40:00Z".to_string(),
+        },
+        BenchmarkRecord {
+            engine: "unsloth".to_string(),
+            model_id: "muse".to_string(),
+            display_name: "Muse Glimmer 1.5 30B".to_string(),
+            quant: "UD-Q4_K_XL".to_string(),
+            size_gb: 18.4,
+            context_tested: 32768,
+            total_tokens: 256,
+            decode_tok_s: 21.4,
+            prefill_tok_s: 690.0,
+            ttft_ms: 392.0,
+            elapsed_s: 12.35,
+            draft_accept_pct: 0.0,
+            peak_mem_gb: 22.9,
+            avg_power_w: 94.0,
+            tok_per_w: 0.23,
+            joules_per_tok: 4.39,
+            status: "PASSED".to_string(),
+            error: String::new(),
+            tags: Vec::new(),
+            last_tested: "2026-12-23T10:05:00Z".to_string(),
+        },
+        BenchmarkRecord {
+            engine: "unsloth".to_string(),
+            model_id: "nemochonk".to_string(),
+            display_name: "NemoChonk Nano 95B".to_string(),
+            quant: "UD-Q8_K_XL".to_string(),
+            size_gb: 49.2,
+            context_tested: 32768,
+            total_tokens: 0,
+            decode_tok_s: 0.0,
+            prefill_tok_s: 0.0,
+            ttft_ms: 0.0,
+            elapsed_s: 0.0,
+            draft_accept_pct: 0.0,
+            peak_mem_gb: 34.8,
+            avg_power_w: 0.0,
+            tok_per_w: 0.0,
+            joules_per_tok: 0.0,
+            status: "FAILED".to_string(),
+            error: "Insufficient GPU pool headroom".to_string(),
+            tags: Vec::new(),
+            last_tested: "2026-12-22T22:50:00Z".to_string(),
+        },
+    ];
+
+    LiveDataState {
+        snapshot: Some(snapshot),
+        history,
+        current_window: "15m".to_string(),
+        benchmarks,
+        peek_buffer: "Unified UMA telemetry active across Radeon 780M (8 GiB dedicated VRAM + 27.4 GiB GTT pool). MTP draft acceptance holding steady at 68.5% with 20.6 ms/tok decode latency. Zero subprocess polling active; all metrics stream over WebSocket /api/v1/stream directly from the daemon.".to_string(),
+        peek_model: "qwen4".to_string(),
+        peek_tps: 48.6,
+        connected: true,
+        last_error: None,
+        quick_prompt_output: String::new(),
+        quick_prompt_running: false,
+        benchmark_running: false,
+        benchmark_progress: None,
+        status_toast: None,
+        active_node_name: "Local".to_string(),
+        active_node_url: "http://127.0.0.1:11435".to_string(),
+    }
+}
