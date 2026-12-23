@@ -1,0 +1,94 @@
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use local_ai_core::{AppConfig, TelemetryCollector, TelemetryStore};
+use local_ai_daemon::{DaemonState, build_router, spawn_sampler_task};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let config = AppConfig::load_or_default(None)?;
+    let collector = TelemetryCollector::new();
+    let profile = collector.host_profile().clone();
+    let wake_mode = config.effective_wake_lock_mode(profile.is_laptop);
+
+    let mut store = TelemetryStore::open(&config.storage.db_path)?;
+    if config.storage.benchmarks_path.is_file() {
+        let existing_count = store.list_benchmarks().map(|v| v.len()).unwrap_or(0);
+        if existing_count == 0 {
+            match store.import_benchmarks_json(&config.storage.benchmarks_path) {
+                Ok(n) => info!(
+                    count = n,
+                    path = %config.storage.benchmarks_path.display(),
+                    "imported existing benchmarks JSON into SQLite store"
+                ),
+                Err(err) => warn!(
+                    error = %err,
+                    path = %config.storage.benchmarks_path.display(),
+                    "failed to import benchmarks JSON; continuing"
+                ),
+            }
+        }
+    }
+
+    let bind_addr = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&bind_addr).await?;
+
+    let state = Arc::new(DaemonState::new(config.clone(), store, collector));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let sampler_handle = spawn_sampler_task(Arc::clone(&state), shutdown_rx).await;
+
+    info!(
+        listen = %bind_addr,
+        hostname = %profile.hostname,
+        is_laptop = profile.is_laptop,
+        wake_lock = %wake_mode,
+        unsloth_url = %config.backends.unsloth_url,
+        strata_url = %config.backends.strata_url,
+        ollama_url = %config.backends.ollama_url,
+        "local-ai-daemon listening"
+    );
+
+    let app = build_router(Arc::clone(&state));
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    info!("shutting down local-ai-daemon");
+    let _ = shutdown_tx.send(true);
+    let _ = sampler_handle.await;
+    state.wake_lock.shutdown().await;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}

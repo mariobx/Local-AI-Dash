@@ -1,0 +1,933 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use local_ai_core::{
+    AppConfig, BackendHealth, BackendKind, BackendProbeState, BackendProbes, ModelRegistry,
+    ModelSlotInfo, SecretString, SlotResidencyStatus,
+};
+use serde_json::Value;
+use tokio::sync::Mutex;
+use tracing::{debug, warn};
+
+const CACHE_TTL: Duration = Duration::from_millis(1500);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(1500);
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelRuntimeMeta {
+    pub loaded: bool,
+    pub size_gb: f64,
+    pub vram_gb: f64,
+    pub context_length: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProbeSnapshot {
+    pub probes: BackendProbes,
+    pub unsloth_latency_ms: f64,
+    pub unsloth_meta: BTreeMap<String, ModelRuntimeMeta>,
+    pub strata_meta: BTreeMap<String, ModelRuntimeMeta>,
+    pub ollama_meta: BTreeMap<String, ModelRuntimeMeta>,
+}
+
+impl ProbeSnapshot {
+    pub fn backend_health_map(&self, config: &AppConfig) -> BTreeMap<String, BackendHealth> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "unsloth".to_string(),
+            BackendHealth {
+                online: self.probes.unsloth.online,
+                models: count_primary_models(&self.probes.unsloth.models),
+                url: Some(config.backends.unsloth_url.clone()),
+            },
+        );
+        map.insert(
+            "strata".to_string(),
+            BackendHealth {
+                online: self.probes.strata.online,
+                models: count_primary_models(&self.probes.strata.models),
+                url: Some(config.backends.strata_url.clone()),
+            },
+        );
+        map.insert(
+            "ollama".to_string(),
+            BackendHealth {
+                online: self.probes.ollama.online,
+                models: count_primary_models(&self.probes.ollama.models),
+                url: Some(config.backends.ollama_url.clone()),
+            },
+        );
+        map
+    }
+
+    pub fn backend_meta(&self, backend: BackendKind) -> &BTreeMap<String, ModelRuntimeMeta> {
+        match backend {
+            BackendKind::Unsloth => &self.unsloth_meta,
+            BackendKind::Strata => &self.strata_meta,
+            BackendKind::Ollama => &self.ollama_meta,
+            BackendKind::LlamaServer => &self.unsloth_meta,
+        }
+    }
+
+    pub fn total_ai_mem_gb(&self) -> (f64, f64, f64) {
+        let ollama_gb: f64 = self
+            .ollama_meta
+            .values()
+            .filter(|m| m.loaded)
+            .map(|m| if m.vram_gb > 0.0 { m.vram_gb } else { m.size_gb })
+            .sum();
+        let strata_gb: f64 = self
+            .strata_meta
+            .values()
+            .filter(|m| m.loaded)
+            .map(|m| if m.vram_gb > 0.0 { m.vram_gb } else { m.size_gb })
+            .sum();
+        let unsloth_gb: f64 = self
+            .unsloth_meta
+            .values()
+            .filter(|m| m.loaded)
+            .map(|m| if m.vram_gb > 0.0 { m.vram_gb } else { m.size_gb })
+            .sum();
+        (unsloth_gb + strata_gb + ollama_gb, strata_gb, ollama_gb)
+    }
+
+    pub fn build_slots(
+        &self,
+        registry: &ModelRegistry,
+        active_counts: &HashMap<(BackendKind, String), u32>,
+        model_decode_tps: &HashMap<String, f64>,
+        model_prefill_tps: &HashMap<String, f64>,
+    ) -> Vec<ModelSlotInfo> {
+        let mut slots = Vec::new();
+        let mut seen = std::collections::HashSet::<(BackendKind, String)>::new();
+
+        for (backend, state, meta_map) in [
+            (
+                BackendKind::Unsloth,
+                &self.probes.unsloth,
+                &self.unsloth_meta,
+            ),
+            (BackendKind::Strata, &self.probes.strata, &self.strata_meta),
+            (BackendKind::Ollama, &self.probes.ollama, &self.ollama_meta),
+        ] {
+            for model_id in &state.loaded_models {
+                if ModelRegistry::is_auxiliary_artifact(model_id) {
+                    continue;
+                }
+                let key = (backend, model_id.clone());
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let meta = meta_map.get(model_id);
+                let active_requests = active_counts.get(&key).copied().unwrap_or(0);
+                let status = if active_requests > 0 {
+                    SlotResidencyStatus::Hot
+                } else {
+                    SlotResidencyStatus::Warm
+                };
+                let display_name = registry
+                    .lookup(model_id)
+                    .map(|e| e.alias.clone())
+                    .unwrap_or_else(|| model_id.clone());
+                let tps_key = format!("{backend}:{model_id}");
+                slots.push(ModelSlotInfo {
+                    id: model_id.clone(),
+                    display_name,
+                    backend,
+                    status,
+                    vram_gb: meta.map(|m| m.vram_gb).unwrap_or(0.0),
+                    size_gb: meta.map(|m| m.size_gb).unwrap_or(0.0),
+                    context_length: meta.and_then(|m| m.context_length),
+                    decode_tps: model_decode_tps.get(&tps_key).copied().unwrap_or(0.0),
+                    prefill_tps: model_prefill_tps.get(&tps_key).copied().unwrap_or(0.0),
+                    active_requests,
+                });
+            }
+        }
+
+        // Also surface any model that currently has active requests even if not yet
+        // listed in the backend's loaded residency response.
+        for ((backend, model_id), &active_requests) in active_counts {
+            if active_requests == 0 {
+                continue;
+            }
+            let key = (*backend, model_id.clone());
+            if !seen.insert(key) {
+                continue;
+            }
+            let display_name = registry
+                .lookup(model_id)
+                .map(|e| e.alias.clone())
+                .unwrap_or_else(|| model_id.clone());
+            let meta = self.backend_meta(*backend).get(model_id);
+            let tps_key = format!("{backend}:{model_id}");
+            slots.push(ModelSlotInfo {
+                id: model_id.clone(),
+                display_name,
+                backend: *backend,
+                status: SlotResidencyStatus::Hot,
+                vram_gb: meta.map(|m| m.vram_gb).unwrap_or(0.0),
+                size_gb: meta.map(|m| m.size_gb).unwrap_or(0.0),
+                context_length: meta.and_then(|m| m.context_length),
+                decode_tps: model_decode_tps.get(&tps_key).copied().unwrap_or(0.0),
+                prefill_tps: model_prefill_tps.get(&tps_key).copied().unwrap_or(0.0),
+                active_requests,
+            });
+        }
+
+        slots
+    }
+}
+
+fn count_primary_models(models: &[String]) -> usize {
+    models
+        .iter()
+        .filter(|m| !ModelRegistry::is_auxiliary_artifact(m))
+        .count()
+}
+
+#[derive(Debug, Clone)]
+struct BackendCacheEntry {
+    state: BackendProbeState,
+    meta: BTreeMap<String, ModelRuntimeMeta>,
+    latency_ms: f64,
+    next_probe_after: Option<Instant>,
+    backoff: Duration,
+}
+
+impl Default for BackendCacheEntry {
+    fn default() -> Self {
+        Self {
+            state: BackendProbeState::default(),
+            meta: BTreeMap::new(),
+            latency_ms: 0.0,
+            next_probe_after: None,
+            backoff: INITIAL_BACKOFF,
+        }
+    }
+}
+
+impl BackendCacheEntry {
+    fn should_probe(&self, now: Instant, force: bool) -> bool {
+        if force {
+            return true;
+        }
+        match self.next_probe_after {
+            None => true,
+            Some(deadline) => now >= deadline,
+        }
+    }
+
+    fn record_success(
+        &mut self,
+        now: Instant,
+        state: BackendProbeState,
+        meta: BTreeMap<String, ModelRuntimeMeta>,
+        latency_ms: f64,
+    ) {
+        self.state = state;
+        self.meta = meta;
+        self.latency_ms = latency_ms;
+        self.backoff = INITIAL_BACKOFF;
+        self.next_probe_after = Some(now + CACHE_TTL);
+    }
+
+    fn record_offline(&mut self, now: Instant) {
+        let was_online = self.state.online;
+        self.state = BackendProbeState::default();
+        self.meta.clear();
+        self.latency_ms = 0.0;
+        let delay = if was_online {
+            INITIAL_BACKOFF
+        } else {
+            self.backoff
+        };
+        self.next_probe_after = Some(now + delay);
+        self.backoff = next_backoff(delay);
+    }
+
+    fn invalidate(&mut self) {
+        self.next_probe_after = None;
+        self.backoff = INITIAL_BACKOFF;
+    }
+}
+
+fn next_backoff(current: Duration) -> Duration {
+    (current.saturating_mul(2)).min(MAX_BACKOFF)
+}
+
+#[derive(Debug, Default)]
+struct ProberInner {
+    unsloth: BackendCacheEntry,
+    strata: BackendCacheEntry,
+    ollama: BackendCacheEntry,
+}
+
+#[derive(Clone)]
+pub struct BackendProber {
+    client: reqwest::Client,
+    inner: Arc<Mutex<ProberInner>>,
+}
+
+impl BackendProber {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(PROBE_TIMEOUT)
+            .timeout(PROBE_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            inner: Arc::new(Mutex::new(ProberInner::default())),
+        }
+    }
+
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            inner: Arc::new(Mutex::new(ProberInner::default())),
+        }
+    }
+
+    pub async fn invalidate_backend(&self, backend: BackendKind) {
+        let mut inner = self.inner.lock().await;
+        match backend {
+            BackendKind::Unsloth => inner.unsloth.invalidate(),
+            BackendKind::Strata => inner.strata.invalidate(),
+            BackendKind::Ollama => inner.ollama.invalidate(),
+            BackendKind::LlamaServer => {}
+        }
+    }
+
+    pub async fn cached_snapshot(&self) -> ProbeSnapshot {
+        let inner = self.inner.lock().await;
+        ProbeSnapshot {
+            probes: BackendProbes {
+                unsloth: inner.unsloth.state.clone(),
+                llama_server: BackendProbeState::default(),
+                strata: inner.strata.state.clone(),
+                ollama: inner.ollama.state.clone(),
+            },
+            unsloth_latency_ms: inner.unsloth.latency_ms,
+            unsloth_meta: inner.unsloth.meta.clone(),
+            strata_meta: inner.strata.meta.clone(),
+            ollama_meta: inner.ollama.meta.clone(),
+        }
+    }
+
+    pub async fn probe_all(&self, config: &AppConfig, force: bool) -> ProbeSnapshot {
+        let now = Instant::now();
+        let (do_unsloth, do_strata, do_ollama) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.unsloth.should_probe(now, force),
+                inner.strata.should_probe(now, force),
+                inner.ollama.should_probe(now, force),
+            )
+        };
+
+        if !do_unsloth && !do_strata && !do_ollama {
+            return self.cached_snapshot().await;
+        }
+
+        let unsloth_key = config.resolve_unsloth_api_key();
+        let unsloth_url = config.backends.unsloth_url.clone();
+        let strata_url = config.backends.strata_url.clone();
+        let ollama_url = config.backends.ollama_url.clone();
+
+        let (unsloth_res, strata_res, ollama_res) = tokio::join!(
+            async {
+                if do_unsloth {
+                    Some(probe_openai_backend(&self.client, &unsloth_url, unsloth_key.as_ref(), true).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if do_strata {
+                    Some(probe_openai_backend(&self.client, &strata_url, None, false).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if do_ollama {
+                    Some(probe_ollama(&self.client, &ollama_url).await)
+                } else {
+                    None
+                }
+            }
+        );
+
+        let finished = Instant::now();
+        let mut inner = self.inner.lock().await;
+
+        if let Some(res) = unsloth_res {
+            match res {
+                Some((state, meta, latency_ms)) => {
+                    inner.unsloth.record_success(finished, state, meta, latency_ms);
+                }
+                None => {
+                    debug!("unsloth backend offline; backing off");
+                    inner.unsloth.record_offline(finished);
+                }
+            }
+        }
+        if let Some(res) = strata_res {
+            match res {
+                Some((state, meta, latency_ms)) => {
+                    inner.strata.record_success(finished, state, meta, latency_ms);
+                }
+                None => {
+                    debug!("strata backend offline; backing off");
+                    inner.strata.record_offline(finished);
+                }
+            }
+        }
+        if let Some(res) = ollama_res {
+            match res {
+                Some((state, meta, latency_ms)) => {
+                    inner.ollama.record_success(finished, state, meta, latency_ms);
+                }
+                None => {
+                    debug!("ollama backend offline; backing off");
+                    inner.ollama.record_offline(finished);
+                }
+            }
+        }
+
+        ProbeSnapshot {
+            probes: BackendProbes {
+                unsloth: inner.unsloth.state.clone(),
+                llama_server: BackendProbeState::default(),
+                strata: inner.strata.state.clone(),
+                ollama: inner.ollama.state.clone(),
+            },
+            unsloth_latency_ms: inner.unsloth.latency_ms,
+            unsloth_meta: inner.unsloth.meta.clone(),
+            strata_meta: inner.strata.meta.clone(),
+            ollama_meta: inner.ollama.meta.clone(),
+        }
+    }
+}
+
+impl Default for BackendProber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn apply_auth(req: reqwest::RequestBuilder, api_key: Option<&SecretString>) -> reqwest::RequestBuilder {
+    if let Some(key) = api_key
+        && !key.is_empty()
+    {
+        req.bearer_auth(key.expose())
+    } else {
+        req
+    }
+}
+
+async fn probe_openai_backend(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&SecretString>,
+    try_api_health: bool,
+) -> Option<(BackendProbeState, BTreeMap<String, ModelRuntimeMeta>, f64)> {
+    let base = base_url.trim_end_matches('/');
+    let models_url = format!("{base}/v1/models");
+    let start = Instant::now();
+
+    let req = apply_auth(client.get(&models_url), api_key);
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let (state, meta) = parse_openai_models_payload(&body);
+            return Some((state, meta, latency_ms));
+        }
+        Ok(resp) => {
+            debug!(status = %resp.status(), url = %base, "/v1/models returned non-success; checking health fallback");
+        }
+        Err(err) => {
+            if err.is_connect() || err.is_timeout() {
+                return None;
+            }
+            debug!(url = %base, "probe error on /v1/models; checking health fallback");
+        }
+    }
+
+    let health_paths: &[&str] = if try_api_health {
+        &["/api/health", "/health"]
+    } else {
+        &["/health"]
+    };
+
+    for path in health_paths {
+        let h_url = format!("{base}{path}");
+        let h_start = Instant::now();
+        let h_req = apply_auth(client.get(&h_url), api_key);
+        if let Ok(resp) = h_req.send().await
+            && resp.status().is_success()
+        {
+            let latency_ms = h_start.elapsed().as_secs_f64() * 1000.0;
+            let state = BackendProbeState {
+                online: true,
+                models: Vec::new(),
+                loaded_models: Vec::new(),
+            };
+            return Some((state, BTreeMap::new(), latency_ms));
+        }
+    }
+
+    None
+}
+
+fn parse_openai_models_payload(body: &Value) -> (BackendProbeState, BTreeMap<String, ModelRuntimeMeta>) {
+    let mut models = Vec::new();
+    let mut loaded_models = Vec::new();
+    let mut meta = BTreeMap::new();
+
+    if let Some(arr) = body.get("data").and_then(Value::as_array) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id.is_empty() {
+                continue;
+            }
+            let loaded = item
+                .get("loaded")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    item.get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("loaded"))
+                        || item
+                            .get("status")
+                            .and_then(|v| v.get("value"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("loaded"))
+                });
+            let size_bytes = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let vram_bytes = item.get("size_vram").and_then(Value::as_u64).unwrap_or(0);
+            let size_gb = item
+                .get("size_gb")
+                .and_then(Value::as_f64)
+                .unwrap_or(size_bytes as f64 / BYTES_PER_GIB);
+            let vram_gb = item
+                .get("vram_gb")
+                .and_then(Value::as_f64)
+                .unwrap_or(vram_bytes as f64 / BYTES_PER_GIB);
+            let context_length = item
+                .get("context_length")
+                .or_else(|| item.get("max_model_len"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+
+            models.push(id.to_string());
+            if loaded {
+                loaded_models.push(id.to_string());
+            }
+            meta.insert(
+                id.to_string(),
+                ModelRuntimeMeta {
+                    loaded,
+                    size_gb: round_2(size_gb),
+                    vram_gb: round_2(vram_gb),
+                    context_length,
+                },
+            );
+        }
+    }
+
+    (
+        BackendProbeState {
+            online: true,
+            models,
+            loaded_models,
+        },
+        meta,
+    )
+}
+
+async fn probe_ollama(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Option<(BackendProbeState, BTreeMap<String, ModelRuntimeMeta>, f64)> {
+    let base = base_url.trim_end_matches('/');
+    let tags_url = format!("{base}/api/tags");
+    let ps_url = format!("{base}/api/ps");
+    let start = Instant::now();
+
+    let (tags_res, ps_res) = tokio::join!(
+        client.get(&tags_url).send(),
+        client.get(&ps_url).send(),
+    );
+
+    let tags_json = match tags_res {
+        Ok(resp) if resp.status().is_success() => Some(resp.json::<Value>().await.unwrap_or(Value::Null)),
+        _ => None,
+    };
+    let ps_json = match ps_res {
+        Ok(resp) if resp.status().is_success() => Some(resp.json::<Value>().await.unwrap_or(Value::Null)),
+        _ => None,
+    };
+
+    if tags_json.is_none() && ps_json.is_none() {
+        return None;
+    }
+
+    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mut models = Vec::new();
+    let mut loaded_models = Vec::new();
+    let mut meta: BTreeMap<String, ModelRuntimeMeta> = BTreeMap::new();
+
+    if let Some(tags) = tags_json.as_ref()
+        && let Some(arr) = tags.get("models").and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let size_bytes = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let size_gb = round_2(size_bytes as f64 / BYTES_PER_GIB);
+            models.push(name.to_string());
+            meta.entry(name.to_string()).or_insert(ModelRuntimeMeta {
+                loaded: false,
+                size_gb,
+                vram_gb: 0.0,
+                context_length: None,
+            });
+        }
+    }
+
+    if let Some(ps) = ps_json.as_ref()
+        && let Some(arr) = ps.get("models").and_then(Value::as_array)
+    {
+        for item in arr {
+            let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let size_bytes = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let vram_bytes = item.get("size_vram").and_then(Value::as_u64).unwrap_or(0);
+            let context_length = item
+                .get("context_length")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+
+            if !models.iter().any(|m| m == name) {
+                models.push(name.to_string());
+            }
+            if !loaded_models.iter().any(|m| m == name) {
+                loaded_models.push(name.to_string());
+            }
+            let entry = meta.entry(name.to_string()).or_default();
+            entry.loaded = true;
+            if size_bytes > 0 {
+                entry.size_gb = round_2(size_bytes as f64 / BYTES_PER_GIB);
+            }
+            entry.vram_gb = round_2(vram_bytes as f64 / BYTES_PER_GIB);
+            if context_length.is_some() {
+                entry.context_length = context_length;
+            }
+        }
+    }
+
+    Some((
+        BackendProbeState {
+            online: true,
+            models,
+            loaded_models,
+        },
+        meta,
+        latency_ms,
+    ))
+}
+
+fn round_2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+pub fn backend_base_url(config: &AppConfig, backend: BackendKind) -> &str {
+    match backend {
+        BackendKind::Unsloth => config.backends.unsloth_url.as_str(),
+        BackendKind::Strata => config.backends.strata_url.as_str(),
+        BackendKind::Ollama => config.backends.ollama_url.as_str(),
+        BackendKind::LlamaServer => config.backends.unsloth_url.as_str(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelActionErrorKind {
+    Offline,
+    Unsupported,
+    Upstream,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelActionError {
+    pub kind: ModelActionErrorKind,
+    pub message: String,
+}
+
+pub async fn load_model(
+    client: &reqwest::Client,
+    config: &AppConfig,
+    backend: BackendKind,
+    model_id: &str,
+) -> Result<String, ModelActionError> {
+    let base = backend_base_url(config, backend).trim_end_matches('/');
+    match backend {
+        BackendKind::Ollama => {
+            let url = format!("{base}/api/generate");
+            let payload = serde_json::json!({
+                "model": model_id,
+                "prompt": "",
+                "stream": false,
+                "keep_alive": "10m",
+            });
+            let resp = client
+                .post(&url)
+                .timeout(ACTION_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_err(backend, e))?;
+            if resp.status().is_success() {
+                Ok(format!("Loaded '{model_id}' on ollama (keep_alive=10m)"))
+            } else {
+                let status = resp.status();
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("ollama returned HTTP {status} while loading '{model_id}'"),
+                })
+            }
+        }
+        BackendKind::Unsloth => {
+            let api_key = config.resolve_unsloth_api_key();
+            let url = format!("{base}/api/models/load");
+            let payload = serde_json::json!({ "model": model_id });
+            let req = apply_auth(client.post(&url).timeout(ACTION_TIMEOUT).json(&payload), api_key.as_ref());
+            let resp = req.send().await.map_err(|e| map_reqwest_err(backend, e))?;
+            let status = resp.status();
+            if status.is_success() {
+                Ok(format!("Loaded '{model_id}' on unsloth"))
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Unsupported,
+                    message: format!(
+                        "unsloth at {base} does not expose /api/models/load (HTTP {status}); load models in Unsloth Studio or via first inference request"
+                    ),
+                })
+            } else {
+                warn!(status = %status, model = %model_id, "unsloth model load failed");
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("unsloth returned HTTP {status} while loading '{model_id}'"),
+                })
+            }
+        }
+        BackendKind::Strata => {
+            let url = format!("{base}/api/models/load");
+            let payload = serde_json::json!({ "model": model_id });
+            let resp = client
+                .post(&url)
+                .timeout(ACTION_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_err(backend, e))?;
+            let status = resp.status();
+            if status.is_success() {
+                Ok(format!("Loaded '{model_id}' on strata"))
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Unsupported,
+                    message: format!(
+                        "strata at {base} does not expose /api/models/load (HTTP {status})"
+                    ),
+                })
+            } else {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("strata returned HTTP {status} while loading '{model_id}'"),
+                })
+            }
+        }
+        BackendKind::LlamaServer => Err(ModelActionError {
+            kind: ModelActionErrorKind::Unsupported,
+            message: "llama-server is managed externally; load control is unsupported".to_string(),
+        }),
+    }
+}
+
+pub async fn unload_model(
+    client: &reqwest::Client,
+    config: &AppConfig,
+    backend: BackendKind,
+    model_id: &str,
+) -> Result<String, ModelActionError> {
+    let base = backend_base_url(config, backend).trim_end_matches('/');
+    match backend {
+        BackendKind::Ollama => {
+            let url = format!("{base}/api/generate");
+            let payload = serde_json::json!({
+                "model": model_id,
+                "prompt": "",
+                "stream": false,
+                "keep_alive": 0,
+            });
+            let resp = client
+                .post(&url)
+                .timeout(ACTION_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_err(backend, e))?;
+            if resp.status().is_success() {
+                Ok(format!("Unloaded '{model_id}' from ollama"))
+            } else {
+                let status = resp.status();
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("ollama returned HTTP {status} while unloading '{model_id}'"),
+                })
+            }
+        }
+        BackendKind::Unsloth => {
+            let api_key = config.resolve_unsloth_api_key();
+            let url = format!("{base}/api/models/unload");
+            let payload = serde_json::json!({ "model": model_id });
+            let req = apply_auth(client.post(&url).timeout(ACTION_TIMEOUT).json(&payload), api_key.as_ref());
+            let resp = req.send().await.map_err(|e| map_reqwest_err(backend, e))?;
+            let status = resp.status();
+            if status.is_success() {
+                Ok(format!("Unloaded '{model_id}' from unsloth"))
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Unsupported,
+                    message: format!(
+                        "unsloth at {base} does not expose /api/models/unload (HTTP {status}); unload models in Unsloth Studio"
+                    ),
+                })
+            } else {
+                warn!(status = %status, model = %model_id, "unsloth model unload failed");
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("unsloth returned HTTP {status} while unloading '{model_id}'"),
+                })
+            }
+        }
+        BackendKind::Strata => {
+            let url = format!("{base}/api/models/unload");
+            let payload = serde_json::json!({ "model": model_id });
+            let resp = client
+                .post(&url)
+                .timeout(ACTION_TIMEOUT)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| map_reqwest_err(backend, e))?;
+            let status = resp.status();
+            if status.is_success() {
+                Ok(format!("Unloaded '{model_id}' from strata"))
+            } else if status == reqwest::StatusCode::NOT_FOUND
+                || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Unsupported,
+                    message: format!(
+                        "strata at {base} does not expose /api/models/unload (HTTP {status})"
+                    ),
+                })
+            } else {
+                Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format!("strata returned HTTP {status} while unloading '{model_id}'"),
+                })
+            }
+        }
+        BackendKind::LlamaServer => Err(ModelActionError {
+            kind: ModelActionErrorKind::Unsupported,
+            message: "llama-server is managed externally; unload control is unsupported".to_string(),
+        }),
+    }
+}
+
+fn map_reqwest_err(backend: BackendKind, err: reqwest::Error) -> ModelActionError {
+    if err.is_connect() || err.is_timeout() {
+        ModelActionError {
+            kind: ModelActionErrorKind::Offline,
+            message: format!("{backend} backend is offline or unreachable"),
+        }
+    } else {
+        ModelActionError {
+            kind: ModelActionErrorKind::Upstream,
+            message: format!("{backend} request failed: {}", err.without_url()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_and_caps_at_15s() {
+        let b1 = next_backoff(INITIAL_BACKOFF);
+        assert_eq!(b1, Duration::from_secs(3));
+        let b2 = next_backoff(b1);
+        assert_eq!(b2, Duration::from_secs(6));
+        let b3 = next_backoff(b2);
+        assert_eq!(b3, Duration::from_secs(12));
+        let b4 = next_backoff(b3);
+        assert_eq!(b4, Duration::from_secs(15));
+        let b5 = next_backoff(b4);
+        assert_eq!(b5, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn parse_openai_models_detects_loaded_flag() {
+        let payload = serde_json::json!({
+            "data": [
+                {"id": "Qwen4-35B-A3B/UD-Q4_K_XL", "loaded": true, "context_length": 65536},
+                {"id": "Inkling-2-Mini/UD-Q4_K_XL", "loaded": false}
+            ]
+        });
+        let (state, meta) = parse_openai_models_payload(&payload);
+        assert!(state.online);
+        assert_eq!(state.models.len(), 2);
+        assert_eq!(state.loaded_models, vec!["Qwen4-35B-A3B/UD-Q4_K_XL"]);
+        assert_eq!(
+            meta.get("Qwen4-35B-A3B/UD-Q4_K_XL")
+                .and_then(|m| m.context_length),
+            Some(65536)
+        );
+    }
+}
