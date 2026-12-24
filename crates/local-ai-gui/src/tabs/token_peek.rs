@@ -49,6 +49,9 @@ pub struct TokenPeekTabState {
     pub frozen_buffer: String,
     pub frozen_model: String,
     pub clear_peek_requested: Option<Option<String>>,
+    /// Distance scrolled up from the live bottom frontier (`0.0` = pinned to latest output).
+    pub scroll_from_bottom: f32,
+    pub scroll_grab_offset: f32,
 }
 
 impl Default for TokenPeekTabState {
@@ -64,6 +67,8 @@ impl Default for TokenPeekTabState {
             frozen_buffer: String::new(),
             frozen_model: String::new(),
             clear_peek_requested: None,
+            scroll_from_bottom: 0.0,
+            scroll_grab_offset: 0.0,
         }
     }
 }
@@ -218,9 +223,29 @@ pub fn show_token_peek_fullscreen(
                 TEXT_MUTED,
             );
         } else if state.mode_idx == 1 {
-            draw_markdown_stage(ui, body_rect, clear_top_y, display_text, show_cursor, StageMode::Focus);
+            draw_markdown_stage(
+                ui,
+                area,
+                body_rect,
+                clear_top_y,
+                display_text,
+                show_cursor,
+                StageMode::Focus,
+                &mut state.scroll_from_bottom,
+                &mut state.scroll_grab_offset,
+            );
         } else {
-            draw_markdown_stage(ui, body_rect, clear_top_y, display_text, show_cursor, StageMode::Flow);
+            draw_markdown_stage(
+                ui,
+                area,
+                body_rect,
+                clear_top_y,
+                display_text,
+                show_cursor,
+                StageMode::Flow,
+                &mut state.scroll_from_bottom,
+                &mut state.scroll_grab_offset,
+            );
         }
     });
 
@@ -299,11 +324,15 @@ pub fn show_token_peek_fullscreen(
             ui.row_in_rect("peek_glass_right", right_rect, |ui| {
                 ui.spacing = 0.0;
                 let modes = ["Flow", "Focus"];
+                let prev_mode = state.mode_idx;
                 ui.add(
                     Segmented::new(&mut state.mode_idx, &modes)
                         .width(mode_w)
                         .scale(0.86),
                 );
+                if state.mode_idx != prev_mode {
+                    state.scroll_from_bottom = 0.0;
+                }
                 ui.space(8.0);
 
                 let pause_label = if state.paused { "Resume" } else { "Pause" };
@@ -327,6 +356,7 @@ pub fn show_token_peek_fullscreen(
             .cloned()
             .flatten();
         state.auto_switched_at = Instant::now();
+        state.scroll_from_bottom = 0.0;
         if state.paused {
             state.frozen_buffer.clear();
             state.frozen_model.clear();
@@ -338,6 +368,7 @@ pub fn show_token_peek_fullscreen(
             state.paused = false;
             state.frozen_buffer.clear();
             state.frozen_model.clear();
+            state.scroll_from_bottom = 0.0;
         } else {
             state.frozen_buffer = active_buffer.to_string();
             state.frozen_model = active_model.to_string();
@@ -356,6 +387,7 @@ pub fn show_token_peek_fullscreen(
         state.frozen_buffer.clear();
         state.frozen_model.clear();
         state.paused = false;
+        state.scroll_from_bottom = 0.0;
     }
 }
 
@@ -947,14 +979,19 @@ struct CodeVisualRow {
 }
 
 /// Renders streaming Markdown in either `Flow` (full-screen feed) or `Focus` (large
-/// centered spotlight reader) mode using the same syntax-highlighted block & inline parser.
+/// centered spotlight reader) mode using the same syntax-highlighted block & inline parser,
+/// with wheel scrolling and a sleek dark-mode scrollbar thumb when content overflows.
+#[allow(clippy::too_many_arguments)]
 fn draw_markdown_stage(
     ui: &mut Ui,
+    stage_area: Rect,
     body: Rect,
     clear_top_y: f32,
     text: &str,
     show_cursor: bool,
     mode: StageMode,
+    scroll_from_bottom: &mut f32,
+    scroll_grab_offset: &mut f32,
 ) {
     let is_focus = mode == StageMode::Focus;
     let max_measure = if is_focus { 920.0 } else { 1520.0 };
@@ -1162,32 +1199,67 @@ fn draw_markdown_stage(
     let visible_below_bar = (body.max.y - clear_top_y).max(80.0);
 
     // Stage geometry differs cleanly between Flow (full viewport) and Focus (centered spotlight).
-    let (clip_rect, offset_y, fade_start_y, fade_end_y, fade_floor) = if is_focus {
-        let spotlight_h = (visible_below_bar * 0.68).clamp(220.0, 500.0);
-        let stage_top = clear_top_y + (visible_below_bar - spotlight_h) * 0.5;
-        let stage_bottom = stage_top + spotlight_h;
-        let off = if total_h <= spotlight_h {
-            stage_top + (spotlight_h - total_h) * 0.5
+    let (clip_rect, view_h, base_offset_y, fade_start_y, fade_end_y, fade_floor, track_top, track_bottom) =
+        if is_focus {
+            let spotlight_h = (visible_below_bar * 0.68).clamp(220.0, 500.0);
+            let stage_top = clear_top_y + (visible_below_bar - spotlight_h) * 0.5;
+            let stage_bottom = stage_top + spotlight_h;
+            let base_off = if total_h <= spotlight_h {
+                stage_top + (spotlight_h - total_h) * 0.5
+            } else {
+                stage_bottom - total_h
+            };
+            let rect_clip = Rect::from_min_size(
+                vec2(body.min.x, stage_top),
+                vec2(body.width(), spotlight_h),
+            )
+            .intersect(ui.clip);
+            let fade_band = (spotlight_h * 0.24).clamp(64.0, 120.0);
+            (
+                rect_clip,
+                spotlight_h,
+                base_off,
+                stage_top + fade_band,
+                stage_top + 4.0,
+                0.08,
+                stage_top + 4.0,
+                stage_bottom - 4.0,
+            )
         } else {
-            stage_bottom - total_h
+            // Flow mode: vertically center short streams; bottom-anchor full streams at steady frontier.
+            let base_off = if total_h < visible_below_bar * 0.60 {
+                clear_top_y + (visible_below_bar - total_h) * 0.45
+            } else {
+                body.max.y - total_h
+            };
+            let fade_band = (visible_below_bar * 0.16).clamp(48.0, 96.0);
+            (
+                body.intersect(ui.clip),
+                visible_below_bar,
+                base_off,
+                clear_top_y + fade_band,
+                body.min.y + 8.0,
+                0.14,
+                clear_top_y,
+                body.max.y - 2.0,
+            )
         };
-        let rect_clip = Rect::from_min_size(
-            vec2(body.min.x, stage_top),
-            vec2(body.width(), spotlight_h),
-        )
-        .intersect(ui.clip);
-        let fade_band = (spotlight_h * 0.24).clamp(64.0, 120.0);
-        (rect_clip, off, stage_top + fade_band, stage_top + 4.0, 0.08)
-    } else {
-        // Flow mode: vertically center short streams; bottom-anchor full streams at steady frontier.
-        let off = if total_h < visible_below_bar * 0.60 {
-            clear_top_y + (visible_below_bar - total_h) * 0.45
-        } else {
-            body.max.y - total_h
-        };
-        let fade_band = (visible_below_bar * 0.16).clamp(48.0, 96.0);
-        (body.intersect(ui.clip), off, clear_top_y + fade_band, body.min.y + 8.0, 0.14)
-    };
+
+    // Scroll handling (mouse wheel + draggable thumb) when content exceeds the visible viewport.
+    let max_scroll = (total_h - view_h).max(0.0);
+    *scroll_from_bottom = scroll_from_bottom.clamp(0.0, max_scroll);
+    if max_scroll > 1.0 {
+        let scroll_id = ui.make_id("peek_scroll");
+        let wheel = ui.ctx.scroll_area_axes(scroll_id, clip_rect, ui.layer, false, true);
+        if wheel.y.abs() > 0.01 {
+            let next = (*scroll_from_bottom + wheel.y).clamp(0.0, max_scroll);
+            if (next - *scroll_from_bottom).abs() > 0.01 {
+                *scroll_from_bottom = next;
+                ui.ctx.request_repaint();
+            }
+        }
+    }
+    let offset_y = base_offset_y + *scroll_from_bottom;
 
     let alpha_for_y = |screen_y: f32| -> f32 {
         if screen_y >= fade_start_y {
@@ -1341,6 +1413,137 @@ fn draw_markdown_stage(
             vec2(3.5, ch),
         );
         p.fill(cursor_rect, Corner::Capsule, DOT_OK.alpha(0.95));
+    }
+
+    // Drop the clipped content painter before registering interactive scrollbar controls.
+    drop(p);
+
+    if max_scroll > 1.0 && track_bottom - track_top > 24.0 {
+        draw_peek_scrollbar(
+            ui,
+            stage_area,
+            track_top,
+            track_bottom,
+            view_h,
+            total_h,
+            max_scroll,
+            scroll_from_bottom,
+            scroll_grab_offset,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_peek_scrollbar(
+    ui: &mut Ui,
+    stage_area: Rect,
+    track_top: f32,
+    track_bottom: f32,
+    view_h: f32,
+    total_h: f32,
+    max_scroll: f32,
+    scroll_from_bottom: &mut f32,
+    scroll_grab_offset: &mut f32,
+) {
+    let track_h = (track_bottom - track_top).max(24.0);
+    let bar_x_right = stage_area.max.x - 9.0;
+    let thumb_len = ((view_h / total_h) * track_h).clamp(32.0f32.min(track_h), track_h);
+    let usable_travel = (track_h - thumb_len).max(1.0);
+
+    // `top_frac = 0.0` at oldest top content, `1.0` at live bottom frontier.
+    let top_frac = (1.0 - (*scroll_from_bottom / max_scroll)).clamp(0.0, 1.0);
+    let thumb_y = track_top + usable_travel * top_frac;
+
+    let hit_rect = Rect::from_min_size(
+        vec2(bar_x_right - 12.0, track_top),
+        vec2(16.0, track_h),
+    );
+    let bar_id = ui.make_id("peek_scrollbar_track");
+    let resp = ui.interact(bar_id, hit_rect, Sense::Drag);
+    if resp.hovered || resp.held {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    if resp.pressed {
+        let py = ui.ctx.input.press_origin.y;
+        if py >= thumb_y && py <= thumb_y + thumb_len {
+            *scroll_grab_offset = py - thumb_y;
+        } else {
+            // Clicking directly on the track centers the thumb under the cursor.
+            *scroll_grab_offset = thumb_len * 0.5;
+            let new_top = ((py - *scroll_grab_offset - track_top) / usable_travel).clamp(0.0, 1.0);
+            *scroll_from_bottom = ((1.0 - new_top) * max_scroll).clamp(0.0, max_scroll);
+            ui.ctx.request_repaint();
+        }
+    }
+    if resp.held
+        && let Some(ptr) = resp.pointer
+    {
+        let new_top = ((ptr.y - *scroll_grab_offset - track_top) / usable_travel).clamp(0.0, 1.0);
+        let next = ((1.0 - new_top) * max_scroll).clamp(0.0, max_scroll);
+        if (next - *scroll_from_bottom).abs() > 0.01 {
+            *scroll_from_bottom = next;
+            ui.ctx.request_repaint();
+        }
+    }
+
+    let hot = ui
+        .ctx
+        .animate_bool(bar_id.with("hot"), resp.hovered || resp.held, Tuning::SNAP);
+    let bw = 4.0 + 2.5 * hot;
+    let track_rect = Rect::from_min_size(
+        vec2(bar_x_right - 4.0, track_top),
+        vec2(4.0, track_h),
+    );
+    let recomputed_top = (1.0 - (*scroll_from_bottom / max_scroll)).clamp(0.0, 1.0);
+    let drawn_thumb_y = track_top + usable_travel * recomputed_top;
+    let thumb_rect = Rect::from_min_size(
+        vec2(bar_x_right - bw, drawn_thumb_y),
+        vec2(bw, thumb_len),
+    );
+
+    let mut p = ui.ctx.painter(ui.layer, stage_area.intersect(ui.clip));
+    p.fill(track_rect, Corner::Capsule, Color::white(0.07 + 0.04 * hot));
+    p.fill(thumb_rect, Corner::Capsule, Color::white(0.30 + 0.28 * hot));
+    drop(p);
+
+    // Subtle "↓ Live" pill when scrolled away from the bottom frontier.
+    if *scroll_from_bottom > 24.0 {
+        let st = TextStyle::new(11.0).weight(Weight::Semibold);
+        let lay = ui.layout_text("↓ Live", &st);
+        let pill_w = lay.size.x + 18.0;
+        let pill_h = 24.0;
+        let pill_rect = Rect::from_min_size(
+            vec2(bar_x_right - 16.0 - pill_w, track_bottom - pill_h - 4.0),
+            vec2(pill_w, pill_h),
+        );
+        let live_btn = ui.interact(ui.make_id("peek_jump_live"), pill_rect, Sense::Click);
+        if live_btn.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let lhov = ui
+            .ctx
+            .animate_bool(live_btn.id.with("hov"), live_btn.hovered, Tuning::SNAP);
+        let mut p = ui.ctx.painter(ui.layer, stage_area.intersect(ui.clip));
+        p.fill(pill_rect, Corner::Capsule, BG_ELEVATED.lerp(BG_ACTIVE, lhov));
+        p.stroke(
+            pill_rect,
+            Corner::Capsule,
+            1.0,
+            BORDER.lerp(BORDER_STRONG, lhov),
+        );
+        p.text(
+            vec2(
+                pill_rect.center().x - lay.size.x * 0.5,
+                pill_rect.center().y - lay.size.y * 0.5,
+            ),
+            &lay,
+            TEXT_PRIMARY,
+        );
+        if live_btn.clicked() {
+            *scroll_from_bottom = 0.0;
+            ui.ctx.request_repaint();
+        }
     }
 }
 

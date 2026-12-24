@@ -547,3 +547,49 @@ fn render_peek_focus_spotlight_markdown() {
         "Runaway repaint detected on tab_1_peek_focus.png"
     );
 }
+
+#[test]
+fn render_peek_scrolled_with_scrollbar() {
+    let (out_dir, _tmp_guard) = screenshot_output_dir();
+    let (width, height) = (1280u32, 800u32);
+    let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
+    let mut app = DashApp::with_demo_data(1);
+    app.set_accent_preset(AccentPreset::ProMonochrome);
+    app.set_peek_mode(1); // Focus spotlight overflows demo Markdown so scrollbar is visible
+    app.setup(&mut h.ctx);
+    h.settle(&mut app, 2.0);
+    let before = h.pixels();
+
+    // Move cursor onto the Peek stage and scroll up toward earlier thinking/code.
+    h.step(
+        &mut app,
+        1.0 / 60.0,
+        &[Event::PointerMoved(vec2(640.0, 420.0))],
+    );
+    for _ in 0..6 {
+        h.step(
+            &mut app,
+            1.0 / 60.0,
+            &[Event::Scroll(vec2(0.0, 120.0))],
+        );
+    }
+    h.settle(&mut app, 2.0);
+    let wants_repaint = h.ctx.wants_repaint();
+    let after = h.pixels();
+    let changed = diff_fraction(&before, &after);
+    assert!(
+        changed > 0.01,
+        "Expected wheel scroll on Peek stage to shift content (diff={changed:.4})"
+    );
+    assert_oled_black_gutters("tab_1_peek_scrolled.png", &after, width, height);
+    let out_path = out_dir.join("tab_1_peek_scrolled.png");
+    let (luma_mean, luma_std, luma_min, luma_max, distinct_colors) =
+        save_and_verify_png(&out_path, width, height, &after);
+    println!(
+        "RENDERED tab_1_peek_scrolled.png ({width}x{height}): diff={changed:.3} mean={luma_mean:.2} std={luma_std:.2} range=[{luma_min},{luma_max}] distinct>={distinct_colors} wants_repaint={wants_repaint}"
+    );
+    assert!(
+        !wants_repaint,
+        "Runaway repaint detected on tab_1_peek_scrolled.png"
+    );
+}
