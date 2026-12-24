@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,8 @@ use rust_glass::Waker;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-const MAX_PEEK_CHARS: usize = 4000;
+const MAX_PEEK_CHARS: usize = 8000;
+const MAX_TRACKED_PEEK_MODELS: usize = 16;
 const MAX_QUICK_OUTPUT_CHARS: usize = 8000;
 
 /// Configured target daemon node (e.g. Local or a remote GPU box).
@@ -33,6 +35,9 @@ pub struct LiveDataState {
     pub peek_buffer: String,
     pub peek_model: String,
     pub peek_tps: f64,
+    /// Bounded per-model streaming buffers so concurrent models never interleave.
+    pub peek_buffers: BTreeMap<String, String>,
+    pub peek_model_tps: BTreeMap<String, f64>,
     pub connected: bool,
     pub last_error: Option<String>,
     pub quick_prompt_output: String,
@@ -54,6 +59,8 @@ impl Default for LiveDataState {
             peek_buffer: String::new(),
             peek_model: String::new(),
             peek_tps: 0.0,
+            peek_buffers: BTreeMap::new(),
+            peek_model_tps: BTreeMap::new(),
             connected: false,
             last_error: None,
             quick_prompt_output: String::new(),
@@ -171,6 +178,20 @@ impl DaemonClientHandle {
         if let Ok(mut g) = self.state.lock() {
             g.peek_buffer.clear();
             g.peek_tps = 0.0;
+            g.peek_buffers.clear();
+            g.peek_model_tps.clear();
+        }
+        wake_ui(&self.waker);
+    }
+
+    pub fn clear_peek_model(&self, model: &str) {
+        if let Ok(mut g) = self.state.lock() {
+            g.peek_buffers.remove(model);
+            g.peek_model_tps.remove(model);
+            if g.peek_model == model {
+                g.peek_buffer.clear();
+                g.peek_tps = 0.0;
+            }
         }
         wake_ui(&self.waker);
     }
@@ -211,10 +232,19 @@ fn ws_stream_url(base_url: &str) -> String {
 
 fn push_bounded(buf: &mut String, addition: &str, max_chars: usize) {
     buf.push_str(addition);
+    if max_chars == 0 {
+        buf.clear();
+        return;
+    }
     let char_count = buf.chars().count();
     if char_count > max_chars {
         let drop_chars = char_count - max_chars;
-        if let Some((byte_idx, _)) = buf.char_indices().nth(drop_chars) {
+        if let Some((mut byte_idx, _)) = buf.char_indices().nth(drop_chars) {
+            // Prefer trimming on a newline boundary nearby so lines and code fences stay intact.
+            // Scan raw bytes instead of slicing `byte_idx + 256`, which can split multi-byte UTF-8.
+            if let Some(rel_nl) = buf[byte_idx..].bytes().take(256).position(|b| b == b'\n') {
+                byte_idx += rel_nl + 1;
+            }
             buf.drain(..byte_idx);
         }
     }
@@ -342,7 +372,13 @@ async fn run_model_action(
             Ok(res) => format!("{} failed: {}", res.model, res.message),
             Err(_) => format!("{action} sent for {model}"),
         },
-        Ok(resp) => format!("{action} {model} failed (HTTP {})", resp.status().as_u16()),
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            match resp.json::<ModelActionResponse>().await {
+                Ok(res) if !res.message.is_empty() => res.message,
+                _ => format!("{action} {model} failed (HTTP {code})"),
+            }
+        }
         Err(_) => format!("Daemon offline while requesting {action} for {model}"),
     };
     if let Ok(mut g) = state.lock() {
@@ -398,14 +434,39 @@ async fn run_benchmark_task(
                     }
                 }
                 if res.ok {
-                    format!("Benchmark complete: {model} ({speed:.1} tok/s)")
+                    if speed > 0.0 {
+                        format!("Benchmark complete: {model} ({speed:.1} tok/s)")
+                    } else {
+                        format!("Benchmark complete: {model}")
+                    }
                 } else {
                     format!("Benchmark failed: {model}")
                 }
             }
             Err(_) => format!("Benchmark response unreadable for {model}"),
         },
-        Ok(resp) => format!("Benchmark {model} HTTP {}", resp.status().as_u16()),
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            match resp.json::<BenchmarkRunResponse>().await {
+                Ok(res) => {
+                    let err_msg = res.record.error.clone();
+                    let key = res.record.key();
+                    if let Ok(mut g) = state.lock() {
+                        if let Some(existing) = g.benchmarks.iter_mut().find(|r| r.key() == key) {
+                            *existing = res.record;
+                        } else {
+                            g.benchmarks.push(res.record);
+                        }
+                    }
+                    if err_msg.is_empty() {
+                        format!("Benchmark {model} failed (HTTP {code})")
+                    } else {
+                        format!("Benchmark {model} failed: {err_msg}")
+                    }
+                }
+                Err(_) => format!("Benchmark {model} HTTP {code}"),
+            }
+        }
         Err(_) => format!("Benchmark request failed for {model}"),
     };
 
@@ -472,22 +533,33 @@ async fn run_quick_prompt_task(
                             break;
                         }
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-                            && let Some(delta) = val
+                            && let Some(d_obj) = val
                                 .get("choices")
                                 .and_then(|c| c.get(0))
                                 .and_then(|c| c.get("delta"))
-                                .and_then(|d| d.get("content"))
+                            && let Some(delta) = d_obj
+                                .get("content")
                                 .and_then(|s| s.as_str())
-                            && !delta.is_empty()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    d_obj
+                                        .get("reasoning_content")
+                                        .and_then(|s| s.as_str())
+                                        .filter(|s| !s.is_empty())
+                                })
+                                .or_else(|| {
+                                    d_obj
+                                        .get("reasoning")
+                                        .and_then(|s| s.as_str())
+                                        .filter(|s| !s.is_empty())
+                                })
                         {
                             emitted_tokens = emitted_tokens.saturating_add(1);
                             let secs = started.elapsed().as_secs_f64().max(0.05);
                             let tps = emitted_tokens as f64 / secs;
                             if let Ok(mut g) = state.lock() {
                                 push_bounded(&mut g.quick_prompt_output, delta, MAX_QUICK_OUTPUT_CHARS);
-                                push_bounded(&mut g.peek_buffer, delta, MAX_PEEK_CHARS);
-                                g.peek_model = model.clone();
-                                g.peek_tps = tps;
+                                push_peek_for_model(&mut g, &model, delta, tps, false);
                             }
                             wake_ui(&waker);
                         }
@@ -534,15 +606,7 @@ fn handle_stream_event(
                 decode_tps,
                 done,
             } => {
-                if !token.is_empty() {
-                    push_bounded(&mut g.peek_buffer, &token, MAX_PEEK_CHARS);
-                }
-                g.peek_model = model;
-                if decode_tps > 0.0 {
-                    g.peek_tps = decode_tps;
-                } else if done {
-                    g.peek_tps = 0.0;
-                }
+                push_peek_for_model(&mut g, &model, &token, decode_tps, done);
             }
             StreamEvent::BenchmarkProgress {
                 model,
@@ -737,6 +801,55 @@ async fn worker_loop(
     }
 }
 
+fn push_peek_for_model(
+    g: &mut LiveDataState,
+    model: &str,
+    token: &str,
+    decode_tps: f64,
+    done: bool,
+) {
+    if !model.is_empty() {
+        if !g.peek_buffers.contains_key(model) && g.peek_buffers.len() >= MAX_TRACKED_PEEK_MODELS {
+            // Keep memory strictly bounded overnight by evicting the first idle key if full.
+            let evict_key = g
+                .peek_buffers
+                .keys()
+                .find(|k| g.peek_model_tps.get(*k).copied().unwrap_or(0.0) <= 0.0)
+                .cloned()
+                .or_else(|| g.peek_buffers.keys().next().cloned());
+            if let Some(k) = evict_key {
+                g.peek_buffers.remove(&k);
+                g.peek_model_tps.remove(&k);
+            }
+        }
+        let entry = g.peek_buffers.entry(model.to_string()).or_default();
+        if !token.is_empty() {
+            push_bounded(entry, token, MAX_PEEK_CHARS);
+        }
+        if done && !entry.trim().is_empty() && !entry.ends_with("\n\n───\n\n") {
+            push_bounded(entry, "\n\n───\n\n", MAX_PEEK_CHARS);
+        }
+        if done {
+            g.peek_model_tps.insert(model.to_string(), 0.0);
+        } else if decode_tps > 0.0 {
+            g.peek_model_tps.insert(model.to_string(), decode_tps);
+        }
+    }
+
+    if !token.is_empty() {
+        push_bounded(&mut g.peek_buffer, token, MAX_PEEK_CHARS);
+    }
+    if done && !g.peek_buffer.trim().is_empty() && !g.peek_buffer.ends_with("\n\n───\n\n") {
+        push_bounded(&mut g.peek_buffer, "\n\n───\n\n", MAX_PEEK_CHARS);
+    }
+    g.peek_model = model.to_string();
+    if done {
+        g.peek_tps = 0.0;
+    } else if decode_tps > 0.0 {
+        g.peek_tps = decode_tps;
+    }
+}
+
 fn reset_for_node(
     state: &Arc<Mutex<LiveDataState>>,
     waker: &Arc<Mutex<Option<Waker>>>,
@@ -752,8 +865,212 @@ fn reset_for_node(
         g.peek_buffer.clear();
         g.peek_model.clear();
         g.peek_tps = 0.0;
+        g.peek_buffers.clear();
+        g.peek_model_tps.clear();
         g.connected = false;
         g.last_error = Some("Connecting…".to_string());
     }
     wake_ui(waker);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn push_bounded_never_panics_on_multibyte_utf8_boundaries() {
+        // Place multi-byte chars (2-byte, 3-byte em dash '—' / '•', 4-byte emoji) at every
+        // alignment around the 256-byte newline lookahead window.
+        let fillers = ["—", "•", "→", "é", "🚀", "日本語"];
+        for filler in fillers {
+            for pad in 0..=270 {
+                let mut buf = "x".repeat(pad);
+                buf.push_str(filler);
+                buf.push_str(&"a".repeat(32));
+                buf.push('\n');
+                buf.push_str("tail");
+                let addition = "—end";
+                push_bounded(&mut buf, addition, 40);
+                assert!(buf.ends_with("—end"));
+                assert!(buf.len() < 400);
+            }
+        }
+
+        // Exact regression of the live crash: '—' spanning bytes 257..260 past byte_idx.
+        let mut reg = String::new();
+        reg.push_str(&"p".repeat(100)); // dropped prefix
+        reg.push_str(&"a".repeat(257));
+        reg.push('—');
+        reg.push_str(&"b".repeat(40));
+        push_bounded(&mut reg, "ok", 302);
+        assert!(reg.ends_with("ok"));
+        assert!(reg.contains('—'));
+    }
+
+    #[test]
+    fn push_bounded_prefers_nearby_newline_and_handles_edges() {
+        // drop_chars = 5 lands inside "dropme", advances cleanly to first '\n'.
+        let mut buf = "dropme\nkeep line 1\nkeep line 2".to_string();
+        push_bounded(&mut buf, "!", 26);
+        assert_eq!(buf, "keep line 1\nkeep line 2!");
+
+        // drop_chars = 7 lands at 'k' of "keep line 1", advances cleanly to second '\n'.
+        let mut buf2 = "dropme\nkeep line 1\nkeep line 2".to_string();
+        push_bounded(&mut buf2, "!", 24);
+        assert_eq!(buf2, "keep line 2!");
+
+        // Newline further than 256 bytes falls back cleanly to exact char boundary.
+        let mut long = format!("{}{}\nend", "a".repeat(50), "b".repeat(300));
+        push_bounded(&mut long, "", 304);
+        assert!(long.ends_with("\nend"));
+
+        // Zero cap clears buffer cleanly.
+        let mut z = "hello".to_string();
+        push_bounded(&mut z, " world", 0);
+        assert!(z.is_empty());
+    }
+
+    #[test]
+    fn push_peek_for_model_isolates_evicts_and_stays_bounded_with_utf8() {
+        let mut g = LiveDataState::default();
+        let chunk = "token — • → 🚀\n";
+        for _ in 0..800 {
+            push_peek_for_model(&mut g, "ornith", chunk, 45.2, false);
+        }
+        assert!(g.peek_buffers["ornith"].chars().count() <= MAX_PEEK_CHARS);
+        assert!((g.peek_model_tps["ornith"] - 45.2).abs() < 0.01);
+
+        // Concurrent model does not overwrite ornith's buffer.
+        push_peek_for_model(&mut g, "qwen4-strata", "hello", 60.0, true);
+        assert!(g.peek_buffers["qwen4-strata"].ends_with("\n\n───\n\n"));
+        assert_eq!(g.peek_model_tps["qwen4-strata"], 0.0);
+        assert!(g.peek_buffers["ornith"].contains("token"));
+
+        // Eviction caps tracked models at MAX_TRACKED_PEEK_MODELS.
+        for i in 0..(MAX_TRACKED_PEEK_MODELS + 5) {
+            push_peek_for_model(&mut g, &format!("m-{i}"), "hi", 0.0, true);
+        }
+        assert!(g.peek_buffers.len() <= MAX_TRACKED_PEEK_MODELS);
+    }
+
+    #[test]
+    fn daemon_client_survives_multibyte_ws_flood_and_keeps_models() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (addr, _server_task, expected_models, expected_slots) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+            let addr = listener.local_addr().expect("mock addr");
+
+            // Reuse the app's real DashboardSnapshot struct so mock schema can never drift.
+            let snapshot = crate::app::build_demo_live_state()
+                .snapshot
+                .expect("demo snapshot");
+            let expected_models = snapshot.models.len();
+            let expected_slots = snapshot.slots.len();
+            let snap_body = serde_json::to_string(&snapshot).expect("serialize snapshot");
+
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let snap_body = snap_body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.peek(&mut buf).await else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if head.starts_with("GET /api/v1/stream") {
+                            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                                return;
+                            };
+                            // Flood > MAX_PEEK_CHARS with em dashes, bullets, and emoji at varied offsets.
+                            let piece = "alpha — beta • gamma → delta 🚀\n".to_string();
+                            for i in 0..420 {
+                                let ev = StreamEvent::TokenPeek {
+                                    model: "ornith".to_string(),
+                                    backend: BackendKind::Unsloth,
+                                    token: format!("{i}: {piece}"),
+                                    decode_tps: 55.0,
+                                    done: false,
+                                };
+                                let txt = serde_json::to_string(&ev).expect("serialize ev");
+                                if ws.send(Message::Text(txt.into())).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let done_ev = StreamEvent::TokenPeek {
+                                model: "ornith".to_string(),
+                                backend: BackendKind::Unsloth,
+                                token: String::new(),
+                                decode_tps: 0.0,
+                                done: true,
+                            };
+                            let _ = ws
+                                .send(Message::Text(
+                                    serde_json::to_string(&done_ev).expect("done").into(),
+                                ))
+                                .await;
+                            let _ = tokio::time::sleep(Duration::from_secs(2)).await;
+                        } else {
+                            let _ = stream.read(&mut buf).await;
+                            let body = if head.starts_with("GET /api/v1/snapshot") {
+                                snap_body
+                            } else if head.starts_with("GET /api/v1/history") {
+                                r#"{"window":"15m","buckets":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/benchmarks") {
+                                r#"{"benchmarks":[]}"#.to_string()
+                            } else {
+                                "{}".to_string()
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            (addr, server_task, expected_models, expected_slots)
+        });
+
+        let client = DaemonClientHandle::spawn(NodeTarget {
+            name: "Mock".to_string(),
+            base_url: format!("http://{addr}"),
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_done = false;
+        while std::time::Instant::now() < deadline {
+            let st = client.snapshot_state();
+            if st.connected
+                && st
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.models.len() == expected_models && s.slots.len() == expected_slots)
+                && st
+                    .peek_buffers
+                    .get("ornith")
+                    .is_some_and(|b| b.ends_with("\n\n───\n\n") && b.contains('—'))
+            {
+                saw_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let final_state = client.snapshot_state();
+        assert!(
+            saw_done,
+            "client stopped or failed during multi-byte WS flood: connected={}, models={}, peek_len={}",
+            final_state.connected,
+            final_state.snapshot.as_ref().map(|s| s.models.len()).unwrap_or(0),
+            final_state.peek_buffers.get("ornith").map(|s| s.len()).unwrap_or(0),
+        );
+        assert!(final_state.peek_buffers["ornith"].chars().count() <= MAX_PEEK_CHARS);
+    }
 }

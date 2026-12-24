@@ -319,8 +319,21 @@ pub fn show_benchmarks_tab(
                 let badge_st = TextStyle::new(10.0).weight(Weight::Medium).mono();
 
                 let display = truncate_chars(rec.display_label(), 24);
-                let quant_meta = if !rec.quant.is_empty() && rec.context_tested > 0 {
+                let quant_meta = if rec.status.eq_ignore_ascii_case("ERROR")
+                    && !rec.error.trim().is_empty()
+                {
+                    truncate_chars(rec.error.trim(), 32)
+                } else if !rec.quant.is_empty()
+                    && rec.quant.eq_ignore_ascii_case("IMAGE-GEN")
+                    && rec.elapsed_s > 0.0
+                {
+                    format!("IMAGE-GEN · {:.1}s / img", rec.elapsed_s)
+                } else if !rec.quant.is_empty() && rec.draft_accept_pct > 0.0 {
+                    format!("{} · {:.0}% MTP", rec.quant, rec.draft_accept_pct)
+                } else if !rec.quant.is_empty() && rec.context_tested >= 1024 {
                     format!("{} · {}K ctx", rec.quant, rec.context_tested / 1024)
+                } else if !rec.quant.is_empty() && rec.context_tested > 0 {
+                    format!("{} · {} tok", rec.quant, rec.context_tested)
                 } else if !rec.quant.is_empty() {
                     rec.quant.clone()
                 } else {

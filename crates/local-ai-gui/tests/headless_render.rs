@@ -201,7 +201,7 @@ fn band_activity(rgba: &[u8], width: u32, y_start: u32, y_end: u32, x_start: u32
 struct MeasureTabsApp {
     measured: bool,
     bar_width: f32,
-    btn_ranges: [(f32, f32); 4],
+    btn_ranges: [(f32, f32); 5],
 }
 
 impl Default for MeasureTabsApp {
@@ -209,7 +209,7 @@ impl Default for MeasureTabsApp {
         Self {
             measured: false,
             bar_width: 0.0,
-            btn_ranges: [(0.0, 0.0); 4],
+            btn_ranges: [(0.0, 0.0); 5],
         }
     }
 }
@@ -219,8 +219,9 @@ impl App for MeasureTabsApp {
         if self.measured {
             return;
         }
-        let tabs: [(Icon, &str, Option<usize>); 4] = [
+        let tabs: [(Icon, &str, Option<usize>); 5] = [
             (Icon::Flash, "Slots", Some(3)),
+            (Icon::Eye, "Peek", None),
             (Icon::Sliders, "Performance", None),
             (Icon::Layers, "Models", Some(8)),
             (Icon::Star, "Benchmarks", Some(6)),
@@ -253,36 +254,50 @@ fn render_all_tabs_themes_and_compact_size() {
     let cases = [
         ("tab_0_slots.png", 0, AccentPreset::ProMonochrome, 1280, 800),
         (
-            "tab_1_performance.png",
+            "tab_1_peek.png",
             1,
             AccentPreset::ProMonochrome,
             1280,
             800,
         ),
         (
-            "tab_2_models_settings.png",
+            "tab_1_peek_960x640.png",
+            1,
+            AccentPreset::ProMonochrome,
+            960,
+            640,
+        ),
+        (
+            "tab_2_performance.png",
             2,
             AccentPreset::ProMonochrome,
             1280,
             800,
         ),
         (
-            "tab_3_benchmarks.png",
+            "tab_3_models_settings.png",
             3,
             AccentPreset::ProMonochrome,
             1280,
             800,
         ),
         (
-            "tab_1_performance_amber.png",
-            1,
+            "tab_4_benchmarks.png",
+            4,
+            AccentPreset::ProMonochrome,
+            1280,
+            800,
+        ),
+        (
+            "tab_2_performance_amber.png",
+            2,
             AccentPreset::NocturnalAmber,
             1280,
             800,
         ),
         (
-            "tab_1_performance_960x640.png",
-            1,
+            "tab_2_performance_960x640.png",
+            2,
             AccentPreset::ProMonochrome,
             960,
             640,
@@ -298,7 +313,7 @@ fn render_all_tabs_themes_and_compact_size() {
         if preset.is_monochrome() {
             assert_oled_black_gutters(name, &rgba, w, h);
         }
-        if name == "tab_1_performance_960x640.png" {
+        if name == "tab_2_performance_960x640.png" {
             let row1 = band_activity(&rgba, w, 18, 52, 24, w - 24);
             let row2 = band_activity(&rgba, w, 63, 97, 180, w - 180);
             println!(
@@ -333,7 +348,7 @@ fn render_tab_2_settings_scrolled() {
     let (out_dir, _tmp_guard) = screenshot_output_dir();
     let (width, height) = (1280, 800);
     let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
-    let mut app = DashApp::with_demo_data(2);
+    let mut app = DashApp::with_demo_data(3);
     app.set_accent_preset(AccentPreset::ProMonochrome);
     app.setup(&mut h.ctx);
     h.settle(&mut app, 2.0);
@@ -375,8 +390,8 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     let (width, height) = (1280u32, 800u32);
 
     // Capture reference frames for each tab via direct DashApp initialization.
-    let mut refs: Vec<Vec<u8>> = Vec::with_capacity(4);
-    for tab in 0..4 {
+    let mut refs: Vec<Vec<u8>> = Vec::with_capacity(5);
+    for tab in 0..5 {
         let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
         let mut app = DashApp::with_demo_data(tab);
         app.set_accent_preset(AccentPreset::ProMonochrome);
@@ -395,7 +410,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     // otherwise use the mathematically centered x from app.rs.
     let ideal_bar_left = (width as f32) * 0.5 - measurer.bar_width * 0.5;
     let tab_center_y = 39.0f32;
-    let tab_centers: [f32; 4] = std::array::from_fn(|i| {
+    let tab_centers: [f32; 5] = std::array::from_fn(|i| {
         let (x0, x1) = measurer.btn_ranges[i];
         ideal_bar_left + (x0 + x1) * 0.5
     });
@@ -426,9 +441,10 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     };
 
     let sequence = [
-        (1usize, "Performance", 0usize),
-        (2usize, "Models", 1usize),
-        (3usize, "Benchmarks", 2usize),
+        (1usize, "Peek", 0usize),
+        (2usize, "Performance", 1usize),
+        (3usize, "Models", 2usize),
+        (4usize, "Benchmarks", 3usize),
     ];
 
     for (target, label, prev) in sequence {
@@ -459,7 +475,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
                     }
                 }
             }
-            let d_vs_all: Vec<f64> = (0..4).map(|t| diff_fraction(&frame, &refs[t])).collect();
+            let d_vs_all: Vec<f64> = (0..5).map(|t| diff_fraction(&frame, &refs[t])).collect();
             println!(
                 "DIFF_DIAG {label}: count={count} bbox=({min_x},{min_y})..({max_x},{max_y}) diff_vs_tabs={d_vs_all:.4?} last_partial={} wants_repaint={}",
                 h.last_frame_partial(),
@@ -480,7 +496,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     // Probe the bottom edge where a bottom tab bar used to live: clicks must NOT switch tabs.
     for x in [320.0f32, 520.0, 720.0, 920.0] {
         let frame = click_tab(&mut h, &mut app, x, (height - 28) as f32);
-        let d_bench = diff_fraction(&frame, &refs[3]);
+        let d_bench = diff_fraction(&frame, &refs[4]);
         assert!(
             d_bench < 0.02,
             "Bottom click at ({x}, {}) unexpectedly altered Benchmarks view (diff={d_bench:.4}) — bottom tab bar may still exist!",
@@ -492,7 +508,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     // Click back to Slots (tab 0) via the top tab bar.
     let frame_slots = click_tab(&mut h, &mut app, tab_centers[0], tab_center_y);
     let d_slots = diff_fraction(&frame_slots, &refs[0]);
-    let d_bench = diff_fraction(&frame_slots, &refs[3]);
+    let d_bench = diff_fraction(&frame_slots, &refs[4]);
     println!(
         "CLICK_TOP_TAB Slots ({:.1},{tab_center_y:.1}): diff_vs_target={d_slots:.4} diff_vs_prev={d_bench:.4}",
         tab_centers[0]
@@ -504,5 +520,30 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     assert!(
         !h.ctx.wants_repaint(),
         "Runaway repaint detected after interactive top-tab switching"
+    );
+}
+
+#[test]
+fn render_peek_focus_spotlight_markdown() {
+    let (out_dir, _tmp_guard) = screenshot_output_dir();
+    let (width, height) = (1280u32, 800u32);
+    let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
+    let mut app = DashApp::with_demo_data(1);
+    app.set_accent_preset(AccentPreset::ProMonochrome);
+    app.set_peek_mode(1); // Focus spotlight Markdown mode
+    app.setup(&mut h.ctx);
+    h.settle(&mut app, 2.0);
+    let wants_repaint = h.ctx.wants_repaint();
+    let rgba = h.pixels();
+    assert_oled_black_gutters("tab_1_peek_focus.png", &rgba, width, height);
+    let out_path = out_dir.join("tab_1_peek_focus.png");
+    let (luma_mean, luma_std, luma_min, luma_max, distinct_colors) =
+        save_and_verify_png(&out_path, width, height, &rgba);
+    println!(
+        "RENDERED tab_1_peek_focus.png ({width}x{height}): mean={luma_mean:.2} std={luma_std:.2} range=[{luma_min},{luma_max}] distinct>={distinct_colors} wants_repaint={wants_repaint}"
+    );
+    assert!(
+        !wants_repaint,
+        "Runaway repaint detected on tab_1_peek_focus.png"
     );
 }

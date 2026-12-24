@@ -16,7 +16,6 @@ use crate::theme::{
 pub struct SlotsTabState {
     pub prompt_text: String,
     pub selected_model_idx: usize,
-    pub clear_peek_requested: bool,
 }
 
 pub fn show_slots_tab(
@@ -304,78 +303,8 @@ pub fn show_slots_tab(
 
     ui.space(6.0);
 
-    // Bottom 2-column split: Token Peek + Quick Test Prompt
-    let wide = ui.available_width() >= 860.0;
-    if wide {
-        ui.grid(2, 14.0, |ui, col| {
-            if col == 0 {
-                draw_token_peek_card(ui, state, live);
-            } else {
-                draw_quick_prompt_card(ui, state, live, pending_cmds);
-            }
-        });
-    } else {
-        draw_token_peek_card(ui, state, live);
-        ui.space(8.0);
-        draw_quick_prompt_card(ui, state, live, pending_cmds);
-    }
-}
-
-fn draw_token_peek_card(ui: &mut Ui, state: &mut SlotsTabState, live: &LiveDataState) {
-    rfc_card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.styled_text(
-                "Live Token Peek",
-                TextStyle::new(13.5).weight(Weight::Semibold),
-                TEXT_PRIMARY,
-            );
-            ui.space(6.0);
-            if !live.peek_model.is_empty() {
-                draw_rfc_pill(ui, &truncate_chars(&live.peek_model, 22), None, false);
-            }
-            if live.peek_tps > 0.0 {
-                draw_rfc_pill(ui, &format_tps(live.peek_tps), Some(DOT_LIVE), true);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.styled_text(
-                "Rolling tail of the latest streamed tokens (not persisted or logged).",
-                TextStyle::new(11.5),
-                TEXT_MUTED,
-            );
-            if !live.peek_buffer.is_empty() {
-                ui.space(6.0);
-                if rfc_action_button(ui, "Clear", None, 54.0, true, false) {
-                    state.clear_peek_requested = true;
-                }
-            }
-        });
-
-        ui.space(4.0);
-        let w = ui.available_width();
-        let box_h = 196.0;
-        let box_rect = ui.allocate(vec2(w, box_h));
-        {
-            let mut p = ui.painter();
-            p.fill(box_rect, 8.0, BG_CODE);
-            p.stroke(box_rect, 8.0, 1.0, BORDER);
-        }
-
-        let inner = box_rect.shrink2(vec2(14.0, 12.0));
-        ui.in_rect("peek_text", inner, |ui| {
-            if live.peek_buffer.is_empty() {
-                ui.styled_text(
-                    "No active token stream. Send a quick prompt or trigger inference against the daemon.",
-                    TextStyle::new(12.0).mono().wrap(inner.width().max(120.0)),
-                    TEXT_MUTED,
-                );
-            } else {
-                let tail = tail_chars(&live.peek_buffer, 650);
-                let st = TextStyle::new(12.0).mono().wrap(inner.width().max(120.0));
-                ui.styled_text(tail, st, TEXT_PRIMARY);
-            }
-        });
-    });
+    // Quick Test Prompt (Live Token Peek now lives in its own dedicated Peek tab).
+    draw_quick_prompt_card(ui, state, live, pending_cmds);
 }
 
 fn draw_quick_prompt_card(

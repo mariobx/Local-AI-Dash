@@ -17,6 +17,7 @@ use crate::tabs::models_settings::{
 };
 use crate::tabs::performance::{PerfTabState, show_performance_tab};
 use crate::tabs::slots::{SlotsTabState, show_slots_tab};
+use crate::tabs::token_peek::{TokenPeekTabState, show_token_peek_fullscreen};
 use crate::theme::{
     AccentPreset, BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, apply_theme, draw_ambient_backdrop, draw_header_stat_pill, draw_status_dot,
@@ -24,7 +25,7 @@ use crate::theme::{
     truncate_chars,
 };
 
-const TAB_COUNT: usize = 4;
+const TAB_COUNT: usize = 5;
 
 struct StatPillSpec {
     label: Option<&'static str>,
@@ -41,6 +42,7 @@ pub struct DashApp {
     appearance: UiAppearanceState,
     perf_state: PerfTabState,
     slots_state: SlotsTabState,
+    peek_state: TokenPeekTabState,
     models_state: ModelsSettingsState,
     bench_state: BenchTabState,
     client: Option<DaemonClientHandle>,
@@ -79,6 +81,7 @@ impl DashApp {
             appearance,
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
+            peek_state: TokenPeekTabState::default(),
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
             client: Some(client),
@@ -109,6 +112,7 @@ impl DashApp {
             appearance: UiAppearanceState::default(),
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
+            peek_state: TokenPeekTabState::default(),
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
             client: None,
@@ -123,6 +127,10 @@ impl DashApp {
 
     pub fn set_tab(&mut self, tab: usize) {
         self.selected_tab = tab.min(TAB_COUNT - 1);
+    }
+
+    pub fn set_peek_mode(&mut self, mode_idx: usize) {
+        self.peek_state.mode_idx = mode_idx.min(1);
     }
 
     pub fn set_appearance(
@@ -250,29 +258,43 @@ impl App for DashApp {
         let header_rect = rect(pad_x, 10.0, screen.width() - pad_x * 2.0, header_h);
         let main_rect = rect(pad_x, 0.0, screen.width() - pad_x * 2.0, screen.height());
 
-        // 2. Main scrollable workspace — full laptop height with zero bottom tab obstruction
-        let scroll_id = match self.selected_tab {
-            0 => "main_scroll_slots",
-            1 => "main_scroll_perf",
-            2 => "main_scroll_models",
-            _ => "main_scroll_bench",
-        };
-        region(ctx, "main_page", main_rect, |ui| {
-            ScrollArea::new()
-                .id(scroll_id)
-                .insets(header_h + 22.0, 20.0)
-                .fade(14.0, 10.0)
-                .show(ui, |ui| {
-                    match self.selected_tab {
+        let header_mat = header_glass_material(
+            self.appearance.accent_preset,
+            self.appearance.glass_tint,
+            self.appearance.reduce_transparency,
+        );
+
+        // 2. Main workspace — Peek takes the full viewport; other tabs use ScrollArea.
+        if self.selected_tab == 1 {
+            let peek_rect = rect(
+                pad_x,
+                header_h + 18.0,
+                screen.width() - pad_x * 2.0,
+                (screen.height() - header_h - 30.0).max(200.0),
+            );
+            show_token_peek_fullscreen(ctx, peek_rect, header_mat, &mut self.peek_state, &live);
+        } else {
+            let scroll_id = match self.selected_tab {
+                0 => "main_scroll_slots",
+                2 => "main_scroll_perf",
+                3 => "main_scroll_models",
+                _ => "main_scroll_bench",
+            };
+            region(ctx, "main_page", main_rect, |ui| {
+                ScrollArea::new()
+                    .id(scroll_id)
+                    .insets(header_h + 22.0, 20.0)
+                    .fade(14.0, 10.0)
+                    .show(ui, |ui| match self.selected_tab {
                         0 => show_slots_tab(ui, &mut self.slots_state, &live, &mut pending_cmds),
-                        1 => show_performance_tab(
+                        2 => show_performance_tab(
                             ui,
                             &mut self.perf_state,
                             live.snapshot.as_ref(),
                             &live.history,
                             &mut pending_window,
                         ),
-                        2 => show_models_settings_tab(
+                        3 => show_models_settings_tab(
                             ui,
                             &mut self.models_state,
                             &mut self.appearance,
@@ -281,11 +303,13 @@ impl App for DashApp {
                             live.snapshot.as_ref(),
                             &mut pending_cmds,
                         ),
-                        3 => show_benchmarks_tab(ui, &mut self.bench_state, &live, &mut pending_cmds),
+                        4 => {
+                            show_benchmarks_tab(ui, &mut self.bench_state, &live, &mut pending_cmds)
+                        }
                         _ => {}
-                    }
-                });
-        });
+                    });
+            });
+        }
 
         // Precompute header data cleanly before entering panel closure.
         let snap = live.snapshot.as_ref();
@@ -294,6 +318,7 @@ impl App for DashApp {
         let bench_count = live.benchmarks.len();
         let tabs: [(Icon, &str, Option<usize>); TAB_COUNT] = [
             (Icon::Flash, "Slots", Some(slots_count)),
+            (Icon::Eye, "Peek", None),
             (Icon::Sliders, "Performance", None),
             (Icon::Layers, "Models", Some(models_count)),
             (Icon::Star, "Benchmarks", Some(bench_count)),
@@ -329,12 +354,6 @@ impl App for DashApp {
             accent.lerp(Color::WHITE, 0.22)
         };
         let show_refresh = self.client.is_some();
-
-        let header_mat = header_glass_material(
-            self.appearance.accent_preset,
-            self.appearance.glass_tint,
-            self.appearance.reduce_transparency,
-        );
 
         let mut tab_changed = false;
         let mut refresh_clicked = false;
@@ -698,13 +717,26 @@ impl App for DashApp {
             }
         }
         // Dispatch UI side effects cleanly outside borrow closures
-        if self.slots_state.clear_peek_requested {
-            self.slots_state.clear_peek_requested = false;
+        if let Some(target_model) = self.peek_state.clear_peek_requested.take() {
             if let Some(ref client) = self.client {
-                client.clear_peek();
+                match target_model {
+                    Some(ref m) => client.clear_peek_model(m),
+                    None => client.clear_peek(),
+                }
             } else if let Some(ref mut demo) = self.demo_state {
-                demo.peek_buffer.clear();
-                demo.peek_tps = 0.0;
+                if let Some(ref m) = target_model {
+                    demo.peek_buffers.remove(m);
+                    demo.peek_model_tps.remove(m);
+                    if demo.peek_model == *m {
+                        demo.peek_buffer.clear();
+                        demo.peek_tps = 0.0;
+                    }
+                } else {
+                    demo.peek_buffer.clear();
+                    demo.peek_tps = 0.0;
+                    demo.peek_buffers.clear();
+                    demo.peek_model_tps.clear();
+                }
             }
         }
         if let Some(win) = pending_window {
@@ -749,7 +781,7 @@ fn gib(v: f64) -> u64 {
     (v * 1024.0 * 1024.0 * 1024.0) as u64
 }
 
-fn build_demo_live_state() -> LiveDataState {
+pub(crate) fn build_demo_live_state() -> LiveDataState {
     let hw = HardwareSnapshot {
         ts_epoch: 1_766_500_000.0,
         cpu_busy_pct: 28.4,
@@ -1232,14 +1264,59 @@ fn build_demo_live_state() -> LiveDataState {
         },
     ];
 
+    let demo_peek = "\
+    missing = sorted(expected - live)
+    extra = sorted(live - expected)
+    detail += f\"; missing={missing} extra={extra}\"
+    return {\"name\": \"atheris\", \"ok\": ok, \"detail\": detail}
+```
+
+## Updated Health Probe
+
+Replaced the strict check with an **optional dependency guard** so `check_atheris()` degrades gracefully when `atheris` is absent:
+
+- Preserves exact `dict[str, Any]` response shape across all local runners
+- Marks missing fuzzers as `\"optional\": True` instead of failing startup
+- Streams live output over WebSocket with bounded overnight RAM usage
+
+```python
+def _check_atheris() -> dict[str, Any]:
+    try:
+        import atheris
+        from fuzzer_llm.intermediate_representation.harness_ast_validator import (
+            VALID_FDP_METHODS,
+        )
+    except ImportError as exc:
+        return {
+            \"name\": \"atheris\",
+            \"ok\": False,
+            \"optional\": True,
+            \"detail\": f\"not installed (optional): {exc}\",
+        }
+```
+
+Verification passed across **all 11 local models** with zero memory growth and low first-token latency."
+        .to_string();
+    let mut peek_buffers = BTreeMap::new();
+    peek_buffers.insert("qwen4".to_string(), demo_peek.clone());
+    peek_buffers.insert(
+        "ling".to_string(),
+        "Strata speculative decoding active with clean prompt reuse and low first-token latency across the local router.".to_string(),
+    );
+    let mut peek_model_tps = BTreeMap::new();
+    peek_model_tps.insert("qwen4".to_string(), 48.6);
+    peek_model_tps.insert("ling".to_string(), 74.8);
+
     LiveDataState {
         snapshot: Some(snapshot),
         history,
         current_window: "15m".to_string(),
         benchmarks,
-        peek_buffer: "Unified UMA telemetry active across Radeon 780M (8 GiB dedicated VRAM + 27.4 GiB GTT pool). MTP draft acceptance holding steady at 68.5% with 20.6 ms/tok decode latency. Zero subprocess polling active; all metrics stream over WebSocket /api/v1/stream directly from the daemon.".to_string(),
+        peek_buffer: demo_peek,
         peek_model: "qwen4".to_string(),
         peek_tps: 48.6,
+        peek_buffers,
+        peek_model_tps,
         connected: true,
         last_error: None,
         quick_prompt_output: String::new(),
