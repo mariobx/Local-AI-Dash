@@ -727,6 +727,7 @@ impl App for DashApp {
                 if let Some(ref m) = target_model {
                     demo.peek_buffers.remove(m);
                     demo.peek_model_tps.remove(m);
+                    demo.peek_labels.remove(m);
                     if demo.peek_model == *m {
                         demo.peek_buffer.clear();
                         demo.peek_tps = 0.0;
@@ -736,6 +737,7 @@ impl App for DashApp {
                     demo.peek_tps = 0.0;
                     demo.peek_buffers.clear();
                     demo.peek_model_tps.clear();
+                    demo.peek_labels.clear();
                 }
             }
         }
@@ -1317,6 +1319,7 @@ Verification passed across **all 11 local models** with zero memory growth and l
         peek_tps: 48.6,
         peek_buffers,
         peek_model_tps,
+        peek_labels: BTreeMap::new(),
         connected: true,
         last_error: None,
         quick_prompt_output: String::new(),

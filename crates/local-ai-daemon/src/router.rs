@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{OriginalUri, State};
+use axum::extract::{ConnectInfo, FromRequestParts, OriginalUri, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
@@ -95,40 +97,107 @@ async fn aliases_handler(State(state): State<Arc<DaemonState>>) -> Json<AliasesR
     Json(AliasesResponse { aliases })
 }
 
+struct OptionalClientIp(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
+        Ok(Self(addr))
+    }
+}
+
+fn format_stream_label(model: &str, req_seq: u64, client_ip: Option<SocketAddr>) -> String {
+    let short = model.split('/').next().unwrap_or(model);
+    let short = short.chars().take(14).collect::<String>();
+    match client_ip.map(|a| a.ip()) {
+        Some(ip) if !ip.is_loopback() => {
+            let ip_s = ip.to_string();
+            let tail = ip_s.rsplit('.').next().unwrap_or(&ip_s);
+            format!("{short} · #{req_seq} (.{tail})")
+        }
+        _ => format!("{short} · #{req_seq}"),
+    }
+}
+
 async fn proxy_chat_completions(
     state: State<Arc<DaemonState>>,
+    OptionalClientIp(client_ip): OptionalClientIp,
     headers: HeaderMap,
     uri: OriginalUri,
     body: Bytes,
 ) -> Response {
-    proxy_openai_request(state.0, "/v1/chat/completions", false, headers, uri, body).await
+    proxy_openai_request(
+        state.0,
+        "/v1/chat/completions",
+        false,
+        client_ip,
+        headers,
+        uri,
+        body,
+    )
+    .await
 }
 
 async fn proxy_completions(
     state: State<Arc<DaemonState>>,
+    OptionalClientIp(client_ip): OptionalClientIp,
     headers: HeaderMap,
     uri: OriginalUri,
     body: Bytes,
 ) -> Response {
-    proxy_openai_request(state.0, "/v1/completions", false, headers, uri, body).await
+    proxy_openai_request(
+        state.0,
+        "/v1/completions",
+        false,
+        client_ip,
+        headers,
+        uri,
+        body,
+    )
+    .await
 }
 
 async fn proxy_embeddings(
     state: State<Arc<DaemonState>>,
+    OptionalClientIp(client_ip): OptionalClientIp,
     headers: HeaderMap,
     uri: OriginalUri,
     body: Bytes,
 ) -> Response {
-    proxy_openai_request(state.0, "/v1/embeddings", false, headers, uri, body).await
+    proxy_openai_request(
+        state.0,
+        "/v1/embeddings",
+        false,
+        client_ip,
+        headers,
+        uri,
+        body,
+    )
+    .await
 }
 
 async fn proxy_images_generations(
     state: State<Arc<DaemonState>>,
+    OptionalClientIp(client_ip): OptionalClientIp,
     headers: HeaderMap,
     uri: OriginalUri,
     body: Bytes,
 ) -> Response {
-    proxy_openai_request(state.0, "/v1/images/generations", true, headers, uri, body).await
+    proxy_openai_request(
+        state.0,
+        "/v1/images/generations",
+        true,
+        client_ip,
+        headers,
+        uri,
+        body,
+    )
+    .await
 }
 
 fn is_hop_by_hop(name: &str) -> bool {
@@ -192,6 +261,7 @@ async fn proxy_openai_request(
     state: Arc<DaemonState>,
     path: &str,
     is_image_req: bool,
+    client_ip: Option<SocketAddr>,
     incoming_headers: HeaderMap,
     uri: OriginalUri,
     raw_body: Bytes,
@@ -317,8 +387,20 @@ async fn proxy_openai_request(
 
     // Hold wake lock (and active request guard for local backends) for the entire request + streaming lifetime.
     let wake_guard = state.wake_lock.acquire_inference().await;
-    let active_guard = local_target.map(|backend| state.enter_request(backend, &target_model));
-    let local_metrics = local_target.map(|backend| (backend, target_model.clone()));
+    let local_metrics = local_target.map(|backend| {
+        let seq = state.next_request_id();
+        let req_id = format!("{target_model}#{seq}");
+        let label = format_stream_label(&target_model, seq, client_ip);
+        LocalStreamMeta {
+            backend,
+            model: target_model.clone(),
+            request_id: req_id,
+            source_label: label,
+        }
+    });
+    let active_guard = local_metrics
+        .as_ref()
+        .map(|m| state.enter_request_with_id(m.backend, &m.model, Some(m.request_id.clone())));
 
     let mut tracer = if matches!(path, "/v1/chat/completions" | "/v1/completions") {
         state
@@ -477,13 +559,12 @@ async fn proxy_openai_request(
                 } else if st.capture_non_stream_peek
                     && !st.non_stream_truncated
                     && !st.non_stream_buf.is_empty()
-                    && let Some((backend, model)) = st.local_metrics.as_ref()
+                    && let Some(meta) = st.local_metrics.as_ref()
                 {
                     process_non_stream_peek(
                         &st.non_stream_buf,
                         &st.state,
-                        *backend,
-                        model,
+                        meta,
                         st.req_started.elapsed(),
                     );
                     st.non_stream_buf.clear();
@@ -502,10 +583,17 @@ async fn proxy_openai_request(
     response
 }
 
+struct LocalStreamMeta {
+    backend: BackendKind,
+    model: String,
+    request_id: String,
+    source_label: String,
+}
+
 struct PassThroughState<S> {
     inner: S,
     state: Arc<DaemonState>,
-    local_metrics: Option<(BackendKind, String)>,
+    local_metrics: Option<LocalStreamMeta>,
     is_sse: bool,
     capture_non_stream_peek: bool,
     non_stream_buf: Vec<u8>,
@@ -521,7 +609,7 @@ fn tap_sse_chunk(
     line_buf: &mut Vec<u8>,
     chunk: &[u8],
     state: &DaemonState,
-    local_metrics: Option<&(BackendKind, String)>,
+    local_metrics: Option<&LocalStreamMeta>,
     mut tracer: Option<&mut LlmTraceCollector>,
 ) {
     for &b in chunk {
@@ -600,8 +688,7 @@ fn extract_non_stream_timings(json: &Value, elapsed: Duration) -> (f64, f64) {
 fn process_non_stream_peek(
     body: &[u8],
     state: &DaemonState,
-    backend: BackendKind,
-    model: &str,
+    meta: &LocalStreamMeta,
     elapsed: Duration,
 ) {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
@@ -611,13 +698,21 @@ fn process_non_stream_peek(
         return;
     };
     let (decode_tps, prefill_tps) = extract_non_stream_timings(&json, elapsed);
-    state.record_completed_response(backend, model, text, decode_tps, prefill_tps);
+    state.record_completed_response_for_request(
+        meta.backend,
+        &meta.model,
+        Some(&meta.request_id),
+        Some(&meta.source_label),
+        text,
+        decode_tps,
+        prefill_tps,
+    );
 }
 
 fn process_sse_line(
     line_bytes: &[u8],
     state: &DaemonState,
-    local_metrics: Option<&(BackendKind, String)>,
+    local_metrics: Option<&LocalStreamMeta>,
     tracer: Option<&mut LlmTraceCollector>,
 ) {
     let Ok(line) = std::str::from_utf8(line_bytes) else {
@@ -632,8 +727,15 @@ fn process_sse_line(
         return;
     }
     if data == "[DONE]" {
-        if let Some((backend, model)) = local_metrics {
-            state.record_token_peek(*backend, model, "", true);
+        if let Some(meta) = local_metrics {
+            state.record_token_peek_for_request(
+                meta.backend,
+                &meta.model,
+                Some(&meta.request_id),
+                Some(&meta.source_label),
+                "",
+                true,
+            );
         }
         return;
     }
@@ -643,10 +745,17 @@ fn process_sse_line(
     if let Some(t) = tracer {
         t.record_sse_json(&json);
     }
-    if let Some((backend, model)) = local_metrics
+    if let Some(meta) = local_metrics
         && let Some(tok) = extract_sse_token(&json)
     {
-        state.record_token_peek(*backend, model, tok, false);
+        state.record_token_peek_for_request(
+            meta.backend,
+            &meta.model,
+            Some(&meta.request_id),
+            Some(&meta.source_label),
+            tok,
+            false,
+        );
     }
 }
 

@@ -1210,12 +1210,16 @@ async fn non_streaming_chat_completion_emits_token_peek_and_updates_tps() {
             token,
             decode_tps,
             done,
+            request_id,
+            source_label,
         } => {
             assert_eq!(backend, BackendKind::Unsloth);
             assert_eq!(model, "Ornith-1.5-35B-A3B/UD-Q4_K_XL");
             assert!(token.contains("print('dspy ok')"));
             assert!((decode_tps - 99.5).abs() < 0.01);
             assert!(done);
+            assert!(request_id.as_deref().is_some_and(|id| id.contains('#')));
+            assert!(source_label.as_deref().is_some_and(|l| l.contains('#')));
         }
         other => panic!("expected TokenPeek event, got {other:?}"),
     }

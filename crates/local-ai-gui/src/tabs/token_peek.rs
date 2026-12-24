@@ -100,9 +100,14 @@ pub fn show_token_peek_fullscreen(
             return;
         }
         source_ids.push(Some(id.to_string()));
+        let base_name = live
+            .peek_labels
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(id);
         let label = match tag {
-            Some(t) => format!("{} · {t}", truncate_chars(id, 20)),
-            None => truncate_chars(id, 24),
+            Some(t) => format!("{} · {t}", truncate_chars(base_name, 22)),
+            None => truncate_chars(base_name, 26),
         };
         source_labels.push(label);
     };
@@ -147,6 +152,11 @@ pub fn show_token_peek_fullscreen(
     };
 
     let active_model = active_model_owned.as_str();
+    let active_display_label = live
+        .peek_labels
+        .get(active_model)
+        .map(String::as_str)
+        .unwrap_or(active_model);
     let active_buffer = if active_model.is_empty() {
         live.peek_buffer.as_str()
     } else {
@@ -300,8 +310,8 @@ pub fn show_token_peek_fullscreen(
                             .scale(0.84),
                     );
                     ui.space(8.0);
-                    if !active_model.is_empty() && ui.available_width() > 150.0 {
-                        draw_rfc_pill(ui, &truncate_chars(active_model, 22), None, false);
+                    if !active_display_label.is_empty() && ui.available_width() > 150.0 {
+                        draw_rfc_pill(ui, &truncate_chars(active_display_label, 24), None, false);
                         ui.space(6.0);
                     }
                 }

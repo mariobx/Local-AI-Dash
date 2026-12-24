@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +33,9 @@ pub struct RuntimeMetrics {
     pub model_prefill_tps: HashMap<String, f64>,
     last_token_ts: Option<Instant>,
     model_last_token_ts: HashMap<String, Instant>,
+    req_last_token_ts: HashMap<String, Instant>,
+    req_decode_tps: HashMap<String, f64>,
+    req_models: HashMap<String, (BackendKind, String)>,
 }
 
 impl RuntimeMetrics {
@@ -64,6 +68,80 @@ impl RuntimeMetrics {
         model_tps
     }
 
+    /// Records a token for a specific concurrent request so parallel calls to the same
+    /// model (e.g. multiple COI workers on `ornith`) compute honest per-stream tok/s
+    /// instead of artificially inflating `1 / dt` across interleaved tokens.
+    pub fn record_request_token(
+        &mut self,
+        backend: BackendKind,
+        model: &str,
+        request_id: &str,
+        now: Instant,
+    ) -> f64 {
+        self.req_models
+            .entry(request_id.to_string())
+            .or_insert_with(|| (backend, model.to_string()));
+
+        let req_tps = if let Some(prev) = self.req_last_token_ts.insert(request_id.to_string(), now) {
+            let dt = now.duration_since(prev).as_secs_f64();
+            if dt > 0.001 && dt < 5.0 {
+                let inst_tps = (1.0 / dt).min(500.0);
+                let prev_ema = self.req_decode_tps.get(request_id).copied().unwrap_or(inst_tps);
+                let ema = prev_ema * 0.75 + inst_tps * 0.25;
+                self.req_decode_tps.insert(request_id.to_string(), ema);
+                ema
+            } else {
+                self.req_decode_tps.get(request_id).copied().unwrap_or(0.0)
+            }
+        } else {
+            self.req_decode_tps.get(request_id).copied().unwrap_or(0.0)
+        };
+
+        self.last_token_ts = Some(now);
+
+        // Aggregate active per-request EMAs for the model & global decode_tps readouts.
+        let model_sum: f64 = self
+            .req_models
+            .iter()
+            .filter(|(_, (b, m))| *b == backend && m == model)
+            .filter_map(|(rid, _)| self.req_decode_tps.get(rid).copied())
+            .filter(|&v| v > 0.0)
+            .sum();
+        if model_sum > 0.0 {
+            let key = format!("{backend}:{model}");
+            self.model_decode_tps.insert(key, model_sum);
+        }
+        let global_sum: f64 = self
+            .req_decode_tps
+            .values()
+            .copied()
+            .filter(|&v| v > 0.0)
+            .sum();
+        if global_sum > 0.0 {
+            self.decode_tps = global_sum;
+            match backend {
+                BackendKind::Strata => {
+                    if model_sum > 0.0 {
+                        self.strata_decode_tps = model_sum;
+                    }
+                }
+                BackendKind::Ollama => {
+                    if model_sum > 0.0 {
+                        self.ollama_decode_tps = model_sum;
+                    }
+                }
+                BackendKind::Unsloth | BackendKind::LlamaServer => {}
+            }
+        }
+        req_tps
+    }
+
+    pub fn finish_request(&mut self, request_id: &str) {
+        self.req_last_token_ts.remove(request_id);
+        self.req_decode_tps.remove(request_id);
+        self.req_models.remove(request_id);
+    }
+
     pub fn decay_if_idle(&mut self, now: Instant) {
         if let Some(last) = self.last_token_ts
             && now.duration_since(last) > TPS_IDLE_TIMEOUT
@@ -79,6 +157,7 @@ impl RuntimeMetrics {
 pub struct ActiveRequestGuard {
     runtime: Arc<Mutex<RuntimeMetrics>>,
     key: (BackendKind, String),
+    request_id: Option<String>,
 }
 
 impl Drop for ActiveRequestGuard {
@@ -90,6 +169,9 @@ impl Drop for ActiveRequestGuard {
                 if *count == 0 {
                     rt.active_requests.remove(&self.key);
                 }
+            }
+            if let Some(ref rid) = self.request_id {
+                rt.finish_request(rid);
             }
         }
     }
@@ -108,6 +190,7 @@ pub struct DaemonState {
     pub latest_hardware: Arc<RwLock<HardwareSnapshot>>,
     pub latest_snapshot: Arc<RwLock<Option<DashboardSnapshot>>>,
     pub runtime: Arc<Mutex<RuntimeMetrics>>,
+    next_request_seq: AtomicU64,
 }
 
 impl DaemonState {
@@ -141,10 +224,24 @@ impl DaemonState {
             latest_hardware: Arc::new(RwLock::new(initial_hw)),
             latest_snapshot: Arc::new(RwLock::new(None)),
             runtime: Arc::new(Mutex::new(RuntimeMetrics::default())),
+            next_request_seq: AtomicU64::new(1),
         }
     }
 
+    pub fn next_request_id(&self) -> u64 {
+        self.next_request_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn enter_request(&self, backend: BackendKind, model: &str) -> ActiveRequestGuard {
+        self.enter_request_with_id(backend, model, None)
+    }
+
+    pub fn enter_request_with_id(
+        &self,
+        backend: BackendKind,
+        model: &str,
+        request_id: Option<String>,
+    ) -> ActiveRequestGuard {
         let key = (backend, model.to_string());
         if let Ok(mut rt) = self.runtime.lock() {
             rt.total_active_requests = rt.total_active_requests.saturating_add(1);
@@ -153,17 +250,36 @@ impl DaemonState {
         ActiveRequestGuard {
             runtime: Arc::clone(&self.runtime),
             key,
+            request_id,
         }
     }
 
     pub fn record_token_peek(&self, backend: BackendKind, model: &str, token: &str, done: bool) {
+        self.record_token_peek_for_request(backend, model, None, None, token, done);
+    }
+
+    pub fn record_token_peek_for_request(
+        &self,
+        backend: BackendKind,
+        model: &str,
+        request_id: Option<&str>,
+        source_label: Option<&str>,
+        token: &str,
+        done: bool,
+    ) {
         let now = Instant::now();
         let decode_tps = self
             .runtime
             .lock()
             .map(|mut rt| {
                 if !done && !token.is_empty() {
-                    rt.record_token(backend, model, now)
+                    if let Some(rid) = request_id {
+                        rt.record_request_token(backend, model, rid, now)
+                    } else {
+                        rt.record_token(backend, model, now)
+                    }
+                } else if let Some(rid) = request_id {
+                    rt.req_decode_tps.get(rid).copied().unwrap_or(0.0)
                 } else {
                     rt.decode_tps
                 }
@@ -176,6 +292,8 @@ impl DaemonState {
             token: token.to_string(),
             decode_tps,
             done,
+            request_id: request_id.map(str::to_string),
+            source_label: source_label.map(str::to_string),
         });
     }
 
@@ -185,6 +303,28 @@ impl DaemonState {
         &self,
         backend: BackendKind,
         model: &str,
+        text: &str,
+        decode_tps: f64,
+        prefill_tps: f64,
+    ) {
+        self.record_completed_response_for_request(
+            backend,
+            model,
+            None,
+            None,
+            text,
+            decode_tps,
+            prefill_tps,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_completed_response_for_request(
+        &self,
+        backend: BackendKind,
+        model: &str,
+        request_id: Option<&str>,
+        source_label: Option<&str>,
         text: &str,
         decode_tps: f64,
         prefill_tps: f64,
@@ -224,6 +364,8 @@ impl DaemonState {
                 token: text.to_string(),
                 decode_tps: recorded_tps,
                 done: true,
+                request_id: request_id.map(str::to_string),
+                source_label: source_label.map(str::to_string),
             });
         }
     }
@@ -405,4 +547,44 @@ pub async fn spawn_sampler_task(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_request_tokens_do_not_inflate_decode_tps_and_clean_up() {
+        let mut rt = RuntimeMetrics::default();
+        let t0 = Instant::now();
+        let model = "Ornith-1.5-35B-A3B/UD-Q4_K_XL";
+
+        // Two concurrent ornith requests each emit 1 token every 50ms (= 20 tok/s each, 40 tok/s total),
+        // interleaved only 2ms apart (which previously blew up 1/dt to ~500 tok/s!).
+        for step in 0..8 {
+            let base = t0 + Duration::from_millis(step * 50);
+            let r1 = rt.record_request_token(BackendKind::Unsloth, model, "ornith#1", base);
+            let r2 = rt.record_request_token(
+                BackendKind::Unsloth,
+                model,
+                "ornith#2",
+                base + Duration::from_millis(2),
+            );
+            if step >= 2 {
+                assert!((r1 - 20.0).abs() < 1.0, "req1 expected ~20 tok/s, got {r1}");
+                assert!((r2 - 20.0).abs() < 1.0, "req2 expected ~20 tok/s, got {r2}");
+            }
+        }
+        assert!(
+            (rt.decode_tps - 40.0).abs() < 2.0,
+            "aggregate decode_tps expected ~40 tok/s, got {}",
+            rt.decode_tps
+        );
+
+        rt.finish_request("ornith#1");
+        rt.finish_request("ornith#2");
+        assert!(rt.req_last_token_ts.is_empty());
+        assert!(rt.req_decode_tps.is_empty());
+        assert!(rt.req_models.is_empty());
+    }
 }

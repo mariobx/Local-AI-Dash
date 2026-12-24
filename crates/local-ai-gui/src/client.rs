@@ -35,9 +35,11 @@ pub struct LiveDataState {
     pub peek_buffer: String,
     pub peek_model: String,
     pub peek_tps: f64,
-    /// Bounded per-model streaming buffers so concurrent models never interleave.
+    /// Bounded per-stream buffers (keyed by `request_id` when present, else `model`)
+    /// so concurrent calls to the same model never interleave.
     pub peek_buffers: BTreeMap<String, String>,
     pub peek_model_tps: BTreeMap<String, f64>,
+    pub peek_labels: BTreeMap<String, String>,
     pub connected: bool,
     pub last_error: Option<String>,
     pub quick_prompt_output: String,
@@ -61,6 +63,7 @@ impl Default for LiveDataState {
             peek_tps: 0.0,
             peek_buffers: BTreeMap::new(),
             peek_model_tps: BTreeMap::new(),
+            peek_labels: BTreeMap::new(),
             connected: false,
             last_error: None,
             quick_prompt_output: String::new(),
@@ -180,6 +183,7 @@ impl DaemonClientHandle {
             g.peek_tps = 0.0;
             g.peek_buffers.clear();
             g.peek_model_tps.clear();
+            g.peek_labels.clear();
         }
         wake_ui(&self.waker);
     }
@@ -188,6 +192,7 @@ impl DaemonClientHandle {
         if let Ok(mut g) = self.state.lock() {
             g.peek_buffers.remove(model);
             g.peek_model_tps.remove(model);
+            g.peek_labels.remove(model);
             if g.peek_model == model {
                 g.peek_buffer.clear();
                 g.peek_tps = 0.0;
@@ -605,8 +610,18 @@ fn handle_stream_event(
                 token,
                 decode_tps,
                 done,
+                request_id,
+                source_label,
             } => {
-                push_peek_for_model(&mut g, &model, &token, decode_tps, done);
+                push_peek_for_stream(
+                    &mut g,
+                    &model,
+                    request_id.as_deref(),
+                    source_label.as_deref(),
+                    &token,
+                    decode_tps,
+                    done,
+                );
             }
             StreamEvent::BenchmarkProgress {
                 model,
@@ -808,8 +823,21 @@ fn push_peek_for_model(
     decode_tps: f64,
     done: bool,
 ) {
-    if !model.is_empty() {
-        if !g.peek_buffers.contains_key(model) && g.peek_buffers.len() >= MAX_TRACKED_PEEK_MODELS {
+    push_peek_for_stream(g, model, None, None, token, decode_tps, done);
+}
+
+fn push_peek_for_stream(
+    g: &mut LiveDataState,
+    model: &str,
+    request_id: Option<&str>,
+    source_label: Option<&str>,
+    token: &str,
+    decode_tps: f64,
+    done: bool,
+) {
+    let stream_key = request_id.filter(|s| !s.is_empty()).unwrap_or(model);
+    if !stream_key.is_empty() {
+        if !g.peek_buffers.contains_key(stream_key) && g.peek_buffers.len() >= MAX_TRACKED_PEEK_MODELS {
             // Keep memory strictly bounded overnight by evicting the first idle key if full.
             let evict_key = g
                 .peek_buffers
@@ -820,19 +848,23 @@ fn push_peek_for_model(
             if let Some(k) = evict_key {
                 g.peek_buffers.remove(&k);
                 g.peek_model_tps.remove(&k);
+                g.peek_labels.remove(&k);
             }
         }
-        let entry = g.peek_buffers.entry(model.to_string()).or_default();
+        let entry = g.peek_buffers.entry(stream_key.to_string()).or_default();
         if !token.is_empty() {
             push_bounded(entry, token, MAX_PEEK_CHARS);
         }
         if done && !entry.trim().is_empty() && !entry.ends_with("\n\n───\n\n") {
             push_bounded(entry, "\n\n───\n\n", MAX_PEEK_CHARS);
         }
+        if let Some(lbl) = source_label.filter(|s| !s.is_empty()) {
+            g.peek_labels.insert(stream_key.to_string(), lbl.to_string());
+        }
         if done {
-            g.peek_model_tps.insert(model.to_string(), 0.0);
+            g.peek_model_tps.insert(stream_key.to_string(), 0.0);
         } else if decode_tps > 0.0 {
-            g.peek_model_tps.insert(model.to_string(), decode_tps);
+            g.peek_model_tps.insert(stream_key.to_string(), decode_tps);
         }
     }
 
@@ -842,7 +874,7 @@ fn push_peek_for_model(
     if done && !g.peek_buffer.trim().is_empty() && !g.peek_buffer.ends_with("\n\n───\n\n") {
         push_bounded(&mut g.peek_buffer, "\n\n───\n\n", MAX_PEEK_CHARS);
     }
-    g.peek_model = model.to_string();
+    g.peek_model = stream_key.to_string();
     if done {
         g.peek_tps = 0.0;
     } else if decode_tps > 0.0 {
@@ -867,6 +899,7 @@ fn reset_for_node(
         g.peek_tps = 0.0;
         g.peek_buffers.clear();
         g.peek_model_tps.clear();
+        g.peek_labels.clear();
         g.connected = false;
         g.last_error = Some("Connecting…".to_string());
     }
@@ -996,6 +1029,8 @@ mod tests {
                                     token: format!("{i}: {piece}"),
                                     decode_tps: 55.0,
                                     done: false,
+                                    request_id: None,
+                                    source_label: None,
                                 };
                                 let txt = serde_json::to_string(&ev).expect("serialize ev");
                                 if ws.send(Message::Text(txt.into())).await.is_err() {
@@ -1008,6 +1043,8 @@ mod tests {
                                 token: String::new(),
                                 decode_tps: 0.0,
                                 done: true,
+                                request_id: None,
+                                source_label: None,
                             };
                             let _ = ws
                                 .send(Message::Text(
@@ -1072,5 +1109,48 @@ mod tests {
             final_state.peek_buffers.get("ornith").map(|s| s.len()).unwrap_or(0),
         );
         assert!(final_state.peek_buffers["ornith"].chars().count() <= MAX_PEEK_CHARS);
+    }
+
+    #[test]
+    fn concurrent_ornith_requests_stay_isolated_with_labels() {
+        let mut g = LiveDataState::default();
+        push_peek_for_stream(
+            &mut g,
+            "Ornith-1.5-35B-A3B",
+            Some("Ornith-1.5#1"),
+            Some("Ornith-1.5 · #1 (.3)"),
+            "class KotlinBackend:",
+            44.0,
+            false,
+        );
+        push_peek_for_stream(
+            &mut g,
+            "Ornith-1.5-35B-A3B",
+            Some("Ornith-1.5#2"),
+            Some("Ornith-1.5 · #2 (.4)"),
+            "func validateSwift()",
+            41.0,
+            false,
+        );
+
+        assert_eq!(g.peek_buffers["Ornith-1.5#1"], "class KotlinBackend:");
+        assert_eq!(g.peek_buffers["Ornith-1.5#2"], "func validateSwift()");
+        assert_eq!(g.peek_labels["Ornith-1.5#1"], "Ornith-1.5 · #1 (.3)");
+        assert_eq!(g.peek_labels["Ornith-1.5#2"], "Ornith-1.5 · #2 (.4)");
+
+        // Finishing request #1 must NOT zero out request #2's live speed.
+        push_peek_for_stream(
+            &mut g,
+            "Ornith-1.5-35B-A3B",
+            Some("Ornith-1.5#1"),
+            Some("Ornith-1.5 · #1 (.3)"),
+            "",
+            0.0,
+            true,
+        );
+        assert_eq!(g.peek_model_tps["Ornith-1.5#1"], 0.0);
+        assert_eq!(g.peek_model_tps["Ornith-1.5#2"], 41.0);
+        assert!(g.peek_buffers["Ornith-1.5#1"].ends_with("\n\n───\n\n"));
+        assert!(!g.peek_buffers["Ornith-1.5#2"].contains("───"));
     }
 }

@@ -145,6 +145,12 @@ pub enum StreamEvent {
         token: String,
         decode_tps: f64,
         done: bool,
+        /// Per-request stream ID so concurrent calls to the same model never interleave.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// Optional human-friendly source label (e.g. `Ornith #4 · 10.109.123.3`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_label: Option<String>,
     },
     BenchmarkProgress {
         model: String,
