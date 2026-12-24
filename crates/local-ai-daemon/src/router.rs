@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -23,6 +24,7 @@ use crate::state::{ActiveRequestGuard, DaemonState, now_epoch};
 use crate::wakelock::InferenceGuard;
 
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
+const MAX_NON_STREAM_PEEK_BYTES: usize = 256 * 1024;
 
 pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
@@ -341,6 +343,7 @@ async fn proxy_openai_request(
         None
     };
 
+    let req_started = Instant::now();
     let upstream_resp = match req_builder.body(rewritten_body).send().await {
         Ok(resp) => resp,
         Err(err) => {
@@ -407,12 +410,21 @@ async fn proxy_openai_request(
         resp_headers.insert(HeaderName::from_static("x-local-ai-backend"), val);
     }
 
+    let capture_non_stream_peek = !is_sse
+        && local_metrics.is_some()
+        && status.is_success()
+        && matches!(path, "/v1/chat/completions" | "/v1/completions");
+
     let upstream_stream = upstream_resp.bytes_stream();
     let stream_state = PassThroughState {
         inner: upstream_stream,
         state: Arc::clone(&state),
         local_metrics,
         is_sse,
+        capture_non_stream_peek,
+        non_stream_buf: Vec::new(),
+        non_stream_truncated: false,
+        req_started,
         line_buf: Vec::new(),
         tracer,
         _wake_guard: wake_guard,
@@ -430,8 +442,18 @@ async fn proxy_openai_request(
                         st.local_metrics.as_ref(),
                         st.tracer.as_mut(),
                     );
-                } else if let Some(ref mut t) = st.tracer {
-                    t.record_non_stream_chunk(&chunk);
+                } else {
+                    if st.capture_non_stream_peek && !st.non_stream_truncated {
+                        if st.non_stream_buf.len() + chunk.len() <= MAX_NON_STREAM_PEEK_BYTES {
+                            st.non_stream_buf.extend_from_slice(&chunk);
+                        } else {
+                            st.non_stream_truncated = true;
+                            st.non_stream_buf.clear();
+                        }
+                    }
+                    if let Some(ref mut t) = st.tracer {
+                        t.record_non_stream_chunk(&chunk);
+                    }
                 }
                 Some((Ok::<Bytes, reqwest::Error>(chunk), st))
             }
@@ -452,6 +474,19 @@ async fn proxy_openai_request(
                         st.tracer.as_mut(),
                     );
                     st.line_buf.clear();
+                } else if st.capture_non_stream_peek
+                    && !st.non_stream_truncated
+                    && !st.non_stream_buf.is_empty()
+                    && let Some((backend, model)) = st.local_metrics.as_ref()
+                {
+                    process_non_stream_peek(
+                        &st.non_stream_buf,
+                        &st.state,
+                        *backend,
+                        model,
+                        st.req_started.elapsed(),
+                    );
+                    st.non_stream_buf.clear();
                 }
                 if let Some(ref mut t) = st.tracer {
                     t.finish();
@@ -472,6 +507,10 @@ struct PassThroughState<S> {
     state: Arc<DaemonState>,
     local_metrics: Option<(BackendKind, String)>,
     is_sse: bool,
+    capture_non_stream_peek: bool,
+    non_stream_buf: Vec<u8>,
+    non_stream_truncated: bool,
+    req_started: Instant,
     line_buf: Vec<u8>,
     tracer: Option<LlmTraceCollector>,
     _wake_guard: InferenceGuard,
@@ -510,6 +549,69 @@ fn extract_sse_token(json: &Value) -> Option<&str> {
         .or_else(|| nonempty(delta.and_then(|d| d.get("reasoning_content"))))
         .or_else(|| nonempty(delta.and_then(|d| d.get("reasoning"))))
         .or_else(|| nonempty(choice.get("text")))
+}
+
+fn extract_non_stream_text(json: &Value) -> Option<&str> {
+    let choice = json
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())?;
+    let msg = choice.get("message");
+
+    fn nonempty(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+
+    nonempty(msg.and_then(|m| m.get("content")))
+        .or_else(|| nonempty(msg.and_then(|m| m.get("reasoning_content"))))
+        .or_else(|| nonempty(msg.and_then(|m| m.get("reasoning"))))
+        .or_else(|| nonempty(choice.get("text")))
+}
+
+fn extract_non_stream_timings(json: &Value, elapsed: Duration) -> (f64, f64) {
+    let timings = json.get("timings");
+    let prefill_tps = timings
+        .and_then(|t| t.get("prompt_per_second"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+
+    let decode_tps = timings
+        .and_then(|t| t.get("predicted_per_second"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| {
+            let toks = json
+                .get("usage")
+                .and_then(|u| u.get("completion_tokens"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let secs = elapsed.as_secs_f64();
+            if toks > 0.0 && secs > 0.001 {
+                (toks / secs).min(2000.0)
+            } else {
+                0.0
+            }
+        });
+
+    (decode_tps, prefill_tps)
+}
+
+fn process_non_stream_peek(
+    body: &[u8],
+    state: &DaemonState,
+    backend: BackendKind,
+    model: &str,
+    elapsed: Duration,
+) {
+    let Ok(json) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    let Some(text) = extract_non_stream_text(&json) else {
+        return;
+    };
+    let (decode_tps, prefill_tps) = extract_non_stream_timings(&json, elapsed);
+    state.record_completed_response(backend, model, text, decode_tps, prefill_tps);
 }
 
 fn process_sse_line(
@@ -633,5 +735,47 @@ mod tests {
         assert!(resolve_remote_node(&nodes, "remotebox/   ").is_none());
         assert!(resolve_remote_node(&nodes, "emptyurl/model").is_none());
         assert!(resolve_remote_node(&nodes, "qwen4").is_none());
+    }
+
+    #[test]
+    fn extract_non_stream_text_and_timings_support_dspy_and_fallbacks() {
+        // 1. Standard non-streaming chat completion with llama/unsloth timings.
+        let j = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "def test_fuzz(): pass",
+                    "reasoning_content": "thinking"
+                }
+            }],
+            "timings": {
+                "predicted_per_second": 98.4,
+                "prompt_per_second": 1240.0
+            }
+        });
+        assert_eq!(extract_non_stream_text(&j), Some("def test_fuzz(): pass"));
+        let (dec, pre) = extract_non_stream_timings(&j, Duration::from_secs(2));
+        assert!((dec - 98.4).abs() < 0.01);
+        assert!((pre - 1240.0).abs() < 0.01);
+
+        // 2. Falls back to reasoning_content when content is empty and estimates tok/s from usage.
+        let j2 = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": "analyzing harness"
+                }
+            }],
+            "usage": { "completion_tokens": 100 }
+        });
+        assert_eq!(extract_non_stream_text(&j2), Some("analyzing harness"));
+        let (dec2, pre2) = extract_non_stream_timings(&j2, Duration::from_secs(2));
+        assert!((dec2 - 50.0).abs() < 0.01);
+        assert_eq!(pre2, 0.0);
+
+        // 3. Falls back to /v1/completions text field.
+        let j3 = serde_json::json!({
+            "choices": [{ "text": "completed text" }]
+        });
+        assert_eq!(extract_non_stream_text(&j3), Some("completed text"));
     }
 }

@@ -179,6 +179,55 @@ impl DaemonState {
         });
     }
 
+    /// Records a completed non-streaming (`stream: false`) response so DSPy/LiteLLM/curl
+    /// clients still show up in Token Peek and update live `decode_tps`/`prefill_tps`.
+    pub fn record_completed_response(
+        &self,
+        backend: BackendKind,
+        model: &str,
+        text: &str,
+        decode_tps: f64,
+        prefill_tps: f64,
+    ) {
+        let now = Instant::now();
+        let recorded_tps = self
+            .runtime
+            .lock()
+            .map(|mut rt| {
+                let key = format!("{backend}:{model}");
+                if decode_tps > 0.0 {
+                    rt.model_decode_tps.insert(key.clone(), decode_tps);
+                    rt.decode_tps = decode_tps;
+                    rt.last_token_ts = Some(now);
+                    match backend {
+                        BackendKind::Strata => rt.strata_decode_tps = decode_tps,
+                        BackendKind::Ollama => rt.ollama_decode_tps = decode_tps,
+                        BackendKind::Unsloth | BackendKind::LlamaServer => {}
+                    }
+                }
+                if prefill_tps > 0.0 {
+                    rt.model_prefill_tps.insert(key, prefill_tps);
+                    rt.prefill_tps = prefill_tps;
+                }
+                if decode_tps > 0.0 {
+                    decode_tps
+                } else {
+                    rt.decode_tps
+                }
+            })
+            .unwrap_or(decode_tps.max(0.0));
+
+        if !text.is_empty() {
+            let _ = self.events_tx.send(StreamEvent::TokenPeek {
+                model: model.to_string(),
+                backend,
+                token: text.to_string(),
+                decode_tps: recorded_tps,
+                done: true,
+            });
+        }
+    }
+
     pub async fn build_snapshot(
         &self,
         hardware: HardwareSnapshot,

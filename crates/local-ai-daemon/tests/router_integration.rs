@@ -1120,3 +1120,107 @@ async fn remote_node_prefix_routes_and_emits_otlp_protobuf() {
     assert_eq!(ct, "application/x-protobuf");
     assert!(len > 0);
 }
+
+#[tokio::test]
+async fn non_streaming_chat_completion_emits_token_peek_and_updates_tps() {
+    let mock_upstream = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "Ornith-1.5-35B-A3B/UD-Q4_K_XL",
+                        "loaded": true
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "id": "chatcmpl-dspy-1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "```python\nprint('dspy ok')\n```"
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 32,
+                    "completion_tokens": 64,
+                    "total_tokens": 96
+                },
+                "timings": {
+                    "predicted_per_second": 99.5,
+                    "prompt_per_second": 850.0
+                }
+            }))
+        }),
+    );
+    let (mock_url, _m_h) = spawn_axum(mock_upstream).await;
+
+    let tmp_dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        backends: BackendConfig {
+            unsloth_url: mock_url,
+            llama_server_url: "http://127.0.0.1:9".to_string(),
+            strata_url: "http://127.0.0.1:9".to_string(),
+            ollama_url: "http://127.0.0.1:9".to_string(),
+        },
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: tmp_dir.path().join("bench.json"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let mut events_rx = state.events_tx.subscribe();
+    let (daemon_url, _d_h) = spawn_axum(build_router(Arc::clone(&state))).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "unsloth/ornith",
+            "stream": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "```python\nprint('dspy ok')\n```"
+    );
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+        .await
+        .expect("TokenPeek event emitted")
+        .expect("channel ok");
+    match ev {
+        StreamEvent::TokenPeek {
+            model,
+            backend,
+            token,
+            decode_tps,
+            done,
+        } => {
+            assert_eq!(backend, BackendKind::Unsloth);
+            assert_eq!(model, "Ornith-1.5-35B-A3B/UD-Q4_K_XL");
+            assert!(token.contains("print('dspy ok')"));
+            assert!((decode_tps - 99.5).abs() < 0.01);
+            assert!(done);
+        }
+        other => panic!("expected TokenPeek event, got {other:?}"),
+    }
+
+    let rt = state.runtime.lock().expect("runtime lock");
+    assert!((rt.decode_tps - 99.5).abs() < 0.01);
+    assert!((rt.prefill_tps - 850.0).abs() < 0.01);
+}
