@@ -658,7 +658,7 @@ async fn worker_loop(
     let mut base_url = normalize_base_url(&initial_node.base_url);
     let mut window = "15m".to_string();
     let mut backoff_secs = 1u64;
-    let mut history_tick = tokio::time::interval(Duration::from_secs(15));
+    let mut history_tick = tokio::time::interval(Duration::from_secs(60));
     history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {

@@ -98,6 +98,8 @@ impl RuntimeMetrics {
         };
 
         self.last_token_ts = Some(now);
+        let model_key = format!("{backend}:{model}");
+        self.model_last_token_ts.insert(model_key.clone(), now);
 
         // Aggregate active per-request EMAs for the model & global decode_tps readouts.
         let model_sum: f64 = self
@@ -108,8 +110,7 @@ impl RuntimeMetrics {
             .filter(|&v| v > 0.0)
             .sum();
         if model_sum > 0.0 {
-            let key = format!("{backend}:{model}");
-            self.model_decode_tps.insert(key, model_sum);
+            self.model_decode_tps.insert(model_key, model_sum);
         }
         let global_sum: f64 = self
             .req_decode_tps
@@ -148,9 +149,37 @@ impl RuntimeMetrics {
             && self.total_active_requests == 0
         {
             self.decode_tps = 0.0;
+            self.prefill_tps = 0.0;
             self.strata_decode_tps = 0.0;
             self.ollama_decode_tps = 0.0;
         }
+
+        // Decay stale per-model decode/prefill readouts so idle slots never stay stuck at
+        // historical speeds (e.g. 203.7 tok/s / 854.2 prefill with active_requests == 0).
+        let active_keys: std::collections::HashSet<String> = self
+            .active_requests
+            .iter()
+            .filter(|(_, cnt)| **cnt > 0)
+            .map(|((b, m), _)| format!("{b}:{m}"))
+            .collect();
+        let expired: Vec<String> = self
+            .model_last_token_ts
+            .iter()
+            .filter(|(k, ts)| {
+                !active_keys.contains(*k) && now.duration_since(**ts) > TPS_IDLE_TIMEOUT
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            self.model_last_token_ts.remove(&k);
+            self.model_decode_tps.remove(&k);
+            self.model_prefill_tps.remove(&k);
+        }
+        // Also prune orphaned entries that lack a timestamp and have no active request.
+        self.model_decode_tps
+            .retain(|k, _| active_keys.contains(k) || self.model_last_token_ts.contains_key(k));
+        self.model_prefill_tps
+            .retain(|k, _| active_keys.contains(k) || self.model_last_token_ts.contains_key(k));
     }
 }
 
@@ -339,6 +368,7 @@ impl DaemonState {
                     rt.model_decode_tps.insert(key.clone(), decode_tps);
                     rt.decode_tps = decode_tps;
                     rt.last_token_ts = Some(now);
+                    rt.model_last_token_ts.insert(key.clone(), now);
                     match backend {
                         BackendKind::Strata => rt.strata_decode_tps = decode_tps,
                         BackendKind::Ollama => rt.ollama_decode_tps = decode_tps,
@@ -346,8 +376,9 @@ impl DaemonState {
                     }
                 }
                 if prefill_tps > 0.0 {
-                    rt.model_prefill_tps.insert(key, prefill_tps);
+                    rt.model_prefill_tps.insert(key.clone(), prefill_tps);
                     rt.prefill_tps = prefill_tps;
+                    rt.model_last_token_ts.insert(key, now);
                 }
                 if decode_tps > 0.0 {
                     decode_tps
@@ -418,6 +449,64 @@ impl DaemonState {
             0.0
         };
 
+        let mut slots = probe.build_slots(
+            &self.registry,
+            &active_counts,
+            &model_decode_tps,
+            &model_prefill_tps,
+        );
+        // Backfill missing slot size_gb from scanned GGUF weights when backends omit memory stats
+        // (Unsloth/llama-server router often report 0.0 even when 38+ GiB GTT is allocated).
+        for slot in &mut slots {
+            if slot.vram_gb <= 0.0 && slot.size_gb <= 0.0 {
+                let id_l = slot.id.to_ascii_lowercase();
+                let disp_l = slot.display_name.to_ascii_lowercase();
+                let found_gb = models
+                    .iter()
+                    .filter(|m| m.size_gb > 0.0)
+                    .find(|m| {
+                        m.backend == slot.backend
+                            && (m.id.to_ascii_lowercase() == disp_l
+                                || m.id.to_ascii_lowercase() == id_l
+                                || m.upstream_id.to_ascii_lowercase() == id_l
+                                || m.folder
+                                    .as_deref()
+                                    .is_some_and(|f| f.to_ascii_lowercase() == id_l))
+                    })
+                    .or_else(|| {
+                        models.iter().filter(|m| m.size_gb > 0.0).find(|m| {
+                            m.id.to_ascii_lowercase() == disp_l
+                                || m.id.to_ascii_lowercase() == id_l
+                                || m.upstream_id.to_ascii_lowercase() == id_l
+                                || m.folder
+                                    .as_deref()
+                                    .is_some_and(|f| f.to_ascii_lowercase() == id_l)
+                        })
+                    })
+                    .map(|m| m.size_gb);
+                if let Some(gb) = found_gb {
+                    slot.size_gb = gb;
+                }
+            }
+        }
+        let (ai_mem_gb, strata_mem_gb, ollama_mem_gb) = if ai_mem_gb > 0.0 {
+            (ai_mem_gb, strata_mem_gb, ollama_mem_gb)
+        } else {
+            let mut total = 0.0;
+            let mut strata = 0.0;
+            let mut ollama = 0.0;
+            for s in &slots {
+                let gb = if s.vram_gb > 0.0 { s.vram_gb } else { s.size_gb };
+                total += gb;
+                match s.backend {
+                    BackendKind::Strata => strata += gb,
+                    BackendKind::Ollama => ollama += gb,
+                    BackendKind::Unsloth | BackendKind::LlamaServer => {}
+                }
+            }
+            (total, strata, ollama)
+        };
+
         let inference = InferenceMetrics {
             ai_mem_gb,
             strata_mem_gb,
@@ -432,13 +521,6 @@ impl DaemonState {
             unsloth_latency_ms: probe.unsloth_latency_ms,
             local_gguf_count,
         };
-
-        let slots = probe.build_slots(
-            &self.registry,
-            &active_counts,
-            &model_decode_tps,
-            &model_prefill_tps,
-        );
         let backends = probe.backend_health_map(&self.config);
 
         let snapshot = DashboardSnapshot {
@@ -586,5 +668,34 @@ mod tests {
         assert!(rt.req_last_token_ts.is_empty());
         assert!(rt.req_decode_tps.is_empty());
         assert!(rt.req_models.is_empty());
+    }
+
+    #[test]
+    fn idle_decay_clears_global_and_per_model_decode_and_prefill_tps() {
+        let mut rt = RuntimeMetrics::default();
+        let t0 = Instant::now();
+        let model = "Nemotron-Labs-Cascade-3-30B-A3B";
+        let key = format!("{}:{model}", BackendKind::Unsloth);
+
+        rt.model_decode_tps.insert(key.clone(), 203.7);
+        rt.model_prefill_tps.insert(key.clone(), 854.2);
+        rt.model_last_token_ts.insert(key.clone(), t0);
+        rt.decode_tps = 203.7;
+        rt.prefill_tps = 854.2;
+        rt.last_token_ts = Some(t0);
+
+        // Before idle timeout: preserved.
+        rt.decay_if_idle(t0 + Duration::from_secs(2));
+        assert_eq!(rt.decode_tps, 203.7);
+        assert_eq!(rt.prefill_tps, 854.2);
+        assert_eq!(rt.model_decode_tps.get(&key).copied(), Some(203.7));
+
+        // After idle timeout with 0 active requests: global & per-model readouts clear to 0 / empty.
+        rt.decay_if_idle(t0 + Duration::from_secs(5));
+        assert_eq!(rt.decode_tps, 0.0);
+        assert_eq!(rt.prefill_tps, 0.0);
+        assert!(!rt.model_decode_tps.contains_key(&key));
+        assert!(!rt.model_prefill_tps.contains_key(&key));
+        assert!(!rt.model_last_token_ts.contains_key(&key));
     }
 }

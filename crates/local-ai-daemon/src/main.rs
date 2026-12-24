@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
+use std::future::IntoFuture;
 use std::sync::Arc;
+use std::time::Duration;
 
 use local_ai_core::{AppConfig, TelemetryCollector, TelemetryStore};
 use local_ai_daemon::{DaemonState, build_router, spawn_sampler_task};
@@ -58,14 +60,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let app = build_router(Arc::clone(&state));
-    axum::serve(
+    let mut server_shutdown_rx = shutdown_tx.subscribe();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    .with_graceful_shutdown(async move {
+        let _ = server_shutdown_rx.changed().await;
+    })
+    .into_future();
+    tokio::pin!(server);
 
-    info!("shutting down local-ai-daemon");
+    tokio::select! {
+        res = &mut server => {
+            res?;
+        }
+        () = shutdown_signal() => {
+            info!("shutting down local-ai-daemon");
+            let _ = shutdown_tx.send(true);
+            if tokio::time::timeout(Duration::from_secs(3), &mut server).await.is_err() {
+                warn!("HTTP drain timed out after 3s (stale keep-alive sockets); exiting cleanly");
+            }
+        }
+    }
+
     let _ = shutdown_tx.send(true);
     let _ = sampler_handle.await;
     state.wake_lock.shutdown().await;
