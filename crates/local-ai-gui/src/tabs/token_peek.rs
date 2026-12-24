@@ -35,14 +35,12 @@ const AUTO_INTERVAL_LABELS: [&str; 4] = ["5s", "10s", "20s", "30s"];
 
 #[derive(Debug, Clone)]
 pub struct TokenPeekTabState {
-    /// 0 = Flow (full-screen streaming Markdown), 1 = Focus (large centered live captions).
-    pub mode_idx: usize,
-    /// 0 = Auto (timed round-robin across live models), 1..N = pinned model.
+    /// 0 = Auto (timed round-robin across live streams), 1..N = pinned stream/model.
     pub selected_source_idx: usize,
     pub selected_source_model: Option<String>,
     /// Index into `AUTO_INTERVALS_SECS` (`5s`, `10s`, `20s`, `30s`).
     pub auto_interval_idx: usize,
-    /// Sticky model currently shown while in Auto mode (prevents back-and-forth spam).
+    /// Sticky stream currently shown while in Auto mode (prevents back-and-forth spam).
     pub auto_current_model: Option<String>,
     pub auto_switched_at: Instant,
     pub paused: bool,
@@ -57,7 +55,6 @@ pub struct TokenPeekTabState {
 impl Default for TokenPeekTabState {
     fn default() -> Self {
         Self {
-            mode_idx: 0,
             selected_source_idx: 0,
             selected_source_model: None,
             auto_interval_idx: 1, // 10s default dwell
@@ -232,18 +229,6 @@ pub fn show_token_peek_fullscreen(
                 &lay,
                 TEXT_MUTED,
             );
-        } else if state.mode_idx == 1 {
-            draw_markdown_stage(
-                ui,
-                area,
-                body_rect,
-                clear_top_y,
-                display_text,
-                show_cursor,
-                StageMode::Focus,
-                &mut state.scroll_from_bottom,
-                &mut state.scroll_grab_offset,
-            );
         } else {
             draw_markdown_stage(
                 ui,
@@ -252,7 +237,6 @@ pub fn show_token_peek_fullscreen(
                 clear_top_y,
                 display_text,
                 show_cursor,
-                StageMode::Flow,
                 &mut state.scroll_from_bottom,
                 &mut state.scroll_grab_offset,
             );
@@ -276,10 +260,9 @@ pub fn show_token_peek_fullscreen(
             let row_y = avail.center().y - row_h * 0.5;
 
             // Fixed-width right controls — guaranteed flush right, impossible to clip Clear.
-            let mode_w = 124.0;
             let pause_w = 70.0;
             let clear_w = 54.0;
-            let right_w = mode_w + 8.0 + pause_w + 8.0 + clear_w; // 264.0
+            let right_w = pause_w + 8.0 + clear_w; // 132.0
             let right_x = (avail.max.x - side_pad - right_w).max(avail.min.x + side_pad);
             let right_rect = rect(right_x, row_y, right_w, row_h);
 
@@ -333,18 +316,6 @@ pub fn show_token_peek_fullscreen(
 
             ui.row_in_rect("peek_glass_right", right_rect, |ui| {
                 ui.spacing = 0.0;
-                let modes = ["Flow", "Focus"];
-                let prev_mode = state.mode_idx;
-                ui.add(
-                    Segmented::new(&mut state.mode_idx, &modes)
-                        .width(mode_w)
-                        .scale(0.86),
-                );
-                if state.mode_idx != prev_mode {
-                    state.scroll_from_bottom = 0.0;
-                }
-                ui.space(8.0);
-
                 let pause_label = if state.paused { "Resume" } else { "Pause" };
                 let pause_dot = if state.paused { DOT_OK } else { DOT_WARN };
                 if rfc_action_button(ui, pause_label, Some(pause_dot), pause_w, true, state.paused)
@@ -521,14 +492,6 @@ enum InlineKind {
 struct InlineSpan {
     kind: InlineKind,
     text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StageMode {
-    /// Full-viewport streaming Markdown feed with smooth top fade behind the Liquid Glass bar.
-    Flow,
-    /// Large centered spotlight Markdown reader showing the latest lines/code cleanly.
-    Focus,
 }
 
 /// Parses a Markdown fence line (` ```python `, ```` ````rust ````, `~~~c++ title="a"`).
@@ -988,9 +951,8 @@ struct CodeVisualRow {
     end_x: f32,
 }
 
-/// Renders streaming Markdown in either `Flow` (full-screen feed) or `Focus` (large
-/// centered spotlight reader) mode using the same syntax-highlighted block & inline parser,
-/// with wheel scrolling and a sleek dark-mode scrollbar thumb when content overflows.
+/// Renders full-screen streaming Markdown with syntax highlighting, wheel scrolling,
+/// and a sleek dark-mode scrollbar thumb when content overflows.
 #[allow(clippy::too_many_arguments)]
 fn draw_markdown_stage(
     ui: &mut Ui,
@@ -999,23 +961,20 @@ fn draw_markdown_stage(
     clear_top_y: f32,
     text: &str,
     show_cursor: bool,
-    mode: StageMode,
     scroll_from_bottom: &mut f32,
     scroll_grab_offset: &mut f32,
 ) {
-    let is_focus = mode == StageMode::Focus;
-    let max_measure = if is_focus { 920.0 } else { 1520.0 };
-    let measure = (body.width() - 40.0).min(max_measure).max(240.0);
+    let measure = (body.width() - 40.0).min(1520.0).max(240.0);
     let left_x = body.center().x - measure * 0.5;
     let blocks = parse_markdown_blocks(text);
 
     let mut rows: Vec<VisualRow> = Vec::new();
     let mut y = 0.0f32;
 
-    let prose_size = if is_focus { 21.5 } else { 17.0 };
-    let prose_lh = if is_focus { 33.0 } else { 27.0 };
-    let code_size = if is_focus { 17.5 } else { 14.5 };
-    let code_lh = if is_focus { 26.5 } else { 22.0 };
+    let prose_size = 17.0;
+    let prose_lh = 27.0;
+    let code_size = 14.5;
+    let code_lh = 22.0;
 
     for block in &blocks {
         match block {
@@ -1208,52 +1167,20 @@ fn draw_markdown_stage(
     let total_h = y.max(1.0);
     let visible_below_bar = (body.max.y - clear_top_y).max(80.0);
 
-    // Stage geometry differs cleanly between Flow (full viewport) and Focus (centered spotlight).
-    let (clip_rect, view_h, base_offset_y, fade_start_y, fade_end_y, fade_floor, track_top, track_bottom) =
-        if is_focus {
-            let spotlight_h = (visible_below_bar * 0.68).clamp(220.0, 500.0);
-            let stage_top = clear_top_y + (visible_below_bar - spotlight_h) * 0.5;
-            let stage_bottom = stage_top + spotlight_h;
-            let base_off = if total_h <= spotlight_h {
-                stage_top + (spotlight_h - total_h) * 0.5
-            } else {
-                stage_bottom - total_h
-            };
-            let rect_clip = Rect::from_min_size(
-                vec2(body.min.x, stage_top),
-                vec2(body.width(), spotlight_h),
-            )
-            .intersect(ui.clip);
-            let fade_band = (spotlight_h * 0.24).clamp(64.0, 120.0);
-            (
-                rect_clip,
-                spotlight_h,
-                base_off,
-                stage_top + fade_band,
-                stage_top + 4.0,
-                0.08,
-                stage_top + 4.0,
-                stage_bottom - 4.0,
-            )
-        } else {
-            // Flow mode: vertically center short streams; bottom-anchor full streams at steady frontier.
-            let base_off = if total_h < visible_below_bar * 0.60 {
-                clear_top_y + (visible_below_bar - total_h) * 0.45
-            } else {
-                body.max.y - total_h
-            };
-            let fade_band = (visible_below_bar * 0.16).clamp(48.0, 96.0);
-            (
-                body.intersect(ui.clip),
-                visible_below_bar,
-                base_off,
-                clear_top_y + fade_band,
-                body.min.y + 8.0,
-                0.14,
-                clear_top_y,
-                body.max.y - 2.0,
-            )
-        };
+    // Vertically center short streams; bottom-anchor full streams at a steady frontier.
+    let base_offset_y = if total_h < visible_below_bar * 0.60 {
+        clear_top_y + (visible_below_bar - total_h) * 0.45
+    } else {
+        body.max.y - total_h
+    };
+    let fade_band = (visible_below_bar * 0.16).clamp(48.0, 96.0);
+    let clip_rect = body.intersect(ui.clip);
+    let view_h = visible_below_bar;
+    let fade_start_y = clear_top_y + fade_band;
+    let fade_end_y = body.min.y + 8.0;
+    let fade_floor = 0.14;
+    let track_top = clear_top_y;
+    let track_bottom = body.max.y - 2.0;
 
     // Scroll handling (mouse wheel + draggable thumb) when content exceeds the visible viewport.
     let max_scroll = (total_h - view_h).max(0.0);

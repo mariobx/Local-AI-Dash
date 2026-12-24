@@ -524,38 +524,12 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
 }
 
 #[test]
-fn render_peek_focus_spotlight_markdown() {
-    let (out_dir, _tmp_guard) = screenshot_output_dir();
-    let (width, height) = (1280u32, 800u32);
-    let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
-    let mut app = DashApp::with_demo_data(1);
-    app.set_accent_preset(AccentPreset::ProMonochrome);
-    app.set_peek_mode(1); // Focus spotlight Markdown mode
-    app.setup(&mut h.ctx);
-    h.settle(&mut app, 2.0);
-    let wants_repaint = h.ctx.wants_repaint();
-    let rgba = h.pixels();
-    assert_oled_black_gutters("tab_1_peek_focus.png", &rgba, width, height);
-    let out_path = out_dir.join("tab_1_peek_focus.png");
-    let (luma_mean, luma_std, luma_min, luma_max, distinct_colors) =
-        save_and_verify_png(&out_path, width, height, &rgba);
-    println!(
-        "RENDERED tab_1_peek_focus.png ({width}x{height}): mean={luma_mean:.2} std={luma_std:.2} range=[{luma_min},{luma_max}] distinct>={distinct_colors} wants_repaint={wants_repaint}"
-    );
-    assert!(
-        !wants_repaint,
-        "Runaway repaint detected on tab_1_peek_focus.png"
-    );
-}
-
-#[test]
 fn render_peek_scrolled_with_scrollbar() {
     let (out_dir, _tmp_guard) = screenshot_output_dir();
     let (width, height) = (1280u32, 800u32);
     let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
     let mut app = DashApp::with_demo_data(1);
     app.set_accent_preset(AccentPreset::ProMonochrome);
-    app.set_peek_mode(1); // Focus spotlight overflows demo Markdown so scrollbar is visible
     app.setup(&mut h.ctx);
     h.settle(&mut app, 2.0);
     let before = h.pixels();

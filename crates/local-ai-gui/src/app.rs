@@ -129,10 +129,6 @@ impl DashApp {
         self.selected_tab = tab.min(TAB_COUNT - 1);
     }
 
-    pub fn set_peek_mode(&mut self, mode_idx: usize) {
-        self.peek_state.mode_idx = mode_idx.min(1);
-    }
-
     pub fn set_appearance(
         &mut self,
         preset: AccentPreset,
