@@ -86,6 +86,10 @@ fn mock_unsloth_router(state: MockUnslothState) -> Router {
                         {
                             "id": "Inkling-2-Mini/vae",
                             "loaded": false
+                        },
+                        {
+                            "id": "Strata-Qwen4-35B-A3B",
+                            "loaded": false
                         }
                     ]
                 }))
@@ -165,17 +169,25 @@ fn mock_unsloth_router(state: MockUnslothState) -> Router {
             ),
         )
         .route(
-            "/api/models/load",
-            post(|headers: HeaderMap, State(st): State<MockUnslothState>| async move {
-                record_auth(&st.log, "unsloth:/api/models/load", &headers);
-                (StatusCode::NOT_FOUND, "not implemented")
+            "/v1/load",
+            post(|headers: HeaderMap, State(st): State<MockUnslothState>, Json(body): Json<Value>| async move {
+                record_auth(&st.log, "unsloth:/v1/load", &headers);
+                let model_path = body.get("model_path").and_then(Value::as_str).unwrap_or("");
+                if model_path.is_empty() {
+                    return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "model_path required"}))).into_response();
+                }
+                (StatusCode::OK, Json(json!({"status": "loaded", "model": model_path}))).into_response()
             }),
         )
         .route(
-            "/api/models/unload",
-            post(|headers: HeaderMap, State(st): State<MockUnslothState>| async move {
-                record_auth(&st.log, "unsloth:/api/models/unload", &headers);
-                (StatusCode::NOT_FOUND, "not implemented")
+            "/v1/unload",
+            post(|headers: HeaderMap, State(st): State<MockUnslothState>, Json(body): Json<Value>| async move {
+                record_auth(&st.log, "unsloth:/v1/unload", &headers);
+                let model_path = body.get("model_path").and_then(Value::as_str).unwrap_or("");
+                if model_path.is_empty() {
+                    return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail": "model_path required"}))).into_response();
+                }
+                (StatusCode::OK, Json(json!({"status": "unloaded", "model": model_path}))).into_response()
             }),
         )
         .with_state(state)
@@ -282,6 +294,28 @@ fn mock_strata_router(log: Arc<MockBackendLog>) -> Router {
             }),
         )
         .route(
+            "/v1/load",
+            post(|State(log): State<Arc<MockBackendLog>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                record_auth(&log, "strata:/v1/load", &headers);
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                if model != "Strata-Ling-3.2-Air/SQ-96" {
+                    return (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "model not found"}}))).into_response();
+                }
+                (StatusCode::OK, Json(json!({"status": "loaded"}))).into_response()
+            }),
+        )
+        .route(
+            "/v1/unload",
+            post(|State(log): State<Arc<MockBackendLog>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                record_auth(&log, "strata:/v1/unload", &headers);
+                let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+                if model != "Strata-Ling-3.2-Air/SQ-96" {
+                    return (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "model not found"}}))).into_response();
+                }
+                (StatusCode::OK, Json(json!({"status": "unloaded"}))).into_response()
+            }),
+        )
+        .route(
             "/v1/chat/completions",
             post(
                 |State(log): State<Arc<MockBackendLog>>, headers: HeaderMap, Json(body): Json<Value>| async move {
@@ -332,6 +366,14 @@ fn build_test_daemon(
         models_dir: None,
         hermes_env_path,
         wake_lock: Some(WakeLockMode::Off),
+        storage: local_ai_core::StorageConfig {
+            db_path: std::path::PathBuf::from(":memory:"),
+            benchmarks_path: std::env::temp_dir().join(format!(
+                "local-ai-dash-test-benchmarks-{}.json",
+                std::process::id()
+            )),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
@@ -660,7 +702,20 @@ async fn full_router_api_routing_auth_sse_ws_actions_and_benchmarks() {
         .send()
         .await
         .expect("load unsloth");
-    assert_eq!(load_unsloth.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(load_unsloth.status(), StatusCode::OK);
+    let load_unsloth_body: ModelActionResponse = load_unsloth.json().await.expect("json");
+    assert!(load_unsloth_body.ok);
+    assert_eq!(load_unsloth_body.backend, BackendKind::Unsloth);
+
+    let unload_unsloth = client
+        .post(format!("{daemon_url}/api/v1/models/unload"))
+        .json(&json!({"model": "qwen4"}))
+        .send()
+        .await
+        .expect("unload unsloth");
+    assert_eq!(unload_unsloth.status(), StatusCode::OK);
+    let unload_unsloth_body: ModelActionResponse = unload_unsloth.json().await.expect("json");
+    assert!(unload_unsloth_body.ok);
 
     // 8. POST /api/v1/benchmarks/run persists & broadcasts BenchmarkProgress
     let bench_resp: BenchmarkRunResponse = client
@@ -731,6 +786,22 @@ async fn strata_online_strips_unsloth_auth_header() {
             .and_then(|v| v.to_str().ok()),
         Some("strata")
     );
+
+    let load_strata = client
+        .post(format!("{daemon_url}/api/v1/models/load"))
+        .json(&json!({"model": "ling", "backend": "strata"}))
+        .send()
+        .await
+        .expect("strata load");
+    assert_eq!(load_strata.status(), StatusCode::OK);
+
+    let unload_strata = client
+        .post(format!("{daemon_url}/api/v1/models/unload"))
+        .json(&json!({"model": "ling", "backend": "strata"}))
+        .send()
+        .await
+        .expect("strata unload");
+    assert_eq!(unload_strata.status(), StatusCode::OK);
 
     let auths = log.auth_headers.lock().expect("lock");
     assert!(

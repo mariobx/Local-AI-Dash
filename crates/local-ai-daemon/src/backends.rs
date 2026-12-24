@@ -15,8 +15,8 @@ use tracing::{debug, warn};
 const CACHE_TTL: Duration = Duration::from_millis(1500);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(1500);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
-const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const ACTION_TIMEOUT: Duration = Duration::from_secs(300);
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 #[derive(Debug, Clone, Default)]
@@ -368,21 +368,21 @@ impl BackendProber {
         let (unsloth_res, llama_res, strata_res, ollama_res) = tokio::join!(
             async {
                 if do_unsloth {
-                    Some(probe_openai_backend(&self.client, &unsloth_url, unsloth_key.as_ref(), true).await)
+                    Some(probe_openai_backend(&self.client, &unsloth_url, unsloth_key.as_ref(), true, true).await)
                 } else {
                     None
                 }
             },
             async {
                 if do_llama {
-                    Some(probe_openai_backend(&self.client, &llama_url, None, false).await)
+                    Some(probe_openai_backend(&self.client, &llama_url, None, false, true).await)
                 } else {
                     None
                 }
             },
             async {
                 if do_strata {
-                    Some(probe_openai_backend(&self.client, &strata_url, None, false).await)
+                    Some(probe_openai_backend(&self.client, &strata_url, None, false, false).await)
                 } else {
                     None
                 }
@@ -481,6 +481,7 @@ async fn probe_openai_backend(
     base_url: &str,
     api_key: Option<&SecretString>,
     try_api_health: bool,
+    exclude_strata_prefix: bool,
 ) -> Option<(BackendProbeState, BTreeMap<String, ModelRuntimeMeta>, f64)> {
     let base = base_url.trim_end_matches('/');
     let models_url = format!("{base}/v1/models");
@@ -491,7 +492,17 @@ async fn probe_openai_backend(
         Ok(resp) if resp.status().is_success() => {
             let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
             let body = resp.json::<Value>().await.unwrap_or(Value::Null);
-            let (state, meta) = parse_openai_models_payload(&body);
+            let (mut state, mut meta) = parse_openai_models_payload(&body);
+            // Exclude Strata PLE sidecar GGUFs discovered inside Strata-* folders.
+            if exclude_strata_prefix {
+                state
+                    .models
+                    .retain(|id| !id.to_ascii_lowercase().starts_with("strata-"));
+                state
+                    .loaded_models
+                    .retain(|id| !id.to_ascii_lowercase().starts_with("strata-"));
+                meta.retain(|id, _| !id.to_ascii_lowercase().starts_with("strata-"));
+            }
             return Some((state, meta, latency_ms));
         }
         Ok(resp) => {
@@ -581,6 +592,7 @@ fn parse_openai_models_payload(body: &Value) -> (BackendProbeState, BTreeMap<Str
             let context_length = item
                 .get("context_length")
                 .or_else(|| item.get("max_model_len"))
+                .or_else(|| item.get("max_context_length"))
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok());
 
@@ -771,17 +783,69 @@ pub async fn load_model(
                 Ok(format!("Loaded '{model_id}' on ollama (keep_alive=10m)"))
             } else {
                 let status = resp.status();
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("ollama returned HTTP {status} while loading '{model_id}'"),
+                    message: format_http_action_error("ollama", "loading", model_id, status, &detail),
                 })
             }
         }
         BackendKind::Unsloth => {
             let api_key = config.resolve_unsloth_api_key();
-            let url = format!("{base}/api/models/load");
-            let payload = serde_json::json!({ "model": model_id });
-            let req = apply_auth(client.post(&url).timeout(ACTION_TIMEOUT).json(&payload), api_key.as_ref());
+            if model_id.to_ascii_lowercase().contains("qwen-image") {
+                return Err(ModelActionError {
+                    kind: ModelActionErrorKind::Unsupported,
+                    message: format!(
+                        "image model '{model_id}' loads on demand via /v1/images/generations"
+                    ),
+                });
+            }
+            // Prefer a 1-token chat warmup when Unsloth accepts the public model ID directly;
+            // this avoids Unsloth's /v1/load basename aliasing bug on nested shard paths (e.g.
+            // Qwen4-35B-A3B/UD-Q4_K_XL becoming an extra "UD-Q4_K_XL" entry).
+            let warm_url = format!("{base}/v1/chat/completions");
+            let warm_payload = serde_json::json!({
+                "model": model_id,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "max_tokens": 1,
+                "stream": false,
+            });
+            let warm_req = apply_auth(
+                client.post(&warm_url).timeout(ACTION_TIMEOUT).json(&warm_payload),
+                api_key.as_ref(),
+            );
+            let warm_resp = warm_req.send().await.map_err(|e| map_reqwest_err(backend, e))?;
+            let warm_status = warm_resp.status();
+            if warm_status.is_success() {
+                return Ok(format!("Loaded '{model_id}' on unsloth"));
+            }
+            // Fall back to /v1/load with full local path when chat warmup isn't implemented (404/405).
+            if warm_status != reqwest::StatusCode::NOT_FOUND
+                && warm_status != reqwest::StatusCode::METHOD_NOT_ALLOWED
+            {
+                let detail = extract_action_error_snippet(
+                    warm_resp.text().await.unwrap_or_default(),
+                    api_key.as_ref(),
+                );
+                warn!(status = %warm_status, model = %model_id, "unsloth model load failed");
+                return Err(ModelActionError {
+                    kind: ModelActionErrorKind::Upstream,
+                    message: format_http_action_error(
+                        "unsloth",
+                        "loading",
+                        model_id,
+                        warm_status,
+                        &detail,
+                    ),
+                });
+            }
+            let model_path = resolve_unsloth_load_path(config.models_dir.as_deref(), model_id);
+            let url = format!("{base}/v1/load");
+            let payload = serde_json::json!({ "model_path": model_path });
+            let req = apply_auth(
+                client.post(&url).timeout(ACTION_TIMEOUT).json(&payload),
+                api_key.as_ref(),
+            );
             let resp = req.send().await.map_err(|e| map_reqwest_err(backend, e))?;
             let status = resp.status();
             if status.is_success() {
@@ -792,19 +856,23 @@ pub async fn load_model(
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Unsupported,
                     message: format!(
-                        "unsloth at {base} does not expose /api/models/load (HTTP {status}); load models in Unsloth Studio or via first inference request"
+                        "unsloth at {base} does not expose /v1/load (HTTP {status}); load models in Unsloth Studio or via first inference request"
                     ),
                 })
             } else {
+                let detail = extract_action_error_snippet(
+                    resp.text().await.unwrap_or_default(),
+                    api_key.as_ref(),
+                );
                 warn!(status = %status, model = %model_id, "unsloth model load failed");
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("unsloth returned HTTP {status} while loading '{model_id}'"),
+                    message: format_http_action_error("unsloth", "loading", model_id, status, &detail),
                 })
             }
         }
         BackendKind::Strata => {
-            let url = format!("{base}/api/models/load");
+            let url = format!("{base}/v1/load");
             let payload = serde_json::json!({ "model": model_id });
             let resp = client
                 .post(&url)
@@ -819,16 +887,25 @@ pub async fn load_model(
             } else if status == reqwest::StatusCode::NOT_FOUND
                 || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
             {
-                Err(ModelActionError {
-                    kind: ModelActionErrorKind::Unsupported,
-                    message: format!(
-                        "strata at {base} does not expose /api/models/load (HTTP {status})"
-                    ),
-                })
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
+                if detail.to_ascii_lowercase().contains("model not found") {
+                    Err(ModelActionError {
+                        kind: ModelActionErrorKind::Upstream,
+                        message: format_http_action_error("strata", "loading", model_id, status, &detail),
+                    })
+                } else {
+                    Err(ModelActionError {
+                        kind: ModelActionErrorKind::Unsupported,
+                        message: format!(
+                            "strata at {base} does not expose /v1/load (HTTP {status})"
+                        ),
+                    })
+                }
             } else {
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("strata returned HTTP {status} while loading '{model_id}'"),
+                    message: format_http_action_error("strata", "loading", model_id, status, &detail),
                 })
             }
         }
@@ -844,6 +921,7 @@ pub async fn load_model(
                 .map_err(|e| map_reqwest_err(backend, e))?;
             let status = resp.status();
             if status.is_success() {
+                wait_for_llama_model_state(client, base, model_id, true).await?;
                 Ok(format!("Loaded '{model_id}' on llama-server"))
             } else if status == reqwest::StatusCode::NOT_FOUND
                 || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -854,9 +932,10 @@ pub async fn load_model(
                     message: format!("llama-server at {base} is not in router mode (HTTP {status})"),
                 })
             } else {
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("llama-server returned HTTP {status} while loading '{model_id}'"),
+                    message: format_http_action_error("llama-server", "loading", model_id, status, &detail),
                 })
             }
         }
@@ -890,16 +969,27 @@ pub async fn unload_model(
                 Ok(format!("Unloaded '{model_id}' from ollama"))
             } else {
                 let status = resp.status();
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("ollama returned HTTP {status} while unloading '{model_id}'"),
+                    message: format_http_action_error("ollama", "unloading", model_id, status, &detail),
                 })
             }
         }
         BackendKind::Unsloth => {
             let api_key = config.resolve_unsloth_api_key();
-            let url = format!("{base}/api/models/unload");
-            let payload = serde_json::json!({ "model": model_id });
+            let is_image = model_id.to_ascii_lowercase().contains("qwen-image");
+            let (url, payload) = if is_image {
+                (
+                    format!("{base}/api/inference/images/unload"),
+                    serde_json::json!({}),
+                )
+            } else {
+                (
+                    format!("{base}/v1/unload"),
+                    serde_json::json!({ "model_path": model_id }),
+                )
+            };
             let req = apply_auth(client.post(&url).timeout(ACTION_TIMEOUT).json(&payload), api_key.as_ref());
             let resp = req.send().await.map_err(|e| map_reqwest_err(backend, e))?;
             let status = resp.status();
@@ -911,19 +1001,20 @@ pub async fn unload_model(
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Unsupported,
                     message: format!(
-                        "unsloth at {base} does not expose /api/models/unload (HTTP {status}); unload models in Unsloth Studio"
+                        "unsloth at {base} does not expose /v1/unload (HTTP {status}); unload models in Unsloth Studio"
                     ),
                 })
             } else {
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), api_key.as_ref());
                 warn!(status = %status, model = %model_id, "unsloth model unload failed");
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("unsloth returned HTTP {status} while unloading '{model_id}'"),
+                    message: format_http_action_error("unsloth", "unloading", model_id, status, &detail),
                 })
             }
         }
         BackendKind::Strata => {
-            let url = format!("{base}/api/models/unload");
+            let url = format!("{base}/v1/unload");
             let payload = serde_json::json!({ "model": model_id });
             let resp = client
                 .post(&url)
@@ -938,16 +1029,25 @@ pub async fn unload_model(
             } else if status == reqwest::StatusCode::NOT_FOUND
                 || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
             {
-                Err(ModelActionError {
-                    kind: ModelActionErrorKind::Unsupported,
-                    message: format!(
-                        "strata at {base} does not expose /api/models/unload (HTTP {status})"
-                    ),
-                })
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
+                if detail.to_ascii_lowercase().contains("model not found") {
+                    Err(ModelActionError {
+                        kind: ModelActionErrorKind::Upstream,
+                        message: format_http_action_error("strata", "unloading", model_id, status, &detail),
+                    })
+                } else {
+                    Err(ModelActionError {
+                        kind: ModelActionErrorKind::Unsupported,
+                        message: format!(
+                            "strata at {base} does not expose /v1/unload (HTTP {status})"
+                        ),
+                    })
+                }
             } else {
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("strata returned HTTP {status} while unloading '{model_id}'"),
+                    message: format_http_action_error("strata", "unloading", model_id, status, &detail),
                 })
             }
         }
@@ -963,6 +1063,7 @@ pub async fn unload_model(
                 .map_err(|e| map_reqwest_err(backend, e))?;
             let status = resp.status();
             if status.is_success() {
+                wait_for_llama_model_state(client, base, model_id, false).await?;
                 Ok(format!("Unloaded '{model_id}' from llama-server"))
             } else if status == reqwest::StatusCode::NOT_FOUND
                 || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -973,12 +1074,131 @@ pub async fn unload_model(
                     message: format!("llama-server at {base} is not in router mode (HTTP {status})"),
                 })
             } else {
+                let detail = extract_action_error_snippet(resp.text().await.unwrap_or_default(), None);
                 Err(ModelActionError {
                     kind: ModelActionErrorKind::Upstream,
-                    message: format!("llama-server returned HTTP {status} while unloading '{model_id}'"),
+                    message: format_http_action_error("llama-server", "unloading", model_id, status, &detail),
                 })
             }
         }
+    }
+}
+
+async fn wait_for_llama_model_state(
+    client: &reqwest::Client,
+    base_url: &str,
+    model_id: &str,
+    want_loaded: bool,
+) -> Result<(), ModelActionError> {
+    let models_url = format!("{base_url}/v1/models");
+    let deadline = Instant::now() + ACTION_TIMEOUT;
+    let mut saw_loading = false;
+
+    while Instant::now() < deadline {
+        if let Ok(resp) = client
+            .get(&models_url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<Value>().await
+            && let Some(items) = body.get("data").and_then(Value::as_array)
+            && let Some(item) = items.iter().find(|it| {
+                it.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id == model_id)
+            })
+        {
+            let status_obj = item.get("status");
+            let status_val = status_obj
+                .and_then(|s| s.get("value"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let failed = status_obj
+                .and_then(|s| s.get("failed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if want_loaded {
+                if status_val == "loaded" {
+                    return Ok(());
+                }
+                if status_val == "loading" {
+                    saw_loading = true;
+                } else if failed || (saw_loading && status_val == "unloaded") {
+                    let exit_code = status_obj
+                        .and_then(|s| s.get("exit_code"))
+                        .and_then(Value::as_i64);
+                    let detail = match exit_code {
+                        Some(code) => format!("child exited with code {code}"),
+                        None => "child failed to start".to_string(),
+                    };
+                    return Err(ModelActionError {
+                        kind: ModelActionErrorKind::Upstream,
+                        message: format!(
+                            "llama-server failed while loading '{model_id}': {detail}"
+                        ),
+                    });
+                }
+            } else if status_val == "unloaded" {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    Err(ModelActionError {
+        kind: ModelActionErrorKind::Upstream,
+        message: format!(
+            "timed out waiting for llama-server to {} '{model_id}'",
+            if want_loaded { "load" } else { "unload" }
+        ),
+    })
+}
+
+fn resolve_unsloth_load_path(models_dir: Option<&std::path::Path>, model_id: &str) -> String {
+    if let Some(dir) = models_dir {
+        let candidate = dir.join(model_id);
+        if candidate.exists() {
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    model_id.to_string()
+}
+
+fn extract_action_error_snippet(body: String, api_key: Option<&SecretString>) -> String {
+    let raw = if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        val.get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .or_else(|| val.get("detail"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| body.trim().to_string())
+    } else {
+        body.trim().to_string()
+    };
+    let mut cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(secret) = api_key {
+        let s = secret.expose().trim();
+        if !s.is_empty() && cleaned.contains(s) {
+            cleaned = cleaned.replace(s, "[REDACTED]");
+        }
+    }
+    cleaned.chars().take(200).collect()
+}
+
+fn format_http_action_error(
+    backend: &str,
+    action: &str,
+    model_id: &str,
+    status: reqwest::StatusCode,
+    detail: &str,
+) -> String {
+    if detail.is_empty() {
+        format!("{backend} returned HTTP {status} while {action} '{model_id}'")
+    } else {
+        format!("{backend} returned HTTP {status} while {action} '{model_id}': {detail}")
     }
 }
 
@@ -1048,5 +1268,20 @@ mod tests {
         assert_eq!(state.loaded_models, vec!["Falcon-H1R-7B"]);
         assert!(meta["Falcon-H1R-7B"].loaded);
         assert!(!meta["molmoweb2-4B"].loaded);
+    }
+
+    #[test]
+    fn parse_unsloth_max_context_length() {
+        let payload = serde_json::json!({
+            "data": [
+                {"id": "Qwen4-35B-A3B/UD-Q4_K_XL", "loaded": false, "max_context_length": 1048576, "status": {"value": "unloaded"}}
+            ]
+        });
+        let (state, meta) = parse_openai_models_payload(&payload);
+        assert!(state.online);
+        assert_eq!(
+            meta["Qwen4-35B-A3B/UD-Q4_K_XL"].context_length,
+            Some(1_048_576)
+        );
     }
 }

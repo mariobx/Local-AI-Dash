@@ -14,11 +14,27 @@ const MAX_ERROR_SNIPPET_CHARS: usize = 200;
 #[derive(Debug, Clone)]
 pub struct BenchmarkConfig {
     pub model: String,
+    pub display_name: String,
     pub backend: BackendKind,
     pub base_url: String,
     pub api_key: Option<SecretString>,
     pub max_tokens: u32,
     pub prompt: String,
+    pub quant: String,
+    pub size_gb: f64,
+    pub context_tested: u32,
+    pub tags: Vec<String>,
+    pub is_image: bool,
+}
+
+impl BenchmarkConfig {
+    pub fn record_key_model_id(&self) -> &str {
+        if self.model.trim().is_empty() {
+            self.display_name.as_str()
+        } else {
+            self.model.as_str()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -59,6 +75,11 @@ struct SseStats {
     delta_chunks: u32,
     usage_completion_tokens: Option<u32>,
     usage_prompt_tokens: Option<u32>,
+    timings_decode_tps: Option<f64>,
+    timings_prefill_tps: Option<f64>,
+    timings_predicted_n: Option<u32>,
+    timings_prompt_n: Option<u32>,
+    timings_draft_accept_pct: Option<f64>,
     done: bool,
 }
 
@@ -88,6 +109,59 @@ fn process_sse_line(line_bytes: &[u8], start: Instant, stats: &mut SseStats) {
         }
         if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
             stats.usage_prompt_tokens = Some(pt.min(u32::MAX as u64) as u32);
+        }
+    }
+
+    if let Some(timings) = value.get("timings") {
+        if let Some(pps) = timings.get("predicted_per_second").and_then(Value::as_f64)
+            && pps.is_finite()
+            && pps > 0.0
+        {
+            stats.timings_decode_tps = Some(pps);
+        }
+        if let Some(prps) = timings.get("prompt_per_second").and_then(Value::as_f64)
+            && prps.is_finite()
+            && prps > 0.0
+        {
+            stats.timings_prefill_tps = Some(prps);
+        } else if let (Some(pn), Some(pms)) = (
+            timings.get("prompt_n").and_then(Value::as_f64),
+            timings.get("prompt_ms").and_then(Value::as_f64),
+        ) && pn > 0.0
+            && pms > 0.0
+        {
+            stats.timings_prefill_tps = Some((pn * 1000.0) / pms);
+        }
+        if let Some(pn) = timings.get("predicted_n").and_then(Value::as_u64)
+            && pn > 0
+        {
+            stats.timings_predicted_n = Some(pn.min(u32::MAX as u64) as u32);
+        }
+        if let Some(pn) = timings.get("prompt_n").and_then(Value::as_u64)
+            && pn > 0
+        {
+            stats.timings_prompt_n = Some(pn.min(u32::MAX as u64) as u32);
+        }
+        let d_off = timings
+            .get("draft_n")
+            .or_else(|| timings.get("drafts_offered"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let d_acc = timings
+            .get("draft_n_accepted")
+            .or_else(|| timings.get("drafts_accepted"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        if d_off > 0.0 {
+            stats.timings_draft_accept_pct = Some((d_acc / d_off) * 100.0);
+        } else if let Some(pct) = timings
+            .get("draft_accept_pct")
+            .or_else(|| timings.get("mtp_accept_pct"))
+            .and_then(Value::as_f64)
+            && pct.is_finite()
+            && pct > 0.0
+        {
+            stats.timings_draft_accept_pct = Some(pct);
         }
     }
 
@@ -152,6 +226,114 @@ fn extract_error_snippet(body: &str) -> String {
     single_line.chars().take(MAX_ERROR_SNIPPET_CHARS).collect()
 }
 
+pub async fn run_image_benchmark<F>(
+    client: &reqwest::Client,
+    cfg: &BenchmarkConfig,
+    hw_sampler: F,
+) -> Result<BenchmarkRecord, String>
+where
+    F: Fn() -> HardwareSnapshot + Send + Sync,
+{
+    let base = cfg.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("benchmark base_url cannot be empty".to_string());
+    }
+    if cfg.model.trim().is_empty() {
+        return Err("benchmark model cannot be empty".to_string());
+    }
+
+    let url = format!("{base}/v1/images/generations");
+    let body = json!({
+        "model": cfg.model,
+        "prompt": cfg.prompt,
+        "size": "1024x1024",
+        "response_format": "b64_json",
+    });
+
+    let mut req = client.post(&url).json(&body);
+    if let Some(secret) = cfg.api_key.as_ref() {
+        let raw = secret.expose().trim();
+        if !raw.is_empty() {
+            req = req.bearer_auth(raw);
+        }
+    }
+
+    let mut hw = HwAccumulator::default();
+    let start = Instant::now();
+    hw.record(&hw_sampler());
+
+    let response = req.send().await.map_err(|err| {
+        sanitize_error(
+            &format!("image benchmark request failed: {err}"),
+            cfg.api_key.as_ref(),
+        )
+    })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let elapsed_s = start.elapsed().as_secs_f64();
+    hw.record(&hw_sampler());
+
+    if !status.is_success() {
+        let snippet = extract_error_snippet(&text);
+        let msg = if snippet.is_empty() {
+            format!("image benchmark HTTP {} from {}", status.as_u16(), cfg.backend)
+        } else {
+            format!(
+                "image benchmark HTTP {} from {}: {}",
+                status.as_u16(),
+                cfg.backend,
+                snippet
+            )
+        };
+        return Err(sanitize_error(&msg, cfg.api_key.as_ref()));
+    }
+
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|err| format!("image benchmark invalid JSON: {err}"))?;
+    let has_image = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .is_some_and(|item| {
+            item.get("b64_json").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                || item.get("url").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        });
+    if !has_image {
+        return Err("image benchmark response contained no image data".to_string());
+    }
+
+    Ok(BenchmarkRecord {
+        engine: cfg.backend.to_string(),
+        model_id: cfg.model.clone(),
+        display_name: if cfg.display_name.trim().is_empty() {
+            cfg.model.clone()
+        } else {
+            cfg.display_name.clone()
+        },
+        quant: if cfg.quant.trim().is_empty() {
+            "IMAGE-GEN".to_string()
+        } else {
+            cfg.quant.clone()
+        },
+        size_gb: cfg.size_gb,
+        context_tested: cfg.context_tested,
+        total_tokens: 0,
+        decode_tok_s: 0.0,
+        prefill_tok_s: 0.0,
+        ttft_ms: elapsed_s * 1000.0,
+        elapsed_s,
+        draft_accept_pct: 0.0,
+        peak_mem_gb: hw.peak_mem_gb,
+        avg_power_w: hw.avg_power_w(),
+        tok_per_w: 0.0,
+        joules_per_tok: 0.0,
+        status: "PASSED".to_string(),
+        error: format!("1024x1024 image in {elapsed_s:.1}s"),
+        tags: cfg.tags.clone(),
+        last_tested: chrono::Local::now().to_rfc3339(),
+    })
+}
+
 pub async fn run_streaming_benchmark<F>(
     client: &reqwest::Client,
     cfg: &BenchmarkConfig,
@@ -160,6 +342,10 @@ pub async fn run_streaming_benchmark<F>(
 where
     F: Fn() -> HardwareSnapshot + Send + Sync,
 {
+    if cfg.is_image {
+        return run_image_benchmark(client, cfg, hw_sampler).await;
+    }
+
     let base = cfg.base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("benchmark base_url cannot be empty".to_string());
@@ -260,27 +446,39 @@ where
     let elapsed_s = start.elapsed().as_secs_f64();
     hw.record(&hw_sampler());
 
-    let total_tokens = stats.usage_completion_tokens.unwrap_or(stats.delta_chunks);
+    let total_tokens = stats
+        .timings_predicted_n
+        .or(stats.usage_completion_tokens)
+        .unwrap_or(stats.delta_chunks);
+    if total_tokens == 0 {
+        return Err(format!(
+            "benchmark stream from {} returned 0 tokens",
+            cfg.backend
+        ));
+    }
+
     let ttft_ms = stats.ttft_ms.unwrap_or(0.0);
     let ttft_s = ttft_ms / 1000.0;
 
-    let decode_tok_s = if total_tokens > 0 {
+    let decode_tok_s = stats.timings_decode_tps.unwrap_or_else(|| {
         let decode_window = if ttft_ms > 0.0 && (elapsed_s - ttft_s) >= MIN_DECODE_WINDOW_S {
             elapsed_s - ttft_s
         } else {
             elapsed_s.max(1e-6)
         };
         total_tokens as f64 / decode_window
-    } else {
-        0.0
-    };
+    });
 
-    let prefill_tok_s = match (stats.usage_prompt_tokens, ttft_ms) {
-        (Some(prompt_tokens), t_ms) if prompt_tokens > 0 && t_ms > 0.0 => {
-            prompt_tokens as f64 / (t_ms / 1000.0)
+    let prefill_tok_s = stats.timings_prefill_tps.unwrap_or_else(|| {
+        match (stats.timings_prompt_n.or(stats.usage_prompt_tokens), ttft_ms) {
+            (Some(prompt_tokens), t_ms) if prompt_tokens > 0 && t_ms > 0.0 => {
+                prompt_tokens as f64 / (t_ms / 1000.0)
+            }
+            _ => 0.0,
         }
-        _ => 0.0,
-    };
+    });
+
+    let draft_accept_pct = stats.timings_draft_accept_pct.unwrap_or(0.0);
 
     let peak_mem_gb = hw.peak_mem_gb;
     let avg_power_w = hw.avg_power_w();
@@ -298,23 +496,31 @@ where
     Ok(BenchmarkRecord {
         engine: cfg.backend.to_string(),
         model_id: cfg.model.clone(),
-        display_name: cfg.model.clone(),
-        quant: String::new(),
-        size_gb: 0.0,
-        context_tested: cfg.max_tokens,
+        display_name: if cfg.display_name.trim().is_empty() {
+            cfg.model.clone()
+        } else {
+            cfg.display_name.clone()
+        },
+        quant: cfg.quant.clone(),
+        size_gb: cfg.size_gb,
+        context_tested: if cfg.context_tested > 0 {
+            cfg.context_tested
+        } else {
+            cfg.max_tokens
+        },
         total_tokens,
         decode_tok_s,
         prefill_tok_s,
         ttft_ms,
         elapsed_s,
-        draft_accept_pct: 0.0,
+        draft_accept_pct,
         peak_mem_gb,
         avg_power_w,
         tok_per_w,
         joules_per_tok,
         status: "PASSED".to_string(),
         error: String::new(),
-        tags: Vec::new(),
+        tags: cfg.tags.clone(),
         last_tested: chrono::Local::now().to_rfc3339(),
     })
 }
@@ -446,11 +652,17 @@ mod tests {
         let sample_idx = AtomicUsize::new(0);
         let cfg = BenchmarkConfig {
             model: "qwen-test".to_string(),
+            display_name: "Qwen Test".to_string(),
             backend: BackendKind::Unsloth,
             base_url,
             api_key: Some(SecretString::new("sk-top-secret-999")),
             max_tokens: 64,
             prompt: "Count slowly".to_string(),
+            quant: "Q4_K_XL".to_string(),
+            size_gb: 12.0,
+            context_tested: 4096,
+            tags: Vec::new(),
+            is_image: false,
         };
 
         let client = reqwest::Client::new();
@@ -471,7 +683,7 @@ mod tests {
         );
         assert_eq!(rec.engine, "unsloth");
         assert_eq!(rec.model_id, "qwen-test");
-        assert_eq!(rec.context_tested, 64);
+        assert_eq!(rec.context_tested, 4096);
         assert_eq!(rec.total_tokens, 8);
         assert_eq!(rec.status, "PASSED");
         assert!(rec.ttft_ms >= 20.0, "ttft_ms={}", rec.ttft_ms);
@@ -518,11 +730,17 @@ mod tests {
 
         let cfg = BenchmarkConfig {
             model: "local-test".to_string(),
+            display_name: String::new(),
             backend: BackendKind::LlamaServer,
             base_url,
             api_key: Some(SecretString::new("   ")),
             max_tokens: 16,
             prompt: "hi".to_string(),
+            quant: String::new(),
+            size_gb: 0.0,
+            context_tested: 0,
+            tags: Vec::new(),
+            is_image: false,
         };
 
         let rec = run_streaming_benchmark(&reqwest::Client::new(), &cfg, || {
@@ -565,11 +783,17 @@ mod tests {
 
         let cfg = BenchmarkConfig {
             model: "qwen3:14b".to_string(),
+            display_name: String::new(),
             backend: BackendKind::Ollama,
             base_url,
             api_key: None,
             max_tokens: 32,
             prompt: "think".to_string(),
+            quant: String::new(),
+            size_gb: 0.0,
+            context_tested: 0,
+            tags: Vec::new(),
+            is_image: false,
         };
 
         let rec = run_streaming_benchmark(&reqwest::Client::new(), &cfg, || {
@@ -603,11 +827,17 @@ mod tests {
 
         let cfg = BenchmarkConfig {
             model: "test-model".to_string(),
+            display_name: String::new(),
             backend: BackendKind::Unsloth,
             base_url,
             api_key: Some(SecretString::new("sk-echoed-secret-123")),
             max_tokens: 32,
             prompt: "hi".to_string(),
+            quant: String::new(),
+            size_gb: 0.0,
+            context_tested: 0,
+            tags: Vec::new(),
+            is_image: false,
         };
 
         let err = run_streaming_benchmark(&reqwest::Client::new(), &cfg, || {
@@ -625,11 +855,17 @@ mod tests {
     async fn streaming_benchmark_handles_transport_failure() {
         let cfg = BenchmarkConfig {
             model: "test-model".to_string(),
+            display_name: String::new(),
             backend: BackendKind::Ollama,
             base_url: "http://127.0.0.1:1".to_string(),
             api_key: None,
             max_tokens: 16,
             prompt: "hi".to_string(),
+            quant: String::new(),
+            size_gb: 0.0,
+            context_tested: 0,
+            tags: Vec::new(),
+            is_image: false,
         };
 
         let err = run_streaming_benchmark(&reqwest::Client::new(), &cfg, || {
@@ -638,5 +874,53 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("benchmark request failed"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn streaming_benchmark_prefers_engine_timings_and_draft_accept_pct() {
+        async fn handler() -> Response {
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":64},\"timings\":{\"predicted_per_second\":61.8,\"prompt_per_second\":119.0,\"predicted_n\":256,\"prompt_n\":40,\"draft_n\":100,\"draft_n_accepted\":56}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }
+
+        let router = Router::new().route("/v1/chat/completions", post(handler));
+        let base_url = spawn_server(router).await;
+
+        let cfg = BenchmarkConfig {
+            model: "qwen4-35b-a3b-ultra".to_string(),
+            display_name: "qwen4-strata".to_string(),
+            backend: BackendKind::Strata,
+            base_url,
+            api_key: None,
+            max_tokens: 256,
+            prompt: "hi".to_string(),
+            quant: "ULTRA".to_string(),
+            size_gb: 47.75,
+            context_tested: 131072,
+            tags: vec!["STRATA".to_string()],
+            is_image: false,
+        };
+
+        let rec = run_streaming_benchmark(&reqwest::Client::new(), &cfg, || {
+            sample_hw(50.0, 4.0, 100.0)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(rec.total_tokens, 256);
+        assert!((rec.decode_tok_s - 61.8).abs() < 0.01);
+        assert!((rec.prefill_tok_s - 119.0).abs() < 0.01);
+        assert!((rec.draft_accept_pct - 56.0).abs() < 0.01);
+        assert_eq!(rec.context_tested, 131072);
+        assert_eq!(rec.quant, "ULTRA");
+        assert!((rec.size_gb - 47.75).abs() < 0.01);
     }
 }

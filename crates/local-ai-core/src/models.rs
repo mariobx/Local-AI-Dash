@@ -190,7 +190,7 @@ pub fn default_registry() -> Vec<ModelRegistryEntry> {
             "qwen4-strata",
             "Strata-Qwen4-35B-A3B",
             BackendKind::Strata,
-            &["strata-qwen4"],
+            &["strata-qwen4", "qwen4-35b-a3b-ultra"],
             "Qwen4 35B-A3B Ultra (.strata pack)",
             ModelType::Chat,
         ),
@@ -616,6 +616,30 @@ impl ModelRegistry {
                     return Some(mid.clone());
                 }
             }
+
+            if let Some(stripped) = folder_l.strip_prefix("strata-")
+                && !stripped.is_empty()
+            {
+                let s_slash = format!("{stripped}/");
+                let s_dash = format!("{stripped}-");
+                let s_suffix = format!("/{stripped}");
+                for mid in live_ids {
+                    if Self::is_auxiliary_artifact(mid) {
+                        continue;
+                    }
+                    let ml = mid.to_ascii_lowercase();
+                    let ml_no_ext = strip_gguf_ext(&ml);
+                    if ml == stripped
+                        || ml_no_ext == stripped
+                        || ml.starts_with(&s_slash)
+                        || ml.starts_with(&s_dash)
+                        || ml.ends_with(&s_suffix)
+                        || ml_no_ext.ends_with(&s_suffix)
+                    {
+                        return Some(mid.clone());
+                    }
+                }
+            }
         }
 
         None
@@ -848,12 +872,42 @@ impl ModelRegistry {
                     if !state.online {
                         continue;
                     }
-                    if let Some(id) = Self::match_upstream_with_stems(
-                        &entry.alias,
-                        &entry.folder,
-                        &details.weight_stems,
-                        &state.models,
-                    ) {
+                    if let Some(id) = if entry.model_type == ModelType::Image {
+                        let img_ids: Vec<String> = state
+                            .models
+                            .iter()
+                            .filter(|m| {
+                                let ml = m.to_ascii_lowercase();
+                                ml.contains("image") || ml.contains("flux") || ml.contains("sdxl")
+                            })
+                            .filter(|m| {
+                                let ml = m.to_ascii_lowercase();
+                                !ml.contains("vl-") && !ml.contains("text-encoder")
+                            })
+                            .cloned()
+                            .collect();
+                        Self::match_upstream_with_stems(
+                            &entry.alias,
+                            &entry.folder,
+                            &details.weight_stems,
+                            &img_ids,
+                        )
+                        .or_else(|| {
+                            Self::match_upstream_with_stems(
+                                &entry.alias,
+                                &entry.folder,
+                                &details.weight_stems,
+                                &state.models,
+                            )
+                        })
+                    } else {
+                        Self::match_upstream_with_stems(
+                            &entry.alias,
+                            &entry.folder,
+                            &details.weight_stems,
+                            &state.models,
+                        )
+                    } {
                         let loaded = Self::match_upstream_with_stems(
                             &entry.alias,
                             &entry.folder,
@@ -1426,6 +1480,68 @@ mod tests {
         assert_eq!(
             falcon_item.upstream_id,
             "Falcon-H1R-7B/Falcon-H1R-7B-Q4_K_M.gguf"
+        );
+    }
+
+    #[test]
+    fn strata_prefix_matches_live_model_id_without_duplicate() {
+        let reg = ModelRegistry::with_defaults();
+        let probes = BackendProbes {
+            strata: BackendProbeState {
+                online: true,
+                models: vec!["qwen4-35b-a3b-ultra".to_string()],
+                loaded_models: vec!["qwen4-35b-a3b-ultra".to_string()],
+            },
+            ..BackendProbes::default()
+        };
+
+        assert_eq!(
+            reg.resolve_route("qwen4-strata", false, &probes),
+            RouteDecision::Matched {
+                backend: BackendKind::Strata,
+                target_model: "qwen4-35b-a3b-ultra".to_string(),
+                registry_alias: Some("qwen4-strata".to_string()),
+                backend_online: true,
+            }
+        );
+        assert_eq!(
+            reg.resolve_route("qwen4-35b-a3b-ultra", false, &probes),
+            RouteDecision::Matched {
+                backend: BackendKind::Strata,
+                target_model: "qwen4-35b-a3b-ultra".to_string(),
+                registry_alias: Some("qwen4-strata".to_string()),
+                backend_online: true,
+            }
+        );
+
+        let list = reg.build_unified_model_list(None, &probes, 1_700_000_000);
+        assert_eq!(list.len(), 1, "should not duplicate qwen4-35b-a3b-ultra: {list:?}");
+        assert_eq!(list[0].id, "qwen4-strata");
+        assert_eq!(list[0].upstream_id, "qwen4-35b-a3b-ultra");
+        assert!(list[0].loaded);
+    }
+
+    #[test]
+    fn image_entry_prefers_denoiser_over_vl_encoder() {
+        let reg = ModelRegistry::with_defaults();
+        let probes = BackendProbes {
+            unsloth: BackendProbeState {
+                online: true,
+                models: vec![
+                    "Qwen-Image-2.1-Turbo/Qwen3-VL-8B-Instruct-UD-Q4_K_XL".to_string(),
+                    "Qwen-Image-2.1-Turbo/qwen-image-2.1-turbo-Q8_0".to_string(),
+                    "Qwen-Image-2.1-Turbo/vae".to_string(),
+                ],
+                loaded_models: Vec::new(),
+            },
+            ..BackendProbes::default()
+        };
+
+        let list = reg.build_unified_model_list(None, &probes, 1_700_000_000);
+        let img = list.iter().find(|m| m.id == "qwen-image").expect("qwen-image");
+        assert_eq!(
+            img.upstream_id,
+            "Qwen-Image-2.1-Turbo/qwen-image-2.1-turbo-Q8_0"
         );
     }
 }

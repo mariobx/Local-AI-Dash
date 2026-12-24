@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use local_ai_core::{
     BackendKind, BenchmarkRecord, BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse,
     DashboardSnapshot, HistoryResponse, HistoryWindow, ModelActionRequest, ModelActionResponse,
-    ModelRegistry, RouteDecision, StreamEvent,
+    ModelRegistry, ModelType, RouteDecision, StreamEvent, scan_folder_readiness,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -27,9 +27,11 @@ use crate::state::{DaemonState, now_epoch};
 const DEFAULT_HISTORY_WINDOW: &str = "15m";
 const DEFAULT_MAX_POINTS: usize = 300;
 const MAX_ALLOWED_POINTS: usize = 2000;
-const DEFAULT_BENCH_MAX_TOKENS: u32 = 128;
+const DEFAULT_BENCH_MAX_TOKENS: u32 = 256;
 const DEFAULT_BENCH_PROMPT: &str =
     "Write a concise technical explanation of how KV caching speeds up autoregressive transformer decoding.";
+const DEFAULT_IMAGE_BENCH_PROMPT: &str =
+    "Minimalist studio photograph of a matte black mechanical keyboard on dark obsidian glass, crisp white rim lighting";
 
 pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
@@ -130,18 +132,49 @@ async fn resolve_target_for_action(
     explicit_backend: Option<BackendKind>,
 ) -> Result<(BackendKind, String, bool), String> {
     let probe = state.prober.probe_all(&state.config, false).await;
+    let is_image = state
+        .registry
+        .lookup(model)
+        .is_some_and(|e| e.model_type == ModelType::Image);
     if let Some(backend) = explicit_backend {
         let backend_state = probe.probes.get(backend);
-        let target = state
-            .registry
-            .lookup(model)
-            .and_then(|e| ModelRegistry::match_upstream_id(model, &e.folder, &backend_state.models))
+        let entry_opt = state.registry.lookup(model);
+        let target = entry_opt
+            .and_then(|e| {
+                if is_image {
+                    let img_ids: Vec<String> = backend_state
+                        .models
+                        .iter()
+                        .filter(|m| {
+                            let ml = m.to_ascii_lowercase();
+                            (ml.contains("image") || ml.contains("flux") || ml.contains("sdxl"))
+                                && !ml.contains("vl-")
+                                && !ml.contains("text-encoder")
+                        })
+                        .cloned()
+                        .collect();
+                    ModelRegistry::match_upstream_id(model, &e.folder, &img_ids)
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    ModelRegistry::match_upstream_id(model, &e.folder, &backend_state.models)
+                })
+            })
             .or_else(|| ModelRegistry::match_upstream_id(model, model, &backend_state.models))
-            .unwrap_or_else(|| model.to_string());
+            .unwrap_or_else(|| {
+                if is_image {
+                    "Qwen-Image-2.1-Turbo/qwen-image-2.1-turbo-Q8_0".to_string()
+                } else {
+                    entry_opt
+                        .map(|e| e.folder.clone())
+                        .unwrap_or_else(|| model.to_string())
+                }
+            });
         return Ok((backend, target, backend_state.online));
     }
 
-    match state.registry.resolve_route(model, false, &probe.probes) {
+    match state.registry.resolve_route(model, is_image, &probe.probes) {
         RouteDecision::Matched {
             backend,
             target_model,
@@ -149,6 +182,38 @@ async fn resolve_target_for_action(
             ..
         } => Ok((backend, target_model, backend_online)),
         RouteDecision::NotFound { requested } => Err(format!("Unknown model '{requested}'")),
+    }
+}
+
+fn infer_quant_from_id(id: &str, backend: BackendKind) -> String {
+    let upper = id.to_ascii_uppercase();
+    for pat in [
+        "UD-Q4_K_XL",
+        "UD-Q8_K_XL",
+        "UD-IQ4_XS",
+        "Q4_K_M",
+        "Q4_K_S",
+        "Q5_K_M",
+        "Q6_K",
+        "Q8_0",
+        "SQ-96",
+        "SQ96",
+        "ULTRA",
+        "IQ3_S",
+        "IQ1_M",
+        "BF16",
+        "FP16",
+        "FP8",
+    ] {
+        if upper.contains(pat) {
+            return pat.to_string();
+        }
+    }
+    match backend {
+        BackendKind::Strata => "STRATA".to_string(),
+        BackendKind::Ollama => "OLLAMA".to_string(),
+        BackendKind::LlamaServer => "GGUF".to_string(),
+        BackendKind::Unsloth => "GGUF".to_string(),
     }
 }
 
@@ -275,16 +340,76 @@ async fn run_benchmark_handler(
         None
     };
 
+    let probe = state.prober.probe_all(&state.config, false).await;
+    let entry_opt = state
+        .registry
+        .lookup(&req.model)
+        .or_else(|| state.registry.lookup(&target_model));
+    let is_image = entry_opt.is_some_and(|e| e.model_type == ModelType::Image)
+        || target_model.to_ascii_lowercase().contains("qwen-image");
+    let display_name = entry_opt
+        .map(|e| e.alias.clone())
+        .unwrap_or_else(|| req.model.clone());
+    let size_gb = entry_opt
+        .and_then(|e| {
+            state
+                .config
+                .models_dir
+                .as_deref()
+                .map(|dir| scan_folder_readiness(dir, &e.folder).size_gb)
+        })
+        .or_else(|| {
+            state.config.models_dir.as_deref().map(|dir| {
+                let folder = target_model.split('/').next().unwrap_or(&target_model);
+                scan_folder_readiness(dir, folder).size_gb
+            })
+        })
+        .or_else(|| probe.backend_meta(backend).get(&target_model).map(|m| m.size_gb))
+        .unwrap_or(0.0);
+    let max_tokens = req
+        .max_tokens
+        .unwrap_or(DEFAULT_BENCH_MAX_TOKENS)
+        .clamp(1, 4096);
+    let context_tested = probe
+        .backend_meta(backend)
+        .get(&target_model)
+        .and_then(|m| m.context_length)
+        .unwrap_or(max_tokens);
+    let quant = if is_image {
+        "IMAGE-GEN".to_string()
+    } else {
+        infer_quant_from_id(&target_model, backend)
+    };
+    let mut tags = Vec::new();
+    if backend == BackendKind::Strata {
+        tags.push("STRATA".to_string());
+    }
+    if is_image {
+        tags.push("IMAGE-GEN".to_string());
+    }
+
     let cfg = BenchmarkConfig {
         model: target_model.clone(),
+        display_name: display_name.clone(),
         backend,
         base_url,
         api_key,
-        max_tokens: req.max_tokens.unwrap_or(DEFAULT_BENCH_MAX_TOKENS).clamp(1, 4096),
+        max_tokens,
         prompt: req
             .prompt
             .filter(|p| !p.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_BENCH_PROMPT.to_string()),
+            .unwrap_or_else(|| {
+                if is_image {
+                    DEFAULT_IMAGE_BENCH_PROMPT.to_string()
+                } else {
+                    DEFAULT_BENCH_PROMPT.to_string()
+                }
+            }),
+        quant: quant.clone(),
+        size_gb,
+        context_tested,
+        tags: tags.clone(),
+        is_image,
     };
 
     let _ = state.events_tx.send(StreamEvent::BenchmarkProgress {
@@ -307,7 +432,7 @@ async fn run_benchmark_handler(
 
     let _ = state.events_tx.send(StreamEvent::BenchmarkProgress {
         model: target_model.clone(),
-        stage: "streaming".to_string(),
+        stage: if is_image { "generating" } else { "streaming" }.to_string(),
         progress: 0.25,
     });
 
@@ -320,6 +445,10 @@ async fn run_benchmark_handler(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Err(err) = store.upsert_benchmark(&record) {
                     warn!(error = %err, "failed to persist benchmark record");
+                } else if let Err(err) =
+                    store.export_benchmarks_json(&state.config.storage.benchmarks_path)
+                {
+                    warn!(error = %err, "failed to export benchmarks JSON");
                 }
             }
             let _ = state.events_tx.send(StreamEvent::BenchmarkProgress {
@@ -342,10 +471,10 @@ async fn run_benchmark_handler(
             let record = BenchmarkRecord {
                 engine: backend.to_string(),
                 model_id: target_model.clone(),
-                display_name: target_model,
-                quant: String::new(),
-                size_gb: 0.0,
-                context_tested: 0,
+                display_name,
+                quant,
+                size_gb,
+                context_tested,
                 total_tokens: 0,
                 decode_tok_s: 0.0,
                 prefill_tok_s: 0.0,
@@ -356,11 +485,24 @@ async fn run_benchmark_handler(
                 avg_power_w: 0.0,
                 tok_per_w: 0.0,
                 joules_per_tok: 0.0,
-                status: "error".to_string(),
+                status: "ERROR".to_string(),
                 error: err,
-                tags: Vec::new(),
-                last_tested: chrono::Utc::now().to_rfc3339(),
+                tags,
+                last_tested: chrono::Local::now().to_rfc3339(),
             };
+            {
+                let mut store = state
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(store_err) = store.upsert_benchmark(&record) {
+                    warn!(error = %store_err, "failed to persist failed benchmark record");
+                } else if let Err(export_err) =
+                    store.export_benchmarks_json(&state.config.storage.benchmarks_path)
+                {
+                    warn!(error = %export_err, "failed to export benchmarks JSON");
+                }
+            }
             (
                 StatusCode::BAD_GATEWAY,
                 Json(BenchmarkRunResponse { ok: false, record }),
