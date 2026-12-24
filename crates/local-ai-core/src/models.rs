@@ -541,6 +541,23 @@ impl ModelRegistry {
         q
     }
 
+    pub fn explicit_backend_prefix(raw: &str) -> Option<(BackendKind, &str)> {
+        let q = raw.trim();
+        let ql = q.to_ascii_lowercase();
+        let table = [
+            ("unsloth/", BackendKind::Unsloth),
+            ("llama-server/", BackendKind::LlamaServer),
+            ("strata/", BackendKind::Strata),
+            ("ollama/", BackendKind::Ollama),
+        ];
+        for (pfx, kind) in table {
+            if ql.starts_with(pfx) {
+                return Some((kind, &q[pfx.len()..]));
+            }
+        }
+        None
+    }
+
     pub fn is_auxiliary_artifact(id: &str) -> bool {
         let lower = id.trim().to_ascii_lowercase();
         lower.ends_with("/vae")
@@ -712,6 +729,58 @@ impl ModelRegistry {
                 target_model: target,
                 registry_alias: Some("qwen-image".to_string()),
                 backend_online: probes.strata.online,
+            };
+        }
+
+        // Honor explicit backend prefixes (e.g. llama-server/cascade, unsloth/ornith)
+        // so callers can run distinct models across backends simultaneously.
+        if let Some((pinned_backend, inner)) = Self::explicit_backend_prefix(asked_model) {
+            let state = probes.get(pinned_backend);
+            if let Some(entry) = self.lookup(inner) {
+                let target_model =
+                    Self::match_upstream_id(inner, &entry.folder, &state.models)
+                        .unwrap_or_else(|| entry.folder.clone());
+                if !state.online
+                    || Self::match_upstream_id(inner, &entry.folder, &state.models).is_some()
+                {
+                    return RouteDecision::Matched {
+                        backend: pinned_backend,
+                        target_model,
+                        registry_alias: Some(entry.alias.clone()),
+                        backend_online: state.online,
+                    };
+                }
+                return RouteDecision::NotFound {
+                    requested: asked_model.trim().to_string(),
+                };
+            }
+            let clean_inner = inner.trim();
+            if clean_inner.is_empty() {
+                return RouteDecision::NotFound {
+                    requested: asked_model.trim().to_string(),
+                };
+            }
+            if state.online
+                && let Some(matched) =
+                    Self::match_upstream_id(clean_inner, clean_inner, &state.models)
+            {
+                return RouteDecision::Matched {
+                    backend: pinned_backend,
+                    target_model: matched,
+                    registry_alias: None,
+                    backend_online: true,
+                };
+            }
+            if !state.online {
+                return RouteDecision::Matched {
+                    backend: pinned_backend,
+                    target_model: clean_inner.to_string(),
+                    registry_alias: None,
+                    backend_online: false,
+                };
+            }
+            return RouteDecision::NotFound {
+                requested: asked_model.trim().to_string(),
             };
         }
 
