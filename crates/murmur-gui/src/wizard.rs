@@ -1,0 +1,1373 @@
+#![forbid(unsafe_code)]
+
+use murmur_core::{
+    AppConfig, LocalEngineStatus, OrchestratorPreset, ProviderStatusEntry, ProviderTestRequest,
+    RemoteNode, RemoteProtocol, default_local_engine_presets, default_orchestrator_presets,
+    evaluate_provider_statuses,
+};
+use rust_glass::context::Cursor;
+use rust_glass::input::Key;
+use rust_glass::prelude::*;
+
+use crate::client::{ClientCommand, LiveDataState};
+use crate::theme::{
+    AccentPreset, BG_ACTIVE, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
+    BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_PURPLE,
+    SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_glass_card_frame, draw_rfc_pill,
+    draw_rfc_pill_at, truncate_chars,
+};
+
+const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/murmur-logo.png");
+const PROTO_LABELS: [&str; 3] = ["OpenAI", "Anthropic", "Gemini"];
+const STEP_LABELS: [&str; 3] = ["1. Local Engines", "2. Cloud & Custom", "3. Orchestrator"];
+
+/// Decodes the embedded Warframe Infested Hive logo PNG into RGBA8 bytes.
+pub fn decode_murmur_logo_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(LOGO_PNG_BYTES));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_len = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_len];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let bytes = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for chunk in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        png::ColorType::Indexed => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+/// Safely opens an official HTTPS install URL in the user's default browser.
+/// Rejects any non-HTTPS URL and passes the URL directly as an argv argument (no shell).
+pub fn open_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", trimmed]);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+#[derive(Debug, Clone)]
+pub struct SetupWizardState {
+    pub open: bool,
+    pub auto_prompted: bool,
+    pub step: usize,
+    pub node_name: String,
+    pub node_url: String,
+    pub protocol_idx: usize,
+    pub env_key: String,
+    pub secret_input: String,
+    pub ephemeral: bool,
+    pub custom_mode: bool,
+    pub selected_orch_idx: usize,
+    pub copied_orch_idx: Option<usize>,
+}
+
+impl Default for SetupWizardState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            auto_prompted: false,
+            step: 0,
+            node_name: "nous".to_string(),
+            node_url: "https://inference-api.nousresearch.com/v1".to_string(),
+            protocol_idx: 0,
+            env_key: "NOUS_API_KEY".to_string(),
+            secret_input: String::new(),
+            ephemeral: true,
+            custom_mode: false,
+            selected_orch_idx: 0,
+            copied_orch_idx: None,
+        }
+    }
+}
+
+impl SetupWizardState {
+    pub fn open_at(&mut self, step: usize) {
+        self.open = true;
+        self.step = step.min(2);
+        self.auto_prompted = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_setup_wizard(
+    ctx: &mut Context,
+    glass_mat: Material,
+    accent: AccentPreset,
+    logo_id: Option<ImageId>,
+    state: &mut SetupWizardState,
+    config: &AppConfig,
+    live: &LiveDataState,
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    if !state.open {
+        return;
+    }
+
+    if ctx.input.take_key(Key::Escape) {
+        state.open = false;
+        state.secret_input.clear();
+        pending_cmds.push(ClientCommand::CompleteOnboarding);
+        return;
+    }
+
+    let screen = ctx.screen;
+    // Full-screen translucent OLED backdrop dimmer on Modal layer to block underlying clicks
+    let mut scrim_mat = Material::blur(0.0);
+    scrim_mat.tint = Some(Color::rgba(0.0, 0.0, 0.0, 0.72));
+    scrim_mat.refraction = 0.0;
+    scrim_mat.rim = 0.0;
+    Panel::new("wizard_scrim", screen)
+        .corner(Corner::Radius(0.0))
+        .material(scrim_mat)
+        .padding(0.0)
+        .order(Order::Modal)
+        .show(ctx, |ui| {
+            let _ = ui.interact(ui.make_id("wizard_scrim_catch"), screen, Sense::Click);
+        });
+
+    let modal_w = (screen.width() - 64.0).clamp(620.0, 920.0).min(screen.width() - 24.0);
+    let modal_h = (screen.height() - 56.0).clamp(480.0, 670.0).min(screen.height() - 24.0);
+    let modal_rect = Rect::from_center_size(screen.center(), vec2(modal_w, modal_h));
+
+    let gateway_base_url = live
+        .onboarding
+        .as_ref()
+        .map(|o| o.gateway_base_url.clone())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.port));
+
+    let fallback_prov = evaluate_provider_statuses(config, &gateway_base_url);
+    let providers: &[ProviderStatusEntry] = live
+        .providers
+        .as_ref()
+        .map(|p| p.providers.as_slice())
+        .unwrap_or(fallback_prov.providers.as_slice());
+
+    let orchestrators: Vec<OrchestratorPreset> = live
+        .providers
+        .as_ref()
+        .filter(|p| !p.orchestrators.is_empty())
+        .map(|p| p.orchestrators.clone())
+        .unwrap_or_else(|| default_orchestrator_presets(&gateway_base_url));
+
+    let engines: Vec<LocalEngineStatus> = live
+        .snapshot
+        .as_ref()
+        .filter(|s| !s.local_engines.is_empty())
+        .map(|s| s.local_engines.clone())
+        .unwrap_or_else(|| {
+            default_local_engine_presets()
+                .into_iter()
+                .map(|p| LocalEngineStatus {
+                    id: p.id,
+                    label: p.label,
+                    url: p.default_url,
+                    install_url: p.install_url,
+                    category: p.category,
+                    description: p.description,
+                    online: false,
+                    latency_ms: 0.0,
+                    models: Vec::new(),
+                })
+                .collect()
+        });
+
+    let mut close_and_complete = false;
+    let mut modal_mat = glass_mat;
+    if !ctx.theme.reduce_transparency {
+        modal_mat.tint = Some(Color::rgba(0.06, 0.065, 0.08, 0.90));
+        modal_mat.rim = 0.55;
+    }
+
+    Panel::new("murmur_setup_wizard", modal_rect)
+        .corner(Corner::Radius(20.0))
+        .material(modal_mat)
+        .padding(0.0)
+        .order(Order::Modal)
+        .show(ctx, |ui| {
+            let inner = ui.available().shrink2(vec2(22.0, 18.0));
+            ui.in_rect("wizard_inner", inner, |ui| {
+                // 1. Header bar with Warframe Logo + Title + Skip
+                let hdr_w = ui.available_width();
+                let hdr_r = ui.allocate(vec2(hdr_w, 42.0));
+                let title_lay = ui.layout_text(
+                    "Murmur · Connect Your Stack",
+                    &TextStyle::new(16.0).weight(Weight::Bold),
+                );
+                let sub_lay = ui.layout_text(
+                    "Model-agnostic AI swarm gateway & visualizer — plug in any local engine, cloud BYOK, or orchestrator.",
+                    &TextStyle::new(11.0),
+                );
+                {
+                    let mut p = ui.painter();
+                    let text_x = if let Some(img) = logo_id {
+                        let icon_r = Rect::from_min_size(hdr_r.min, vec2(36.0, 36.0));
+                        p.image(icon_r, Corner::Radius(8.0), img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                        hdr_r.min.x + 46.0
+                    } else {
+                        hdr_r.min.x
+                    };
+                    p.text(vec2(text_x, hdr_r.min.y + 1.0), &title_lay, TEXT_PRIMARY);
+                    p.text(vec2(text_x, hdr_r.min.y + 22.0), &sub_lay, TEXT_MUTED);
+                }
+                let skip_w = 72.0;
+                let skip_rect = Rect::from_min_size(
+                    vec2(hdr_r.max.x - skip_w, hdr_r.min.y + 6.0),
+                    vec2(skip_w, 28.0),
+                );
+                ui.in_rect("wizard_skip", skip_rect, |ui| {
+                    if wizard_button(ui, "Skip", None, skip_w, true, false) {
+                        close_and_complete = true;
+                    }
+                });
+
+                ui.space(10.0);
+
+                // 2. Stepper pills
+                let step_w = ui.available_width();
+                let step_r = ui.allocate(vec2(step_w, 32.0));
+                let gap = 8.0;
+                let pill_w = ((step_w - gap * 2.0) / 3.0).max(120.0);
+                ui.row_in_rect("wizard_steps", step_r, |ui| {
+                    ui.spacing = gap;
+                    for (idx, lbl) in STEP_LABELS.iter().enumerate() {
+                        let active = state.step == idx;
+                        let done = idx < state.step;
+                        let dot = if active {
+                            if accent.is_monochrome() {
+                                Some(DOT_OK)
+                            } else {
+                                Some(accent.accent_color())
+                            }
+                        } else if done {
+                            Some(DOT_OK)
+                        } else {
+                            Some(DOT_IDLE)
+                        };
+                        if wizard_button(ui, lbl, dot, pill_w, true, active) {
+                            state.step = idx;
+                        }
+                    }
+                });
+
+                ui.space(10.0);
+                draw_wizard_divider(ui);
+                ui.space(8.0);
+
+                // 3. Scrollable step body (leaving 68pt for sticky footer with clean breathing room)
+                let body_h = (ui.available_height() - 68.0).max(200.0);
+                let body_rect = ui.allocate(vec2(ui.available_width(), body_h));
+                let scroll_id = match state.step {
+                    0 => "wizard_scroll_0",
+                    1 => "wizard_scroll_1",
+                    _ => "wizard_scroll_2",
+                };
+                ui.in_rect("wizard_body_box", body_rect, |ui| {
+                    ScrollArea::new()
+                        .id(scroll_id)
+                        .insets(2.0, 10.0)
+                        .show(ui, |ui| {
+                            let content_w = (ui.available_width() - 14.0).max(260.0);
+                            let start = ui.next_pos();
+                            let pad_r = Rect {
+                                min: start,
+                                max: vec2(start.x + content_w, ui.max_rect.max.y),
+                            };
+                            let (_, used) = ui.in_rect_sized("wiz_scroll_pad", pad_r, |ui| {
+                                match state.step {
+                                    0 => draw_step1_local_engines(ui, &engines, pending_cmds),
+                                    1 => draw_step2_cloud_byok(
+                                        ui,
+                                        state,
+                                        config,
+                                        live,
+                                        providers,
+                                        pending_cmds,
+                                    ),
+                                    _ => draw_step3_orchestrators(
+                                        ui,
+                                        state,
+                                        live,
+                                        &gateway_base_url,
+                                        &orchestrators,
+                                        pending_cmds,
+                                    ),
+                                }
+                            });
+                            ui.allocate(vec2(content_w, used.y));
+                        });
+                });
+
+                ui.space(6.0);
+                draw_wizard_divider(ui);
+                ui.space(10.0);
+
+                // 4. Footer navigation
+                let foot_w = ui.available_width();
+                let foot_r = ui.allocate(vec2(foot_w, 30.0));
+                ui.row_in_rect("wizard_footer", foot_r, |ui| {
+                    ui.spacing = 0.0;
+                    if state.step > 0 {
+                        if wizard_button(ui, "← Back", None, 86.0, true, false) {
+                            state.step = state.step.saturating_sub(1);
+                        }
+                    } else {
+                        ui.space(86.0);
+                    }
+
+                    let next_w = if state.step == 2 { 154.0 } else { 112.0 };
+                    let rem = (ui.available_width() - next_w).max(8.0);
+                    let mid_r = ui.allocate(vec2(rem, 32.0));
+                    let step_hint = format!("Step {} of 3", state.step + 1);
+                    let hint_lay = ui.layout_text(&step_hint, &TextStyle::new(11.0).mono());
+                    ui.painter()
+                        .text_centered(mid_r, &hint_lay, TEXT_MUTED, 1.0);
+
+                    if state.step < 2 {
+                        if wizard_button(ui, "Next →", Some(DOT_OK), next_w, true, true) {
+                            state.step += 1;
+                        }
+                    } else if wizard_button(
+                        ui,
+                        "Done · Enter Swarm",
+                        Some(DOT_OK),
+                        next_w,
+                        true,
+                        true,
+                    ) {
+                        close_and_complete = true;
+                    }
+                });
+            });
+        });
+
+    if close_and_complete {
+        state.open = false;
+        state.secret_input.clear();
+        pending_cmds.push(ClientCommand::CompleteOnboarding);
+    }
+}
+
+fn draw_step1_local_engines(
+    ui: &mut Ui,
+    engines: &[LocalEngineStatus],
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    let online_count = engines.iter().filter(|e| e.online).count();
+    let w = ui.available_width();
+    let hdr_r = ui.allocate(vec2(w, 28.0));
+    ui.row_in_rect("wiz_s1_hdr", hdr_r, |ui| {
+        ui.spacing = 8.0;
+        ui.styled_text(
+            "Local AI Engines (Auto-Probed)",
+            TextStyle::new(13.0).weight(Weight::Semibold),
+            TEXT_PRIMARY,
+        );
+        let badge = format!("{online_count}/{} online", engines.len());
+        draw_rfc_pill(
+            ui,
+            &badge,
+            Some(if online_count > 0 { DOT_OK } else { DOT_IDLE }),
+            online_count > 0,
+        );
+        let btn_w = 92.0;
+        let sp = (ui.available_width() - btn_w).max(6.0);
+        ui.space(sp);
+        if wizard_button(ui, "Re-scan", Some(SEMANTIC_TEAL), btn_w, true, false) {
+            pending_cmds.push(ClientCommand::RefreshEngines);
+        }
+    });
+
+    ui.styled_text(
+        "Murmur auto-detects running local engines on localhost. Not installed yet? Click Install to open the official download page.",
+        TextStyle::new(11.0),
+        TEXT_MUTED,
+    );
+    ui.space(8.0);
+
+    // 2-column grid of all 8 local engines
+    for row in engines.chunks(2) {
+        ui.grid(2, 10.0, |ui, col| {
+            if let Some(eng) = row.get(col) {
+                draw_engine_card(ui, eng);
+            }
+        });
+        ui.space(8.0);
+    }
+}
+
+fn draw_engine_card(ui: &mut Ui, eng: &LocalEngineStatus) {
+    let w = ui.available_width();
+    let card_h = 84.0;
+    let card_r = ui.allocate(vec2(w, card_h));
+    let id = ui.make_id(("wiz_eng_card", eng.id.as_str()));
+    let resp = ui.interact(id, card_r, Sense::Hover);
+
+    let title_lay = ui.layout_text(&eng.label, &TextStyle::new(12.5).weight(Weight::Semibold));
+    let cat_lay = ui.layout_text(&eng.category, &TextStyle::new(9.5).mono());
+    let status_txt = if eng.online {
+        let m = eng.models.len();
+        format!(
+            "ONLINE · {:.0}ms · {m} model{}",
+            eng.latency_ms,
+            if m == 1 { "" } else { "s" }
+        )
+    } else {
+        "NOT RUNNING".to_string()
+    };
+    let status_lay = ui.layout_text(&status_txt, &TextStyle::new(9.5).weight(Weight::Medium).mono());
+    let desc_lay = ui.layout_text(
+        &truncate_chars(&eng.description, 52),
+        &TextStyle::new(10.5),
+    );
+    let url_lay = ui.layout_text(&truncate_chars(&eng.url, 32), &TextStyle::new(10.0).mono());
+
+    {
+        let mut p = ui.painter();
+        draw_glass_card_frame(&mut p, card_r, 10.0, resp.hovered);
+        if eng.online {
+            p.stroke(card_r, 10.0, 1.1, DOT_OK.alpha(0.45));
+        }
+        let x0 = card_r.min.x + 12.0;
+        let y0 = card_r.min.y + 10.0;
+
+        // Line 1: dot + label + category + status pill
+        p.fill(
+            Rect::from_center_size(vec2(x0 + 3.5, y0 + 8.0), Vec2::splat(7.0)),
+            Corner::Capsule,
+            if eng.online { DOT_OK } else { DOT_IDLE },
+        );
+        p.text(vec2(x0 + 13.0, y0), &title_lay, TEXT_PRIMARY);
+
+        let st_w = (status_lay.size.x + 22.0).min(card_r.width() * 0.52);
+        let st_r = Rect::from_min_size(
+            vec2(card_r.max.x - 10.0 - st_w, y0 - 1.5),
+            vec2(st_w, 19.0),
+        );
+        draw_rfc_pill_at(
+            &mut p,
+            st_r,
+            &status_lay,
+            Some(if eng.online { DOT_OK } else { DOT_IDLE }),
+            eng.online,
+        );
+
+        let cat_x = x0 + 13.0 + title_lay.size.x + 8.0;
+        if cat_x + cat_lay.size.x + 6.0 < st_r.min.x {
+            p.text(vec2(cat_x, y0 + 2.0), &cat_lay, TEXT_MUTED);
+        }
+
+        // Line 2: description
+        p.text(vec2(x0, y0 + 24.0), &desc_lay, TEXT_SECONDARY);
+
+        // Line 3: endpoint url left
+        p.text(vec2(x0, card_r.max.y - 22.0), &url_lay, TEXT_MUTED);
+    }
+
+    // Bottom-right Install button when offline (or Docs when online)
+    let btn_w = 78.0;
+    let btn_r = Rect::from_min_size(
+        vec2(card_r.max.x - 10.0 - btn_w, card_r.max.y - 29.0),
+        vec2(btn_w, 22.0),
+    );
+    ui.in_rect(("wiz_eng_inst", eng.id.as_str()), btn_r, |ui| {
+        let lbl = if eng.online { "Docs →" } else { "Install →" };
+        if wizard_mini_button(ui, lbl, !eng.online) {
+            if open_https_url(&eng.install_url) {
+                ui.ctx
+                    .toast(Some(Icon::Link), format!("Opened {}", eng.install_url));
+            } else {
+                ui.ctx.copy_text(eng.install_url.clone());
+                ui.ctx
+                    .toast(Some(Icon::Copy), format!("Copied {}", eng.install_url));
+            }
+        }
+    });
+}
+
+fn draw_step2_cloud_byok(
+    ui: &mut Ui,
+    state: &mut SetupWizardState,
+    config: &AppConfig,
+    live: &LiveDataState,
+    providers: &[ProviderStatusEntry],
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    ui.styled_text(
+        "BYOK Cloud Vendors & Custom Inference Links",
+        TextStyle::new(13.0).weight(Weight::Semibold),
+        TEXT_PRIMARY,
+    );
+    ui.styled_text(
+        "Click any vendor preset (Nous Research, OpenRouter, Kimi, Claude, Gemini, OpenAI…) or '+ Custom Endpoint'. API keys are stored locally with chmod 0600 and never logged.",
+        TextStyle::new(11.0),
+        TEXT_MUTED,
+    );
+    ui.space(8.0);
+
+    // Preset chip flow + Custom Endpoint chip
+    let flow_w = ui.available_width().max(240.0);
+    let chip_h = 26.0;
+    let gap_x = 6.0;
+    let gap_y = 6.0;
+    let label_st = TextStyle::new(11.0).weight(Weight::Medium);
+
+    struct ChipItem {
+        id: String,
+        label: String,
+        detected: bool,
+        configured: bool,
+        is_custom: bool,
+        preset_idx: Option<usize>,
+    }
+    let mut chips: Vec<ChipItem> = providers
+        .iter()
+        .enumerate()
+        .map(|(i, p)| ChipItem {
+            id: p.preset.id.clone(),
+            label: p.preset.label.clone(),
+            detected: p.key_detected,
+            configured: p.configured,
+            is_custom: false,
+            preset_idx: Some(i),
+        })
+        .collect();
+    chips.push(ChipItem {
+        id: "__custom__".to_string(),
+        label: "+ Custom Endpoint".to_string(),
+        detected: false,
+        configured: false,
+        is_custom: true,
+        preset_idx: None,
+    });
+
+    let mut placements = Vec::with_capacity(chips.len());
+    let mut layouts = Vec::with_capacity(chips.len());
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    for (idx, item) in chips.iter().enumerate() {
+        let lay = ui.layout_text(&item.label, &label_st);
+        let cw = (24.0 + lay.size.x + if item.configured { 14.0 } else { 0.0 }).min(flow_w);
+        if cx > 0.0 && cx + cw > flow_w {
+            cx = 0.0;
+            cy += chip_h + gap_y;
+        }
+        placements.push((idx, cx, cy, cw));
+        layouts.push(lay);
+        cx += cw + gap_x;
+    }
+    let flow_r = ui.allocate(vec2(flow_w, cy + chip_h));
+
+    for (idx, rx, ry, rw) in placements {
+        let item = &chips[idx];
+        let lay = &layouts[idx];
+        let cr = Rect::from_min_size(vec2(flow_r.min.x + rx, flow_r.min.y + ry), vec2(rw, chip_h));
+        let cid = ui.make_id(("wiz_byok_chip", item.id.as_str()));
+        let resp = ui.interact(cid, cr, Sense::Click);
+        if resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let selected = if item.is_custom {
+            state.custom_mode
+        } else {
+            !state.custom_mode && state.node_name.trim().eq_ignore_ascii_case(&item.id)
+        };
+        let dot_col = if item.is_custom {
+            SEMANTIC_TEAL
+        } else if item.detected {
+            DOT_OK
+        } else {
+            DOT_IDLE
+        };
+        {
+            let mut p = ui.painter();
+            let bg = if selected {
+                BG_ACTIVE
+            } else if resp.hovered {
+                BG_ELEVATED.lerp(BG_ACTIVE, 0.5)
+            } else {
+                BG_ELEVATED
+            };
+            let border = if selected {
+                if item.is_custom {
+                    SEMANTIC_TEAL.alpha(0.85)
+                } else {
+                    BORDER_STRONG
+                }
+            } else if item.detected {
+                DOT_OK.alpha(0.42)
+            } else {
+                BORDER
+            };
+            p.fill(cr, 7.0, bg);
+            p.stroke(cr, 7.0, 1.0, border);
+            let mid_y = cr.center().y;
+            p.fill(
+                Rect::from_center_size(vec2(cr.min.x + 11.0, mid_y), Vec2::splat(6.0)),
+                Corner::Capsule,
+                dot_col,
+            );
+            p.text(
+                vec2(cr.min.x + 19.0, mid_y - lay.size.y * 0.5),
+                lay,
+                if selected || resp.hovered || item.is_custom {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            if item.configured {
+                p.icon(vec2(cr.max.x - 10.0, mid_y), 10.0, Icon::Check, DOT_OK);
+            }
+        }
+        if resp.clicked() {
+            if let Some(pidx) = item.preset_idx {
+                let entry = &providers[pidx];
+                state.custom_mode = false;
+                state.node_name = entry.preset.id.clone();
+                state.node_url = entry.preset.default_url.clone();
+                state.env_key = entry
+                    .detected_env_key
+                    .clone()
+                    .or_else(|| entry.preset.env_keys.first().cloned())
+                    .unwrap_or_default();
+                state.protocol_idx = match entry.preset.protocol {
+                    RemoteProtocol::OpenAi => 0,
+                    RemoteProtocol::Anthropic => 1,
+                    RemoteProtocol::Gemini => 2,
+                };
+                state.ephemeral = true;
+                state.secret_input.clear();
+            } else {
+                state.custom_mode = true;
+                state.node_name = "my-gpu".to_string();
+                state.node_url = "https://".to_string();
+                state.env_key = "CUSTOM_API_KEY".to_string();
+                state.protocol_idx = 0;
+                state.ephemeral = true;
+                state.secret_input.clear();
+            }
+        }
+    }
+
+    ui.space(10.0);
+
+    // Inline BYOK / Custom Endpoint Form Card
+    let env_name = state.env_key.trim().to_string();
+    let key_detected_info = providers.iter().find(|p| {
+        p.key_detected
+            && p.detected_env_key
+                .as_deref()
+                .is_some_and(|k| k == env_name)
+    });
+    let key_found = key_detected_info.is_some()
+        || (!env_name.is_empty() && config.resolve_env_secret(&env_name).is_some());
+
+    let form_w = ui.available_width();
+    let form_start = ui.next_pos();
+    let form_id = ui.make_id("wiz_s2_form");
+    let prev_h: f32 = ui.ctx.get(form_id);
+    if prev_h > 0.0 {
+        let fr = Rect::from_min_size(form_start, vec2(form_w, prev_h));
+        let mut p = ui.painter();
+        draw_glass_card_frame(&mut p, fr, 12.0, false);
+    }
+    let form_inner = Rect {
+        min: form_start + vec2(14.0, 12.0),
+        max: vec2(form_start.x + form_w - 14.0, ui.max_rect.max.y),
+    };
+    let (_, used) = ui.in_rect_sized("wiz_s2_form_inner", form_inner, |ui| {
+        ui.horizontal(|ui| {
+            ui.styled_text(
+                if state.custom_mode {
+                    "Configure Custom Inference Endpoint"
+                } else {
+                    "Configure Provider & API Key"
+                },
+                TextStyle::new(12.0).weight(Weight::Semibold),
+                TEXT_PRIMARY,
+            );
+            ui.space(8.0);
+            if !env_name.is_empty() {
+                let txt = if let Some(info) = key_detected_info
+                    && let Some(ref src) = info.key_source
+                {
+                    format!("{env_name} ready ({src})")
+                } else if key_found {
+                    format!("{env_name} ready")
+                } else {
+                    format!("{env_name} not set")
+                };
+                draw_rfc_pill(
+                    ui,
+                    &txt,
+                    Some(if key_found { DOT_OK } else { DOT_WARN }),
+                    key_found,
+                );
+            }
+        });
+
+        ui.space(6.0);
+        // Row 1: Name + URL
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            let aw = ui.available_width();
+            let name_w = (aw * 0.25).clamp(110.0, 175.0);
+            let url_w = (aw - name_w - 8.0).max(160.0);
+            ui.add(
+                TextEdit::new(&mut state.node_name)
+                    .hint("Node name (e.g. nous)")
+                    .width(name_w),
+            );
+            ui.add(
+                TextEdit::new(&mut state.node_url)
+                    .hint("https://inference-api.nousresearch.com/v1")
+                    .width(url_w),
+            );
+        });
+
+        ui.space(6.0);
+        // Row 2: Env var name + Protocol selector
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            let aw = ui.available_width();
+            let seg_w = 224.0;
+            let env_w = (aw - seg_w - 8.0).max(140.0);
+            ui.add(
+                TextEdit::new(&mut state.env_key)
+                    .hint("Env var (optional for keyless endpoints)")
+                    .width(env_w),
+            );
+            ui.add(Segmented::new(&mut state.protocol_idx, &PROTO_LABELS).width(seg_w));
+        });
+
+        ui.space(6.0);
+        // Row 3: Masked API Key input + Save Key (0600)
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            let aw = ui.available_width();
+            let save_w = 128.0;
+            let key_w = (aw - save_w - 8.0).max(140.0);
+            ui.add(
+                TextEdit::new(&mut state.secret_input)
+                    .password()
+                    .hint("Paste API key — saved to ~/.config/murmur/secrets.env (chmod 0600)")
+                    .width(key_w),
+            );
+            let can_save = !state.env_key.trim().is_empty() && !state.secret_input.trim().is_empty();
+            if wizard_button(ui, "Save Key (0600)", Some(DOT_OK), save_w, can_save, can_save) {
+                pending_cmds.push(ClientCommand::SaveSecret {
+                    env_key: state.env_key.trim().to_string(),
+                    value: state.secret_input.trim().to_string(),
+                });
+                state.secret_input.clear();
+            }
+        });
+
+        ui.space(8.0);
+        // Row 4: Test Connection + Add to Fleet + live test result pill
+        let proto = match state.protocol_idx {
+            1 => RemoteProtocol::Anthropic,
+            2 => RemoteProtocol::Gemini,
+            _ => RemoteProtocol::OpenAi,
+        };
+        let valid_url = {
+            let u = state.node_url.trim().to_ascii_lowercase();
+            u.starts_with("http://") || u.starts_with("https://")
+        };
+        let can_add = !state.node_name.trim().is_empty() && valid_url;
+        ui.horizontal(|ui| {
+            ui.spacing = 8.0;
+            if wizard_button(
+                ui,
+                if live.provider_testing {
+                    "Testing…"
+                } else {
+                    "Test Connection"
+                },
+                Some(SEMANTIC_TEAL),
+                132.0,
+                valid_url && !live.provider_testing,
+                false,
+            ) {
+                pending_cmds.push(ClientCommand::TestProvider {
+                    label: state.node_name.trim().to_string(),
+                    req: ProviderTestRequest {
+                        url: state.node_url.trim().to_string(),
+                        protocol: proto,
+                        api_key_env: (!state.env_key.trim().is_empty())
+                            .then(|| state.env_key.trim().to_string()),
+                        api_key_override: (!state.secret_input.trim().is_empty())
+                            .then(|| state.secret_input.trim().to_string()),
+                    },
+                });
+            }
+            if wizard_button(ui, "Add to Fleet", Some(DOT_OK), 118.0, can_add, can_add) {
+                // If the user pasted a key and clicked Add directly, persist the secret too!
+                if !state.env_key.trim().is_empty() && !state.secret_input.trim().is_empty() {
+                    pending_cmds.push(ClientCommand::SaveSecret {
+                        env_key: state.env_key.trim().to_string(),
+                        value: state.secret_input.trim().to_string(),
+                    });
+                    state.secret_input.clear();
+                }
+                pending_cmds.push(ClientCommand::SaveRemoteNode(RemoteNode {
+                    name: state.node_name.trim().to_string(),
+                    url: state.node_url.trim().trim_end_matches('/').to_string(),
+                    ephemeral: state.ephemeral,
+                    api_key_env: (!state.env_key.trim().is_empty())
+                        .then(|| state.env_key.trim().to_string()),
+                    protocol: proto,
+                }));
+            }
+            if let Some((ref label, ref res)) = live.provider_test_result {
+                if res.ok {
+                    let msg = format!(
+                        "{label}: OK · {:.0}ms · {} models",
+                        res.latency_ms, res.models_count
+                    );
+                    draw_rfc_pill(ui, &truncate_chars(&msg, 42), Some(DOT_OK), true);
+                } else {
+                    let err = res.error.as_deref().unwrap_or("connection failed");
+                    let msg = format!("{label}: {err}");
+                    draw_rfc_pill(ui, &truncate_chars(&msg, 42), Some(DOT_BAD), false);
+                }
+            }
+        });
+    });
+    let total_h = used.y + 24.0;
+    if (total_h - prev_h).abs() > 0.5 {
+        ui.ctx.set(form_id, total_h);
+        ui.ctx.request_relayout();
+    }
+    ui.allocate(vec2(form_w, total_h));
+
+    // Configured endpoints summary strip
+    let active_nodes = live
+        .snapshot
+        .as_ref()
+        .map(|s| s.remote_nodes.as_slice())
+        .unwrap_or(&[]);
+    if !active_nodes.is_empty() {
+        ui.space(8.0);
+        ui.styled_text(
+            "Configured Remote / Cloud Endpoints",
+            TextStyle::new(11.5).weight(Weight::Semibold),
+            TEXT_SECONDARY,
+        );
+        ui.space(4.0);
+        for rn in active_nodes {
+            let row_w = ui.available_width();
+            let rr = ui.allocate(vec2(row_w, 28.0));
+            let name_lay = ui.layout_text(&rn.name, &TextStyle::new(11.5).weight(Weight::Semibold));
+            let url_lay = ui.layout_text(&truncate_chars(&rn.url, 44), &TextStyle::new(10.5).mono());
+            let st_txt = if rn.online {
+                format!("ONLINE · {}m", rn.models.len())
+            } else if rn.ephemeral {
+                "IDLE".to_string()
+            } else {
+                "OFFLINE".to_string()
+            };
+            let st_lay = ui.layout_text(&st_txt, &TextStyle::new(9.5).mono());
+            {
+                let mut p = ui.painter();
+                p.fill(rr, 6.0, BG_SURFACE);
+                p.stroke(rr, 6.0, 1.0, BORDER_SUBTLE);
+                let cy = rr.center().y;
+                p.fill(
+                    Rect::from_center_size(vec2(rr.min.x + 12.0, cy), Vec2::splat(6.0)),
+                    Corner::Capsule,
+                    if rn.online {
+                        DOT_OK
+                    } else if rn.ephemeral {
+                        DOT_IDLE
+                    } else {
+                        DOT_BAD
+                    },
+                );
+                p.text(vec2(rr.min.x + 22.0, cy - name_lay.size.y * 0.5), &name_lay, TEXT_PRIMARY);
+                p.text(
+                    vec2(rr.min.x + 22.0 + name_lay.size.x + 10.0, cy - url_lay.size.y * 0.5),
+                    &url_lay,
+                    TEXT_MUTED,
+                );
+                let st_w = st_lay.size.x + 18.0;
+                let rm_reserve = if rn.dynamic { 8.0 } else { 76.0 };
+                let st_r = Rect::from_min_size(
+                    vec2(rr.max.x - rm_reserve - st_w, cy - 9.0),
+                    vec2(st_w, 18.0),
+                );
+                draw_rfc_pill_at(
+                    &mut p,
+                    st_r,
+                    &st_lay,
+                    Some(if rn.online { DOT_OK } else { DOT_IDLE }),
+                    rn.online,
+                );
+            }
+            if !rn.dynamic {
+                let rm_r = Rect::from_min_size(vec2(rr.max.x - 68.0, rr.min.y + 3.0), vec2(62.0, 22.0));
+                ui.in_rect(("wiz_rm_node", rn.name.as_str()), rm_r, |ui| {
+                    if wizard_mini_button(ui, "Remove", false) {
+                        pending_cmds.push(ClientCommand::DeleteRemoteNode(rn.name.clone()));
+                    }
+                });
+            }
+            ui.space(4.0);
+        }
+    }
+}
+
+fn draw_step3_orchestrators(
+    ui: &mut Ui,
+    state: &mut SetupWizardState,
+    live: &LiveDataState,
+    gateway_base_url: &str,
+    orchestrators: &[OrchestratorPreset],
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    // Live connection detection status
+    let mut detected: Vec<String> = live
+        .onboarding
+        .as_ref()
+        .map(|o| o.detected_orchestrators.clone())
+        .unwrap_or_default();
+    for o in &live.swarm_orchestrators {
+        if o.updated_at_ms > 0
+            && !detected.iter().any(|d| d.eq_ignore_ascii_case(&o.name))
+        {
+            detected.push(o.name.clone());
+        }
+    }
+    let has_ping = !detected.is_empty();
+
+    let hdr_w = ui.available_width();
+    let hdr_r = ui.allocate(vec2(hdr_w, 28.0));
+    ui.row_in_rect("wiz_s3_hdr", hdr_r, |ui| {
+        ui.spacing = 8.0;
+        ui.styled_text(
+            "Connect Your Orchestrator",
+            TextStyle::new(13.0).weight(Weight::Semibold),
+            TEXT_PRIMARY,
+        );
+        let status_lbl = if has_ping {
+            format!("Connected: {}", truncate_chars(&detected.join(", "), 28))
+        } else {
+            "Waiting for first ping…".to_string()
+        };
+        draw_rfc_pill(
+            ui,
+            &status_lbl,
+            Some(if has_ping { DOT_OK } else { DOT_WARN }),
+            has_ping,
+        );
+        let mcp_lbl = format!("MCP: {gateway_base_url}/mcp");
+        if ui.available_width() > 210.0 {
+            draw_rfc_pill(ui, &mcp_lbl, Some(SEMANTIC_TEAL), false);
+        }
+    });
+
+    ui.styled_text(
+        "Any orchestrator can drive any local or cloud endpoint through Murmur's OpenAI/Anthropic/Gemini gateway, MCP server, or hooks.",
+        TextStyle::new(11.0),
+        TEXT_MUTED,
+    );
+    ui.space(8.0);
+
+    // Orchestrator selector chips
+    let flow_w = ui.available_width().max(240.0);
+    let chip_h = 28.0;
+    let gap = 6.0;
+    let st = TextStyle::new(11.0).weight(Weight::Medium);
+    let mut cx = 0.0f32;
+    let mut cy = 0.0f32;
+    let mut placements = Vec::with_capacity(orchestrators.len());
+    let mut layouts = Vec::with_capacity(orchestrators.len());
+    for (idx, orch) in orchestrators.iter().enumerate() {
+        let lay = ui.layout_text(&orch.label, &st);
+        let cw = (24.0 + lay.size.x).min(flow_w);
+        if cx > 0.0 && cx + cw > flow_w {
+            cx = 0.0;
+            cy += chip_h + gap;
+        }
+        placements.push((idx, cx, cy, cw));
+        layouts.push(lay);
+        cx += cw + gap;
+    }
+    let flow_r = ui.allocate(vec2(flow_w, cy + chip_h));
+    if state.selected_orch_idx >= orchestrators.len() {
+        state.selected_orch_idx = 0;
+    }
+    for (idx, rx, ry, rw) in placements {
+        let orch = &orchestrators[idx];
+        let lay = &layouts[idx];
+        let cr = Rect::from_min_size(vec2(flow_r.min.x + rx, flow_r.min.y + ry), vec2(rw, chip_h));
+        let resp = ui.interact(ui.make_id(("wiz_orch_chip", orch.id.as_str())), cr, Sense::Click);
+        if resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let selected = state.selected_orch_idx == idx;
+        {
+            let mut p = ui.painter();
+            p.fill(
+                cr,
+                7.0,
+                if selected {
+                    BG_ACTIVE
+                } else if resp.hovered {
+                    BG_ELEVATED.lerp(BG_ACTIVE, 0.5)
+                } else {
+                    BG_ELEVATED
+                },
+            );
+            p.stroke(
+                cr,
+                7.0,
+                1.0,
+                if selected {
+                    SEMANTIC_TEAL.alpha(0.85)
+                } else {
+                    BORDER
+                },
+            );
+            let dot = if orch.auto_config_target.is_some() {
+                SEMANTIC_TEAL
+            } else {
+                SEMANTIC_PURPLE
+            };
+            p.fill(
+                Rect::from_center_size(vec2(cr.min.x + 11.0, cr.center().y), Vec2::splat(6.0)),
+                Corner::Capsule,
+                dot,
+            );
+            p.text(
+                vec2(cr.min.x + 19.0, cr.center().y - lay.size.y * 0.5),
+                lay,
+                if selected || resp.hovered {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+        }
+        if resp.clicked() {
+            state.selected_orch_idx = idx;
+            state.copied_orch_idx = None;
+        }
+    }
+
+    ui.space(10.0);
+
+    // Selected Orchestrator Instructions + Snippet + Explicit Opt-In Auto-Configure
+    if let Some(orch) = orchestrators.get(state.selected_orch_idx) {
+        let card_w = ui.available_width();
+        let card_start = ui.next_pos();
+        let card_id = ui.make_id(("wiz_orch_card", orch.id.as_str()));
+        let prev_h: f32 = ui.ctx.get(card_id);
+        if prev_h > 0.0 {
+            let mut p = ui.painter();
+            draw_glass_card_frame(&mut p, Rect::from_min_size(card_start, vec2(card_w, prev_h)), 12.0, false);
+        }
+        let inner = Rect {
+            min: card_start + vec2(14.0, 12.0),
+            max: vec2(card_start.x + card_w - 14.0, ui.max_rect.max.y),
+        };
+        let (_, used) = ui.in_rect_sized("wiz_orch_detail", inner, |ui| {
+            ui.horizontal(|ui| {
+                ui.styled_text(
+                    &orch.label,
+                    TextStyle::new(13.5).weight(Weight::Semibold),
+                    TEXT_PRIMARY,
+                );
+                ui.space(8.0);
+                draw_rfc_pill(ui, &orch.snippet_title, Some(SEMANTIC_AMBER), false);
+            });
+            ui.space(4.0);
+            ui.styled_text(&orch.summary, TextStyle::new(11.0), TEXT_SECONDARY);
+            if let Some(ref hint) = orch.config_path_hint {
+                ui.space(2.0);
+                ui.styled_text(
+                    &format!("Config target: {hint}"),
+                    TextStyle::new(10.0).mono(),
+                    TEXT_MUTED,
+                );
+            }
+            ui.space(8.0);
+
+            // Recessed code block
+            let code_w = ui.available_width();
+            let code_st = TextStyle::new(10.5).mono().wrap((code_w - 20.0).max(120.0));
+            let code_lay = ui.layout_text(&orch.snippet, &code_st);
+            let code_r = ui.allocate(vec2(code_w, (code_lay.size.y + 16.0).max(46.0)));
+            {
+                let mut p = ui.painter();
+                p.fill(code_r, 8.0, BG_CODE);
+                p.stroke(code_r, 8.0, 1.0, BORDER_SUBTLE);
+                p.text(
+                    vec2(code_r.min.x + 10.0, code_r.min.y + 8.0),
+                    &code_lay,
+                    TEXT_PRIMARY.alpha(0.92),
+                );
+            }
+
+            ui.space(8.0);
+            let auto_target = orch.auto_config_target.clone();
+            ui.horizontal(|ui| {
+                ui.spacing = 8.0;
+                let copied = state.copied_orch_idx == Some(state.selected_orch_idx);
+                if wizard_button(
+                    ui,
+                    if copied { "Copied!" } else { "Copy Snippet" },
+                    Some(if copied { DOT_OK } else { SEMANTIC_TEAL }),
+                    118.0,
+                    true,
+                    copied,
+                ) {
+                    ui.ctx.copy_text(orch.snippet.clone());
+                    ui.ctx
+                        .toast(Some(Icon::Copy), format!("Copied {} config snippet", orch.label));
+                    state.copied_orch_idx = Some(state.selected_orch_idx);
+                }
+
+                if let Some(ref target_id) = auto_target {
+                    if wizard_button(
+                        ui,
+                        if live.auto_config_busy {
+                            "Loading…"
+                        } else {
+                            "Preview Config"
+                        },
+                        Some(SEMANTIC_AMBER),
+                        126.0,
+                        !live.auto_config_busy,
+                        false,
+                    ) {
+                        pending_cmds.push(ClientCommand::AutoConfigure {
+                            target: target_id.clone(),
+                            dry_run: true,
+                        });
+                    }
+
+                    let preview_matches = live
+                        .auto_config_preview
+                        .as_ref()
+                        .is_some_and(|p| p.target.eq_ignore_ascii_case(target_id) && p.ok);
+                    if preview_matches
+                        && wizard_button(
+                            ui,
+                            "Apply (with .murmur.bak)",
+                            Some(DOT_OK),
+                            178.0,
+                            !live.auto_config_busy,
+                            true,
+                        )
+                    {
+                        pending_cmds.push(ClientCommand::AutoConfigure {
+                            target: target_id.clone(),
+                            dry_run: false,
+                        });
+                    }
+                }
+            });
+
+            // Show explicit diff/file preview when user clicked Preview Config
+            if let Some(ref target_id) = auto_target
+                && let Some(ref prev) = live.auto_config_preview
+                && prev.target.eq_ignore_ascii_case(target_id)
+            {
+                ui.space(8.0);
+                let col = if prev.ok {
+                    if prev.applied { DOT_OK } else { SEMANTIC_TEAL }
+                } else {
+                    DOT_BAD
+                };
+                ui.styled_text(
+                    &prev.message,
+                    TextStyle::new(11.0).weight(Weight::Medium),
+                    col,
+                );
+                for f in &prev.files {
+                    ui.space(4.0);
+                    let status = if f.existed {
+                        "merge + backup .murmur.bak"
+                    } else {
+                        "create new"
+                    };
+                    ui.styled_text(
+                        &format!("{} ({status})", f.path),
+                        TextStyle::new(10.0).mono(),
+                        TEXT_MUTED,
+                    );
+                }
+            }
+        });
+        let total_h = used.y + 24.0;
+        if (total_h - prev_h).abs() > 0.5 {
+            ui.ctx.set(card_id, total_h);
+            ui.ctx.request_relayout();
+        }
+        ui.allocate(vec2(card_w, total_h));
+    }
+}
+
+fn draw_wizard_divider(ui: &mut Ui) {
+    let r = ui.allocate(vec2(ui.available_width(), 1.0));
+    ui.painter().fill(r, 0.0, BORDER_SUBTLE);
+}
+
+fn wizard_button(
+    ui: &mut Ui,
+    label: &str,
+    dot: Option<Color>,
+    width: f32,
+    enabled: bool,
+    primary: bool,
+) -> bool {
+    let sense = if enabled { Sense::Click } else { Sense::Hover };
+    let resp = ui.allocate_response(vec2(width, 28.0), sense);
+    if enabled && resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let st = TextStyle::new(11.0).weight(if primary {
+        Weight::Semibold
+    } else {
+        Weight::Medium
+    });
+    let lay = ui.layout_text(label, &st);
+    let dot_w = if dot.is_some() { 11.0 } else { 0.0 };
+    let start_x = resp.rect.center().x - (dot_w + lay.size.x) * 0.5;
+    let cy = resp.rect.center().y;
+    let bg = if !enabled {
+        BG_SURFACE
+    } else if primary {
+        BG_ACTIVE
+    } else if resp.hovered {
+        BG_ELEVATED.lerp(BG_ACTIVE, 0.65)
+    } else {
+        BG_ELEVATED
+    };
+    let border = if !enabled {
+        BORDER_SUBTLE
+    } else if primary || resp.hovered {
+        BORDER_STRONG
+    } else {
+        BORDER
+    };
+    let fg = if !enabled {
+        TEXT_MUTED.alpha(0.55)
+    } else if primary || resp.hovered {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    let mut p = ui.painter();
+    p.fill(resp.rect, 7.0, bg);
+    p.stroke(resp.rect, 7.0, 1.0, border);
+    let mut tx = start_x;
+    if let Some(dc) = dot {
+        p.fill(
+            Rect::from_center_size(vec2(tx + 3.0, cy), Vec2::splat(6.0)),
+            Corner::Capsule,
+            if enabled { dc } else { dc.alpha(0.35) },
+        );
+        tx += 11.0;
+    }
+    p.text(vec2(tx, cy - lay.size.y * 0.5), &lay, fg);
+    enabled && resp.clicked()
+}
+
+fn wizard_mini_button(ui: &mut Ui, label: &str, accent_border: bool) -> bool {
+    let w = ui.available_width();
+    let h = ui.available_height().min(22.0);
+    let resp = ui.allocate_response(vec2(w, h), Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let lay = ui.layout_text(label, &TextStyle::new(10.0).weight(Weight::Semibold));
+    let mut p = ui.painter();
+    p.fill(
+        resp.rect,
+        6.0,
+        if resp.hovered { BG_ACTIVE } else { BG_ELEVATED },
+    );
+    p.stroke(
+        resp.rect,
+        6.0,
+        1.0,
+        if resp.hovered {
+            BORDER_STRONG
+        } else if accent_border {
+            SEMANTIC_TEAL.alpha(0.50)
+        } else {
+            BORDER
+        },
+    );
+    p.text_centered(
+        resp.rect,
+        &lay,
+        if resp.hovered || accent_border {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
+        1.0,
+    );
+    resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_warframe_logo_decodes_cleanly_to_rgba() {
+        let (w, h, rgba) = decode_murmur_logo_rgba().expect("logo png must decode");
+        assert_eq!(w, 256);
+        assert_eq!(h, 256);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+    }
+}

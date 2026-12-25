@@ -1,0 +1,859 @@
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
+use futures_util::future::join_all;
+use murmur_core::{
+    BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT,
+    MURMUR_HDR_REASON, MURMUR_HDR_TASK, SwarmEvent, truncate_utf8,
+};
+use serde_json::{Value, json};
+
+use crate::state::{DaemonState, now_epoch_ms};
+
+/// Returns the four MCP tool definitions with JSON Schema `inputSchema`.
+pub fn mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_fleet",
+            "description": "Discover every live local engine and cloud BYOK model connected to Murmur.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_type": { "type": "string", "description": "Optional task type filter (e.g. 'fix', 'review')." },
+                    "online_only": { "type": "boolean", "default": true, "description": "Only include online engines." }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "delegate",
+            "description": "Delegate a prompt to any model (local, remote, or 'auto') via Murmur's gateway.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "The user prompt to send." },
+                    "model": { "type": "string", "default": "auto", "description": "Target model ID or 'auto'." },
+                    "system": { "type": "string", "description": "Optional system message." },
+                    "orchestrator": { "type": "string", "description": "Orchestrator name for tracing." },
+                    "agent_name": { "type": "string", "description": "Agent name for tracing." },
+                    "parent_request_id": { "type": "string", "description": "Parent request ID for nested calls." },
+                    "task_type": { "type": "string", "description": "Task type for routing." },
+                    "route_reason": { "type": "string", "description": "Reason for this routing decision." },
+                    "max_tokens": { "type": "integer", "description": "Maximum tokens to generate." },
+                    "temperature": { "type": "number", "description": "Sampling temperature." }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "delegate_parallel",
+            "description": "Fan out N prompts concurrently across chosen endpoints for parallel swarm blooms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "prompt": { "type": "string" },
+                                "model": { "type": "string" },
+                                "system": { "type": "string" },
+                                "agent_name": { "type": "string" },
+                                "task_type": { "type": "string" },
+                                "route_reason": { "type": "string" },
+                                "max_tokens": { "type": "integer" },
+                                "temperature": { "type": "number" }
+                            },
+                            "required": ["prompt"]
+                        }
+                    },
+                    "orchestrator": { "type": "string" },
+                    "parent_request_id": { "type": "string" }
+                },
+                "required": ["tasks"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "report_status",
+            "description": "Emit orchestrator status, goal, tool, or cloud-subagent lifecycle events.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "orchestrator": { "type": "string", "description": "Orchestrator name." },
+                    "status": { "type": "string", "enum": ["active", "planning", "verifying", "triage", "idle", "error"] },
+                    "goal": { "type": "string" },
+                    "active_task": { "type": "string" },
+                    "detail": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "subagent_event": { "type": "string", "enum": ["start", "complete"] },
+                    "subagent_id": { "type": "string" },
+                    "subagent_name": { "type": "string" },
+                    "model": { "type": "string" },
+                    "node": { "type": "string" },
+                    "ok": { "type": "boolean" },
+                    "error": { "type": "string" }
+                },
+                "required": ["orchestrator"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+/// Selects the best model for `"auto"` routing: loaded local first, then online local, then remote.
+pub fn select_auto_model(snapshot: &murmur_core::DashboardSnapshot) -> Option<String> {
+    // Prefer loaded local models (status == Hot or Warm)
+    for slot in &snapshot.slots {
+        if slot.backend != BackendKind::Remote
+            && matches!(
+                slot.status,
+                murmur_core::SlotResidencyStatus::Hot | murmur_core::SlotResidencyStatus::Warm
+            )
+        {
+            return Some(slot.id.clone());
+        }
+    }
+    // Then any online local model
+    for m in &snapshot.models {
+        if m.backend != BackendKind::Remote && m.backend_online {
+            return Some(m.id.clone());
+        }
+    }
+    // Then any online local slot
+    for slot in &snapshot.slots {
+        if slot.backend != BackendKind::Remote {
+            return Some(slot.id.clone());
+        }
+    }
+    // Then any online remote model
+    for node in &snapshot.remote_nodes {
+        if node.online
+            && let Some(model) = node.models.first()
+        {
+            return Some(format!("{}/{}", node.name, model));
+        }
+    }
+    None
+}
+
+/// GET /mcp — health/info JSON.
+pub async fn mcp_get_handler(State(state): State<Arc<DaemonState>>) -> impl IntoResponse {
+    let body = json!({
+        "name": "murmur",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocolVersion": "2025-03-26",
+        "transport": "streamable-http",
+        "endpoint": format!("http://127.0.0.1:{}/mcp", state.config.port),
+        "tools": ["list_fleet", "delegate", "delegate_parallel", "report_status"],
+    });
+    (StatusCode::OK, Json(body))
+}
+
+/// POST /mcp — JSON-RPC 2.0 MCP handler.
+pub async fn mcp_post_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let id = body.get("id").cloned();
+    let method = body["method"].as_str().unwrap_or("").to_string();
+    let params = body
+        .get("params")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    // Extract optional client orchestrator hint
+    let _client_hint = headers
+        .get("x-murmur-orchestrator")
+        .or_else(|| headers.get("user-agent"))
+        .or_else(|| headers.get("mcp-session-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    match method.as_str() {
+        "initialize" => {
+            // Record OrchestratorPulse so onboarding detects connection
+            let client_name = params
+                .get("clientInfo")
+                .and_then(|ci| ci.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or("MCP Client")
+                .to_string();
+            let pulse = SwarmEvent::OrchestratorPulse {
+                ts_ms: now_epoch_ms(),
+                orchestrator: client_name,
+                goal: None,
+                status: "idle".to_string(),
+                active_task: None,
+                detail: Some("MCP client connected".to_string()),
+                session_id: None,
+            };
+            state.record_swarm_event(pulse);
+
+            let result = json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "murmur", "version": env!("CARGO_PKG_VERSION") },
+            });
+            (StatusCode::OK, Json(jsonrpc_result(id, result)))
+        }
+        "notifications/initialized" | "notifications/cancelled" => {
+            (StatusCode::ACCEPTED, Json(json!({})))
+        }
+        "ping" => (StatusCode::OK, Json(jsonrpc_result(id, json!({})))),
+        "tools/list" => {
+            let result = json!({ "tools": mcp_tool_definitions() });
+            (StatusCode::OK, Json(jsonrpc_result(id, result)))
+        }
+        "tools/call" => {
+            let tool_name = params["name"].as_str().unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let tool_res = match tool_name {
+                "list_fleet" => handle_list_fleet(&state, &args).await,
+                "delegate" => wrap_tool_json(handle_delegate(&state, &args).await),
+                "delegate_parallel" => wrap_tool_json(handle_delegate_parallel(&state, &args).await),
+                "report_status" => wrap_tool_json(handle_report_status(&state, &args).await),
+                _ => json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Unknown tool: {tool_name}") }]
+                }),
+            };
+            (StatusCode::OK, Json(jsonrpc_result(id, tool_res)))
+        }
+        _ => {
+            let err = json!({
+                "code": -32601,
+                "message": "Method not found"
+            });
+            (StatusCode::OK, Json(jsonrpc_error(id, err)))
+        }
+    }
+}
+
+fn wrap_tool_json(val: Value) -> Value {
+    if val.get("content").is_some() {
+        return val;
+    }
+    let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false)
+        || val.get("ok").and_then(Value::as_bool) == Some(false);
+    let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+    json!({
+        "content": [{ "type": "text", "text": pretty }],
+        "isError": is_err,
+    })
+}
+
+fn jsonrpc_result(id: Option<Value>, result: Value) -> Value {
+    let mut obj = json!({ "jsonrpc": "2.0", "result": result });
+    if let Some(id_val) = id {
+        obj["id"] = id_val;
+    }
+    obj
+}
+
+fn jsonrpc_error(id: Option<Value>, error: Value) -> Value {
+    let mut obj = json!({ "jsonrpc": "2.0", "error": error });
+    if let Some(id_val) = id {
+        obj["id"] = id_val;
+    }
+    obj
+}
+
+async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let snapshot = state.current_snapshot().await;
+    let coding_evals = state.coding_evals_response();
+
+    let online_only = args
+        .get("online_only")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let local_engines: Vec<Value> = snapshot
+        .local_engines
+        .iter()
+        .filter(|e| !online_only || e.online)
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "label": e.label,
+                "url": e.url,
+                "online": e.online,
+                "latency_ms": e.latency_ms,
+                "models": e.models,
+            })
+        })
+        .collect();
+
+    let remote_nodes: Vec<Value> = snapshot
+        .remote_nodes
+        .iter()
+        .filter(|n| !online_only || n.online)
+        .map(|n| {
+            json!({
+                "name": n.name,
+                "url": n.url,
+                "online": n.online,
+                "latency_ms": n.latency_ms,
+                "models": n.models,
+                "active_requests": n.active_requests,
+            })
+        })
+        .collect();
+
+    let available_models: Vec<String> = {
+        let mut models: Vec<String> = Vec::new();
+        for m in &snapshot.models {
+            if m.backend != BackendKind::Remote && m.backend_online && !models.contains(&m.id) {
+                models.push(m.id.clone());
+            }
+        }
+        for slot in &snapshot.slots {
+            if slot.backend != BackendKind::Remote && !models.contains(&slot.id) {
+                models.push(slot.id.clone());
+            }
+        }
+        for node in &snapshot.remote_nodes {
+            if node.online {
+                for m in &node.models {
+                    let full = format!("{}/{}", node.name, m);
+                    if !models.contains(&full) {
+                        models.push(full);
+                    }
+                }
+            }
+        }
+        models
+    };
+
+    let summary = json!({
+        "local_engines": local_engines,
+        "remote_nodes": remote_nodes,
+        "available_models": available_models,
+        "coding_evals": {
+            "total_records": coding_evals.total_records,
+            "summaries": coding_evals.summaries,
+        },
+    });
+
+    let pretty = serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string());
+    json!({
+        "content": [{ "type": "text", "text": pretty }],
+        "isError": false,
+    })
+}
+
+async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let prompt = match args.get("prompt").and_then(|v| v.as_str()) {
+        Some(p) => p.to_string(),
+        None => {
+            return json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": "Missing required field: prompt" }],
+            })
+        }
+    };
+
+    let asked_model = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .to_string();
+
+    let model = if asked_model == "auto" {
+        let snapshot = state.current_snapshot().await;
+        match select_auto_model(&snapshot) {
+            Some(m) => m,
+            None => {
+                return json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "No online models available for auto routing." }],
+                })
+            }
+        }
+    } else {
+        asked_model
+    };
+
+    let system = args.get("system").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let orchestrator = args
+        .get("orchestrator")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let agent_name = args
+        .get("agent_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let parent_request_id = args
+        .get("parent_request_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let task_type = args
+        .get("task_type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let route_reason = args
+        .get("route_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64());
+    let temperature = args.get("temperature").and_then(|v| v.as_f64());
+
+    let mut messages = Vec::new();
+    if let Some(ref sys) = system {
+        messages.push(json!({ "role": "system", "content": sys }));
+    }
+    messages.push(json!({ "role": "user", "content": prompt }));
+
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "stream": false,
+    });
+    if let Some(mt) = max_tokens {
+        body["max_tokens"] = json!(mt);
+    }
+    if let Some(t) = temperature {
+        body["temperature"] = json!(t);
+    }
+
+    let url = format!(
+        "http://127.0.0.1:{}/v1/chat/completions",
+        state.config.port
+    );
+
+    let mut req = state.client.post(&url).json(&body);
+    if let Some(ref orch) = orchestrator {
+        req = req.header(MURMUR_HDR_ORCHESTRATOR, orch);
+    }
+    if let Some(ref agent) = agent_name {
+        req = req.header(MURMUR_HDR_AGENT, agent);
+    }
+    if let Some(ref parent) = parent_request_id {
+        req = req.header(MURMUR_HDR_PARENT, parent);
+    }
+    if let Some(ref task) = task_type {
+        req = req.header(MURMUR_HDR_TASK, task);
+    }
+    if let Some(ref reason) = route_reason {
+        req = req.header(MURMUR_HDR_REASON, reason);
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+
+            let content = parsed
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let reasoning_content = parsed
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("message"))
+                .and_then(|m| m.get("reasoning_content"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let usage = parsed.get("usage").cloned().unwrap_or(json!({}));
+            let request_id = parsed
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            if status.is_success() {
+                json!({
+                    "ok": true,
+                    "model": model,
+                    "content": content,
+                    "reasoning_content": reasoning_content,
+                    "usage": usage,
+                    "request_id": request_id,
+                })
+            } else {
+                json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Gateway error ({}): {}", status.as_u16(), truncate_utf8(&text, 512)) }],
+                })
+            }
+        }
+        Err(e) => json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": format!("Request failed: {e}") }],
+        }),
+    }
+}
+
+async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let tasks = match args.get("tasks").and_then(|v| v.as_array()) {
+        Some(t) => t,
+        None => {
+            return json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": "Missing required field: tasks" }],
+            })
+        }
+    };
+
+    let top_orch = args.get("orchestrator").and_then(|v| v.as_str());
+    let top_parent = args.get("parent_request_id").and_then(|v| v.as_str());
+
+    let capped: Vec<Value> = tasks
+        .iter()
+        .take(16)
+        .map(|t| {
+            let mut item = t.clone();
+            if let Some(obj) = item.as_object_mut() {
+                if !obj.contains_key("orchestrator")
+                    && let Some(o) = top_orch
+                {
+                    obj.insert("orchestrator".to_string(), json!(o));
+                }
+                if !obj.contains_key("parent_request_id")
+                    && let Some(p) = top_parent
+                {
+                    obj.insert("parent_request_id".to_string(), json!(p));
+                }
+            }
+            item
+        })
+        .collect();
+    let total = capped.len();
+
+    let futures: Vec<_> = capped
+        .into_iter()
+        .map(|task| {
+            let state = Arc::clone(state);
+            async move { handle_delegate(&state, &task).await }
+        })
+        .collect();
+
+    let results = join_all(futures).await;
+    let succeeded = results
+        .iter()
+        .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+
+    json!({
+        "ok": succeeded == total,
+        "total": total,
+        "succeeded": succeeded,
+        "results": results,
+    })
+}
+
+async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let orchestrator = match args.get("orchestrator").and_then(|v| v.as_str()) {
+        Some(o) => o.to_string(),
+        None => {
+            return json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": "Missing required field: orchestrator" }],
+            })
+        }
+    };
+
+    let status = args
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active")
+        .to_string();
+    let goal = args.get("goal").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let active_task = args
+        .get("active_task")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let detail = args.get("detail").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let subagent_event = args
+        .get("subagent_event")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let subagent_id = args
+        .get("subagent_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let subagent_name = args
+        .get("subagent_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let model = args.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let node = args
+        .get("node")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "local".to_string());
+    let ok = args.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+    let error = args.get("error").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    let ts_ms = now_epoch_ms();
+
+    // Emit OrchestratorPulse
+    let pulse = SwarmEvent::OrchestratorPulse {
+        ts_ms,
+        orchestrator: orchestrator.clone(),
+        goal: goal.clone(),
+        status: status.clone(),
+        active_task: active_task.clone(),
+        detail: detail.clone(),
+        session_id: session_id.clone(),
+    };
+    state.record_swarm_event(pulse);
+
+    // Emit subagent lifecycle events
+    if let Some(ref event) = subagent_event {
+        let sub_id = subagent_id.clone().unwrap_or_else(|| "sub-unknown".to_string());
+        match event.as_str() {
+            "start" => {
+                let dispatch = SwarmEvent::Dispatch {
+                    ts_ms,
+                    request_id: sub_id.clone(),
+                    correlation_id: None,
+                    parent_request_id: None,
+                    orchestrator: orchestrator.clone(),
+                    agent_name: subagent_name.clone(),
+                    node: node.clone(),
+                    backend: BackendKind::Remote,
+                    model: model.clone().unwrap_or_else(|| "unknown".to_string()),
+                    asked_model: model.clone().unwrap_or_else(|| "unknown".to_string()),
+                    task_type: None,
+                    route_reason: None,
+                    attempt: None,
+                    prompt_preview: String::new(),
+                    system_preview: None,
+                    stream: false,
+                    trace_id: None,
+                    span_id: None,
+                };
+                state.record_swarm_event(dispatch);
+            }
+            "complete" => {
+                let complete = SwarmEvent::Complete {
+                    ts_ms,
+                    request_id: sub_id.clone(),
+                    correlation_id: None,
+                    node: node.clone(),
+                    model: model.clone().unwrap_or_else(|| "unknown".to_string()),
+                    ok,
+                    status_code: if ok { 200 } else { 500 },
+                    latency_ms: 0.0,
+                    ttft_ms: None,
+                    decode_tps: 0.0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    reasoning_tokens: 0,
+                    error: error.clone(),
+                    trace_id: None,
+                };
+                state.record_swarm_event(complete);
+            }
+            _ => {}
+        }
+    }
+
+    json!({
+        "ok": true,
+        "emitted": true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use murmur_core::{
+        DashboardSnapshot, InferenceMetrics, MemoryHeadroom, ModelSlotInfo, RemoteNodeStatus,
+        SlotResidencyStatus, TelemetryCollector, WakeLockMode, WakeLockStatus,
+    };
+    use std::collections::BTreeMap;
+
+    fn make_snapshot() -> DashboardSnapshot {
+        let mut collector = TelemetryCollector::new();
+        let host = collector.host_profile().clone();
+        let hardware = collector.sample();
+        let headroom = MemoryHeadroom::from_hardware(&hardware);
+        DashboardSnapshot {
+            ts_epoch: 1_700_000_000.0,
+            host,
+            hardware,
+            headroom,
+            inference: InferenceMetrics::default(),
+            wake_lock: WakeLockStatus {
+                mode: WakeLockMode::Off,
+                active: false,
+                inhibitor_who: String::new(),
+                error: None,
+            },
+            backends: BTreeMap::new(),
+            slots: vec![
+                ModelSlotInfo {
+                    id: "llama-3-8b".to_string(),
+                    display_name: "Llama 3 8B".to_string(),
+                    backend: BackendKind::Ollama,
+                    status: SlotResidencyStatus::Hot,
+                    vram_gb: 6.0,
+                    size_gb: 4.9,
+                    context_length: Some(8192),
+                    decode_tps: 45.0,
+                    prefill_tps: 200.0,
+                    active_requests: 1,
+                    node: None,
+                    ephemeral: false,
+                },
+                ModelSlotInfo {
+                    id: "gemma-2-9b".to_string(),
+                    display_name: "Gemma 2 9B".to_string(),
+                    backend: BackendKind::LmStudio,
+                    status: SlotResidencyStatus::Idle,
+                    vram_gb: 0.0,
+                    size_gb: 5.5,
+                    context_length: Some(8192),
+                    decode_tps: 0.0,
+                    prefill_tps: 0.0,
+                    active_requests: 0,
+                    node: None,
+                    ephemeral: false,
+                },
+            ],
+            models: Vec::new(),
+            remote_nodes: vec![RemoteNodeStatus {
+                name: "colab".to_string(),
+                url: "http://10.0.0.1:8080".to_string(),
+                ephemeral: false,
+                dynamic: false,
+                online: true,
+                latency_ms: 12.5,
+                models: vec!["Qwen3.8-27B-Coder390".to_string()],
+                active_requests: 0,
+                decode_tps: 0.0,
+                error: None,
+            }],
+            local_engines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mcp_tool_definitions_exposes_all_four_core_tools_with_valid_schemas() {
+        let tools = mcp_tool_definitions();
+        assert_eq!(tools.len(), 4);
+
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["list_fleet", "delegate", "delegate_parallel", "report_status"]
+        );
+
+        for tool in &tools {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"].as_str().unwrap(), "object");
+            assert!(schema.get("properties").is_some());
+        }
+
+        // delegate requires "prompt"
+        let delegate = &tools[1];
+        let required: Vec<&str> = delegate["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(required, vec!["prompt"]);
+
+        // delegate_parallel requires "tasks"
+        let parallel = &tools[2];
+        let required: Vec<&str> = parallel["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(required, vec!["tasks"]);
+
+        // report_status requires "orchestrator"
+        let report = &tools[3];
+        let required: Vec<&str> = report["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(required, vec!["orchestrator"]);
+    }
+
+    #[test]
+    fn select_auto_model_prefers_loaded_local_then_online_local_then_remote() {
+        let snapshot = make_snapshot();
+
+        // Hot local model exists -> should pick it
+        let selected = select_auto_model(&snapshot).expect("should find a model");
+        assert_eq!(selected, "llama-3-8b");
+
+        // Remove hot status -> should pick idle local
+        let mut snapshot2 = snapshot.clone();
+        snapshot2.slots[0].status = SlotResidencyStatus::Idle;
+        let selected2 = select_auto_model(&snapshot2).expect("should find a model");
+        assert_eq!(selected2, "llama-3-8b");
+
+        // Remove all local slots -> should pick remote
+        let mut snapshot3 = snapshot.clone();
+        snapshot3.slots.clear();
+        let selected3 = select_auto_model(&snapshot3).expect("should find remote");
+        assert_eq!(selected3, "colab/Qwen3.8-27B-Coder390");
+
+        // No local, remote offline -> None
+        let mut snapshot4 = snapshot.clone();
+        snapshot4.slots.clear();
+        snapshot4.remote_nodes[0].online = false;
+        assert!(select_auto_model(&snapshot4).is_none());
+    }
+
+    #[test]
+    fn jsonrpc_helpers_format_result_and_error_envelopes() {
+        let id = Some(json!(42));
+        let result = jsonrpc_result(id.clone(), json!({"ok": true}));
+        assert_eq!(result["jsonrpc"], "2.0");
+        assert_eq!(result["id"], 42);
+        assert_eq!(result["result"]["ok"], true);
+        assert!(result.get("error").is_none());
+
+        let err = jsonrpc_error(id.clone(), json!({"code": -32601, "message": "Method not found"}));
+        assert_eq!(err["jsonrpc"], "2.0");
+        assert_eq!(err["id"], 42);
+        assert_eq!(err["error"]["code"], -32601);
+        assert_eq!(err["error"]["message"], "Method not found");
+        assert!(err.get("result").is_none());
+
+        // Notification (no id)
+        let no_id: Option<Value> = None;
+        let result_no_id = jsonrpc_result(no_id, json!({}));
+        assert!(result_no_id.get("id").is_none());
+        assert_eq!(result_no_id["jsonrpc"], "2.0");
+    }
+}

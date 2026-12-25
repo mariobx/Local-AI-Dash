@@ -1867,61 +1867,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
-name = "local-ai-core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "dirs",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.24",
- "toml",
-]
-
-[[package]]
-name = "local-ai-daemon"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "chrono",
- "futures-util",
- "local-ai-core",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.24",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tower-http 0.7.1",
- "tracing",
- "tracing-subscriber",
- "zbus 6.8.0",
-]
-
-[[package]]
-name = "local-ai-gui"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "futures-util",
- "local-ai-core",
- "png",
- "reqwest",
- "rust-glass",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2023,6 +1968,62 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
+
+[[package]]
+name = "murmur-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dirs",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml",
+]
+
+[[package]]
+name = "murmur-daemon"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "chrono",
+ "dirs",
+ "futures-util",
+ "murmur-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tower-http 0.7.1",
+ "tracing",
+ "tracing-subscriber",
+ "zbus 6.8.0",
+]
+
+[[package]]
+name = "murmur-gui"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures-util",
+ "murmur-core",
+ "png",
+ "reqwest",
+ "rust-glass",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "naga"

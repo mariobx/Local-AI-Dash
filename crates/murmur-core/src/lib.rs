@@ -1,0 +1,68 @@
+#![forbid(unsafe_code)]
+
+pub mod api;
+pub mod config;
+pub mod engines;
+pub mod error;
+pub mod fit;
+pub mod swarm;
+pub mod models;
+pub mod providers;
+pub mod store;
+pub mod telemetry;
+pub mod traces;
+
+pub use api::{
+    AliasEntryInfo, AliasesResponse, BackendHealth, BenchmarkRunRequest, BenchmarkRunResponse,
+    BenchmarksResponse, CodingEvalAppendResponse, CodingEvalsResponse, DashboardSnapshot,
+    HealthResponse, HistoryResponse, ModelActionRequest, ModelActionResponse, ModelSlotInfo,
+    ModelsListResponse, OpenAiErrorBody, OpenAiErrorResponse, RemoteNodeStatus,
+    SlotResidencyStatus, StreamEvent, WakeLockStatus,
+};
+pub use config::{
+    AppConfig, BackendConfig, RemoteNode, RemoteProtocol, SecretString, StorageConfig, UiConfig,
+    WakeLockMode, load_dynamic_nodes,
+};
+pub use engines::{
+    AutoConfigureFilePreview, AutoConfigureRequest, AutoConfigureResponse, LocalEnginePreset,
+    LocalEngineStatus, OnboardingStatusResponse, ProviderTestRequest, ProviderTestResponse,
+    SecretActionResponse, SecretSaveRequest, SecretsListResponse, default_local_engine_presets,
+    delete_secret_env_var, list_secret_env_keys, save_secret_env_var, validate_env_key,
+};
+pub use error::{CoreError, CoreResult};
+pub use fit::{
+    DEFAULT_KV_OVERHEAD_FACTOR, FITS_MARGIN_RATIO, FitEvaluation, MemoryFitStatus, MemoryHeadroom,
+    evaluate_model_fit,
+};
+pub use swarm::{
+    MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_CORRELATION, MURMUR_HDR_GOAL, MURMUR_HDR_ORCHESTRATOR,
+    MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_TASK, SwarmEvent, SwarmEventIngestRequest,
+    SwarmEventIngestResponse, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary,
+    SwarmSnapshotResponse, SwarmTokenKind, truncate_utf8,
+};
+pub use models::{
+    BackendKind, BackendProbeState, BackendProbes, FolderReadiness, ModelRegistry,
+    ModelRegistryEntry, ModelType, RouteDecision, UnifiedModelInfo, default_registry,
+    scan_folder_readiness, scan_folder_readiness_with_threshold,
+};
+pub use providers::{
+    OrchestratorPreset, ProviderPreset, ProviderStatusEntry, ProvidersResponse, SdkConnectSnippet,
+    default_orchestrator_presets, default_provider_presets, default_sdk_snippets,
+    evaluate_provider_statuses,
+};
+pub use store::{
+    BenchmarkRecord, CodingEvalRecord, CodingEvalSummary, CodingTaskBreakdown, HistoryBucket,
+    HistoryWindow, METRIC_COLUMNS, ModelProfileEntry, TelemetrySample, TelemetryStore,
+    append_coding_eval, load_coding_evals_and_profiles, load_model_profiles,
+    normalize_eval_model_key,
+};
+pub use telemetry::{
+    BatteryStatus, HardwareSnapshot, HostProfile, InferenceMetrics, SensorKind, SensorReading,
+    SysfsRoots, TelemetryCollector, ZfsArcStats, detect_host_profile,
+};
+pub use traces::{
+    CloudPriceTier, CloudSavingsEstimate, LlmSpanRecord, LlmSpanSummary, TraceAnalyticsResponse,
+    TraceBreakdownRow, TraceDetailResponse, TraceFacets, TraceFilter, TraceHardwareContext,
+    TraceHardwarePoint, TracePruneResponse, TraceTimeBucket, TracesListResponse,
+    default_cloud_price_tiers, estimate_cloud_cost_usd,
+};

@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Local AI Dash
-Comment=Apple Dark Mode Liquid Glass dashboard and OpenAI router for local LLMs
-Exec=local-ai-dash
-Icon=utilities-system-monitor
-Terminal=false
-Categories=System;Monitor;Development;
-StartupNotify=true

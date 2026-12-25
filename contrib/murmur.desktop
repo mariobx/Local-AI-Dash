@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Murmur
+Comment=Agnostic AI Swarm Control Plane, Multi-SDK Gateway, MCP Server & Liquid Glass Visualizer
+Exec=murmur
+Icon=murmur
+Terminal=false
+Categories=System;Monitor;Development;
+StartupNotify=true

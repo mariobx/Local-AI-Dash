@@ -1,0 +1,33 @@
+[package]
+name = "murmur-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "murmur_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "murmur"
+path = "src/main.rs"
+
+[dependencies]
+murmur-core.workspace = true
+rust-glass.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+png.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

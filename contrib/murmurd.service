@@ -1,0 +1,23 @@
+[Unit]
+Description=Murmur — AI Swarm Gateway, MCP Server & Telemetry Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitNOFILE=65536
+Environment=MALLOC_ARENA_MAX=2
+EnvironmentFile=-%h/.config/murmur/secrets.env
+ExecStart=%h/.local/bin/murmurd
+Restart=on-failure
+RestartSec=3
+
+# Optional overrides: run `systemctl --user edit murmurd` and add a
+# [Service] block with lines such as:
+#   Environment=MURMUR_HOST=127.0.0.1
+#   Environment=MURMUR_PORT=11435
+#   Environment=MURMUR_WAKE_LOCK=on-inference
+# Valid values for MURMUR_WAKE_LOCK are: always, on-inference, off.
+
+[Install]
+WantedBy=default.target

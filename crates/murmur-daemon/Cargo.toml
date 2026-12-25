@@ -1,0 +1,37 @@
+[package]
+name = "murmur-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "murmur_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "murmurd"
+path = "src/main.rs"
+
+[dependencies]
+murmur-core.workspace = true
+axum.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+tower-http.workspace = true
+zbus.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

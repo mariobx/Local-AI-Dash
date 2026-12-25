@@ -1,125 +1,153 @@
-# Local-AI-Dash
+<p align="center">
+  <img src="assets/murmur-logo.png" alt="Murmur Logo" width="144" height="144" />
+</p>
 
-Local-AI-Dash is a Linux hardware monitor, OpenAI compatible model router, and desktop dashboard for running local LLMs. It is built as a 3 crate Rust 2024 workspace with `#![forbid(unsafe_code)]` across the workspace crates.
+<h1 align="center">Murmur</h1>
 
-## Overview
+<p align="center">
+  <strong>Model-Agnostic AI Swarm Control Plane, Multi-Protocol Gateway, MCP Delegation Server &amp; Apple Dark Liquid Glass Visualizer</strong>
+</p>
 
-The daemon runs on port `11435` by default and exposes an OpenAI compatible HTTP API alongside live telemetry endpoints. It routes requests to local Unsloth Studio, Strata, and Ollama backends with exact and folder prefix matching so short names never collide with longer ones (for example, `ling` never routes to `inkling`). Streaming responses pass through Server Sent Events without buffering.
+<p align="center">
+  Connect <em>any</em> orchestrator (Antigravity, Claude Code, Claude Desktop, ChatGPT/Codex, Cursor, Gemini CLI, Kimi, or custom scripts) to <em>any</em> local GPU engine or cloud BYOK endpoint — and watch every live route, thought, subagent delegation, and hardware metric stream at 60 fps.
+</p>
 
-Hardware metrics are read directly from Linux kernel interfaces (`/proc`, `/sys`, and `hwmon`), plus optional ZFS ARC stats when ZFS is present. There is no subprocess polling of `journalctl`, `ps`, or `ss`. Samples and benchmark results are stored in a SQLite WAL database with configurable retention and rollups. When running under systemd, the daemon holds a D-Bus `login1` wake lock inhibitor according to the configured policy (`always`, `on-inference`, or `off`). On laptops the default is `on-inference`; on desktops and servers the default is `always`.
+---
 
-The desktop GUI (`local-ai-dash`) renders an Apple Dark Mode Liquid Glass interface using `rust-glass 0.4.0`. It connects to the local daemon over HTTP and WebSocket and supports switching between the local machine and configured remote nodes.
+## Highlights
 
-## Architecture
+- **Zero-Config Local Engine Discovery (8 Runtimes):** Auto-probes **Ollama**, **LM Studio**, **llama.cpp Server**, **vLLM**, **SGLang**, **MLX LM Server**, **Unsloth Studio**, and **Strata Engine** on localhost, surfacing online models immediately and offering 1-click official install links for runtimes you have not installed yet.
+- **15 BYOK Cloud Vendors + Custom Inference Links:** Built-in presets for **Nous Research**, **OpenRouter**, **Kimi**, **Moonshot**, **Anthropic Claude**, **Google Gemini**, **OpenAI**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together**, **Fireworks**, **Cerebras**, and **LiteLLM**, plus a **"+ Custom Endpoint"** form for any OpenAI-, Anthropic-, or Gemini-compatible URL.
+- **Multi-Protocol Translation Gateway (`:11435`):**
+  - OpenAI Chat Completions (`/v1/chat/completions`) and Responses API (`/v1/responses`)
+  - Native Anthropic Messages API (`/v1/messages`)
+  - Native Google Gemini API (`/v1beta/models/{model}:generateContent` & `:streamGenerateContent`)
+  - Route explicitly via `<node>/<model>` (e.g. `nous/Hermes-4-70B`, `kimi/kimi-k2.5`, `gpu-box/gemma-4-26b`) or seamlessly across local runtimes.
+- **Built-In Streamable HTTP MCP Server (`/mcp`):** Exposes `list_fleet`, `delegate`, `delegate_parallel`, and `report_status` over JSON-RPC 2.0 so any MCP-compatible client can discover and delegate to your entire fleet out of the box.
+- **Agent Lifecycle Hooks (`/api/v1/hooks/{antigravity,claude-code,generic}`):** Fail-open telemetry receivers let cloud-hosted orchestrators and subagents bloom live on the Swarm canvas even when they do not proxy inference through localhost.
+- **Elastic Multi-Core Liquid Glass Swarm Visualizer:**
+  - Single centered Core when one orchestrator is active; automatically splits into independent branded Cores when two or more orchestrators work concurrently.
+  - Causal lineage tracking promotes delegating endpoints into **Sub-Orchestrators** with Ring-2 branded Subagent Petals, braided throughput conduits, traveling prompt capsules, and live `<think>` / output / TTFT-vs-Decode / 1-click `Copy curl` inspectors.
+  - Built-in **Quick-Timelapse Replay** over SQLite history with idle-gap compression.
+- **Built-In SQLite Tracing & OTLP Ingest (`POST /v1/traces`):** Always-on local span storage with FTS5 full-text search, parent/child waterfalls, correlated GPU power/temperature/VRAM snapshots, cloud-spend-saved analytics, and JSONL/CSV export — no separate tracing server required.
+- **3-Step First-Run Setup Wizard + Auto-Daemon Launch:** Running `murmur` automatically starts `murmurd` if it is not already running (and never interferes with a systemd-managed daemon), opening the Liquid Glass **Connect Your Stack** wizard on fresh installs.
 
-| Crate | Binary | Responsibility |
-| :--- | :--- | :--- |
-| `local-ai-core` | Library | Shared API types, TOML and env config loader, memory fit evaluation, model registry, SQLite WAL store, and Linux `/proc`, `/sys`, `hwmon`, and ZFS ARC telemetry collectors. |
-| `local-ai-daemon` | `local-ai-daemon` | Axum HTTP and WebSocket server on `:11435`, OpenAI compatible router with SSE streaming, backend health probing, benchmark runner, and D-Bus `login1` wake lock manager. |
-| `local-ai-gui` | `local-ai-dash` | Desktop dashboard built with `rust-glass 0.4.0`, live charts, node switcher for local and remote daemons, and settings controls. |
+---
 
-## Build and Install
+## Quick Start
 
-Requires Rust 1.90 or newer (edition 2024). Build the release workspace:
+### 1. Build from Source (Rust 1.88+)
 
 ```bash
 cargo build --release --workspace
+install -Dm755 target/release/murmurd ~/.local/bin/murmurd
+install -Dm755 target/release/murmur  ~/.local/bin/murmur
+install -Dm644 assets/murmur-logo.png ~/.local/share/icons/hicolor/256x256/apps/murmur.png
+install -Dm644 contrib/murmur.desktop ~/.local/share/applications/murmur.desktop
 ```
 
-Install both binaries into `~/.local/bin`:
+### 2. Launch
 
 ```bash
-install -Dm755 target/release/local-ai-daemon ~/.local/bin/local-ai-daemon
-install -Dm755 target/release/local-ai-dash ~/.local/bin/local-ai-dash
+murmur
 ```
 
-Install and start the `systemd --user` unit:
+`murmur` auto-detects whether `murmurd` is already listening on `127.0.0.1:11435`, starts it automatically if needed, and opens the **Connect Your Stack** wizard on a clean install.
+
+### 3. Optional: Run `murmurd` as a systemd User Service
 
 ```bash
-install -Dm644 contrib/local-ai-daemon.service ~/.config/systemd/user/local-ai-daemon.service
+install -Dm644 contrib/murmurd.service ~/.config/systemd/user/murmurd.service
 systemctl --user daemon-reload
-systemctl --user enable --now local-ai-daemon.service
+systemctl --user enable --now murmurd.service
 ```
 
-To override bind settings or the wake lock mode without editing the installed unit file, run `systemctl --user edit local-ai-daemon` and add a `[Service]` block with `Environment=` entries. See the comments in [contrib/local-ai-daemon.service](contrib/local-ai-daemon.service).
+---
 
-Install the desktop launcher entry:
+## Connect Any Orchestrator
 
-```bash
-install -Dm644 contrib/local-ai-dash.desktop ~/.local/share/applications/local-ai-dash.desktop
-```
+| Orchestrator | Integration Path | Endpoint / Config |
+| --- | --- | --- |
+| **Antigravity** | Streamable HTTP MCP + Lifecycle Hooks | `http://127.0.0.1:11435/mcp` + `POST /api/v1/hooks/antigravity` |
+| **Claude Code** | Anthropic Base URL + Hooks | `ANTHROPIC_BASE_URL=http://127.0.0.1:11435` + `POST /api/v1/hooks/claude-code` |
+| **Claude Desktop** | MCP Bridge / Proxy | `http://127.0.0.1:11435/mcp` |
+| **ChatGPT / Codex / OpenAI SDK** | OpenAI Base URL | `OPENAI_BASE_URL=http://127.0.0.1:11435/v1` |
+| **Cursor** | Streamable HTTP MCP | `http://127.0.0.1:11435/mcp` |
+| **Gemini CLI / Google GenAI SDK** | Gemini Base URL | `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:11435` |
+| **Kimi / Moonshot / OpenAI-compat** | OpenAI Base URL | `OPENAI_BASE_URL=http://127.0.0.1:11435/v1` |
+| **Custom Agents / Scripts** | Gateway + Generic Hook + OTLP | `/v1/chat/completions`, `/api/v1/hooks/generic`, `/v1/traces` |
 
-Make sure `~/.local/bin` is on your session `PATH` so the desktop entry can launch `local-ai-dash`.
+Use the in-app **Connect** wizard (Step 3) for 1-click copy snippets or explicit **Preview & Apply (with `.murmur.bak` backup)** auto-configuration.
 
-## Configuration
+---
 
-The daemon reads `~/.config/local-ai-dash/config.toml` if present and falls back to defaults otherwise. Environment variables override values loaded from the file.
+## Configuration (`~/.config/murmur/config.toml`)
 
-Example `~/.config/local-ai-dash/config.toml`:
+Murmur runs with zero configuration required. To customize bind address, engine URLs, retention, appearance, or remote/cloud nodes, edit `~/.config/murmur/config.toml`:
 
 ```toml
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 11435
 models_dir = "/path/to/models"
-hermes_env_path = "/home/you/.hermes/.env"
+secrets_env_path = "/home/you/.config/murmur/secrets.env"
 wake_lock = "on-inference"
 
 [backends]
-unsloth_url = "http://127.0.0.1:8888"
-llama_server_url = "http://127.0.0.1:8080"
-strata_url = "http://127.0.0.1:11436"
 ollama_url = "http://127.0.0.1:11434"
+lmstudio_url = "http://127.0.0.1:1234"
+llama_server_url = "http://127.0.0.1:8080"
+vllm_url = "http://127.0.0.1:8000"
+sglang_url = "http://127.0.0.1:30000"
+mlx_url = "http://127.0.0.1:8081"
+unsloth_url = "http://127.0.0.1:8888"
+strata_url = "http://127.0.0.1:11436"
 
 [storage]
-db_path = "/home/you/.local/share/local-ai-dash/telemetry_history.sqlite3"
-benchmarks_path = "/home/you/.local/share/local-ai-dash/model_benchmarks.json"
+db_path = "/home/you/.local/share/murmur/telemetry_history.sqlite3"
+benchmarks_path = "/home/you/.local/share/murmur/model_benchmarks.json"
 raw_retention_days = 7
 rollup_retention_days = 365
 
 [ui]
-accent_preset = "apple-blue"
+accent_preset = "pro-monochrome"
 reduce_transparency = false
 reduce_motion = false
 glass_tint = 0.35
 
 [[remote_nodes]]
-name = "GPU Box"
+name = "nous"
+url = "https://inference-api.nousresearch.com/v1"
+ephemeral = true
+api_key_env = "NOUS_API_KEY"
+protocol = "openai"
+
+[[remote_nodes]]
+name = "gpu-box"
 url = "http://100.64.0.10:11435"
+ephemeral = false
+protocol = "openai"
 ```
 
-### Environment Variables
+---
 
-| Variable | Description | Default |
-| :--- | :--- | :--- |
-| `LOCAL_AI_HOST` | Bind host for the HTTP server. | `0.0.0.0` |
-| `LOCAL_AI_PORT` | Bind port, valid range `1` to `65535`. | `11435` |
-| `UNSLOTH_URL` | Base URL for the Unsloth Studio backend. | `http://127.0.0.1:8888` |
-| `LLAMA_SERVER_URL` | Base URL for the llama.cpp `llama-server` backend. | `http://127.0.0.1:8080` |
-| `STRATA_URL` | Base URL for the Strata backend. | `http://127.0.0.1:11436` |
-| `OLLAMA_URL` | Base URL for the Ollama backend. | `http://127.0.0.1:11434` |
-| `MODELS_DIR` | Directory scanned for local model folders. | Unset |
-| `LOCAL_AI_DB_PATH` | Path to the SQLite WAL telemetry database. | `~/.local/share/local-ai-dash/telemetry_history.sqlite3` |
-| `LOCAL_AI_BENCHMARKS_PATH` | Path to the saved benchmarks JSON file. | `~/.local/share/local-ai-dash/model_benchmarks.json` |
-| `LOCAL_AI_HERMES_ENV` | Fallback env file path used for secret lookup. | `~/.hermes/.env` |
-| `LOCAL_AI_WAKE_LOCK` | Wake lock mode: `always`, `on-inference`, or `off`. | `on-inference` on laptops, `always` otherwise |
-| `UNSLOTH_STUDIO_API_KEY` | Optional API key for Unsloth Studio, read from the process environment first and then from `hermes_env_path`. | Unset |
+## Security & Safety Design
 
-`UNSLOTH_STUDIO_API_KEY` is wrapped in a redacted `SecretString` type that prevents serialization and excludes the value from `Debug` and `Display` output. Do not place API keys inside `config.toml`. Prompts, completions, authorization headers, and API keys are never logged.
+- **Memory Safety:** `#![forbid(unsafe_code)]` is enforced across `murmur-core`, `murmur-daemon`, and `murmur-gui`.
+- **Safe Default Bind:** `murmurd` binds exclusively to `127.0.0.1:11435` unless explicitly configured otherwise.
+- **Loopback + CSRF Protection:** Local admin endpoints (`/api/v1/secrets`, `/api/v1/providers/test`, `/api/v1/providers/nodes`, `/api/v1/onboarding/*`) reject non-loopback peers (even if `host = "0.0.0.0"`) and block cross-origin browser `Origin` headers with `403 Forbidden`.
+- **Secret Isolation:** API keys saved through the GUI are written atomically to `~/.config/murmur/secrets.env` with `chmod 0600` permissions, wrapped in redacted `SecretString` types, never echoed by API endpoints, and never written to `config.toml` or logs.
+- **Non-Destructive Auto-Configure:** Optional orchestrator setup previews exact target files before writing and creates a `.murmur.bak` backup of any pre-existing file.
 
-## HTTP and WebSocket API
+---
 
-| Endpoint | Method / Protocol | Purpose |
-| :--- | :--- | :--- |
-| `/health` | `GET` | Daemon status, configured backend health, and alias count. |
-| `/v1/models` | `GET` | OpenAI compatible list of discovered models, backend health, and real loaded residency. |
-| `/v1/chat/completions` | `POST` | OpenAI compatible chat completions proxy with unbuffered SSE streaming. |
-| `/api/v1/snapshot` | `GET` | Current host profile, hardware telemetry, memory headroom, wake lock state, active slots, and model list. |
-| `/api/v1/history` | `GET` | Historical time series buckets from the SQLite WAL store. |
-| `/api/v1/benchmarks` | `GET` | Stored model benchmark records. |
-| `/api/v1/stream` | `WebSocket` | Live event stream for snapshots, token peek events, benchmark progress, and alerts. |
+## Workspace Architecture
+
+- `crates/murmur-core`: Config, engine & provider presets, `0600` secret manager, model registry, memory fit analysis, hardware collectors, SQLite telemetry + FTS5 trace store, and shared API/Swarm DTOs.
+- `crates/murmur-daemon` (`murmurd`): Axum multi-protocol inference router, Streamable HTTP MCP server, lifecycle hook receivers, OTLP ingest, benchmark runner, wake-lock manager, and WebSocket event broadcaster.
+- `crates/murmur-gui` (`murmur`): Native Vulkan/wgpu Liquid Glass desktop app (`rust_glass`), Elastic Multi-Core Swarm visualizer, 3-step Setup Wizard, Slots, Performance, Models & Settings, Benchmarks, and Traces tabs.
+
+---
 
 ## License
 
-**MIT + NO CLAUDE License (`MITNC-1.0`)**, `Copyright (c) 2026 Mario Marku`.
-
-See [LICENSE](LICENSE) for the full text, including the Section 2 exclusion terms.
+Released under the **MIT + NO CLAUDE License (`MITNC-1.0`)**. See [LICENSE](LICENSE) for full terms.
