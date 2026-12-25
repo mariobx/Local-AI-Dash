@@ -227,7 +227,34 @@ impl RuntimeMetrics {
         self.req_last_token_ts.remove(request_id);
         self.req_token_windows.remove(request_id);
         self.req_decode_tps.remove(request_id);
-        self.req_models.remove(request_id);
+        if let Some((backend, model)) = self.req_models.remove(request_id) {
+            let model_key = format!("{backend}:{model}");
+            let model_sum: f64 = self
+                .req_models
+                .iter()
+                .filter(|(_, (b, m))| *b == backend && *m == model)
+                .filter_map(|(rid, _)| self.req_decode_tps.get(rid).copied())
+                .filter(|&v| v > 0.0)
+                .sum();
+            if model_sum > 0.0 {
+                self.model_decode_tps.insert(model_key, model_sum);
+            } else {
+                self.model_decode_tps.remove(&model_key);
+            }
+
+            let global_sum: f64 = self
+                .req_decode_tps
+                .values()
+                .copied()
+                .filter(|&v| v > 0.0)
+                .sum();
+            self.decode_tps = global_sum;
+            match backend {
+                BackendKind::Strata => self.strata_decode_tps = model_sum,
+                BackendKind::Ollama => self.ollama_decode_tps = model_sum,
+                BackendKind::Unsloth | BackendKind::LlamaServer | BackendKind::Remote => {}
+            }
+        }
     }
 
     pub fn decay_if_idle(&mut self, now: Instant) {
@@ -1337,7 +1364,20 @@ mod tests {
         );
 
         rt.finish_request("ornith#1");
+        let model_key = format!("{}:{model}", BackendKind::Unsloth);
+        assert!(
+            (rt.decode_tps - 20.0).abs() < 1.5,
+            "after req1 finishes, aggregate decode_tps should drop immediately to ~20, got {}",
+            rt.decode_tps
+        );
+        assert!(
+            (rt.model_decode_tps.get(&model_key).copied().unwrap_or(0.0) - 20.0).abs() < 1.5,
+            "after req1 finishes, model decode_tps should drop immediately to ~20"
+        );
+
         rt.finish_request("ornith#2");
+        assert_eq!(rt.decode_tps, 0.0);
+        assert!(!rt.model_decode_tps.contains_key(&model_key));
         assert!(rt.req_last_token_ts.is_empty());
         assert!(rt.req_token_windows.is_empty());
         assert!(rt.req_decode_tps.is_empty());

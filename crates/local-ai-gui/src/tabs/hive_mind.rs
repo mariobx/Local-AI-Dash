@@ -10796,7 +10796,7 @@ fn run_rolling_preview(
         && !err.trim().is_empty()
     {
         return (
-            extract_rolling_lines(err, max_lines, max_chars_per_line),
+            extract_rolling_lines(err, max_lines, max_chars_per_line, false),
             DOT_BAD,
         );
     }
@@ -10804,7 +10804,7 @@ fn run_rolling_preview(
         HivePhase::Thinking => {
             if !r.thinking_buf.trim().is_empty() {
                 return (
-                    extract_rolling_lines(&r.thinking_buf, max_lines, max_chars_per_line),
+                    extract_rolling_lines(&r.thinking_buf, max_lines, max_chars_per_line, true),
                     HIVE_THINK_INK,
                 );
             }
@@ -10812,7 +10812,7 @@ fn run_rolling_preview(
         HivePhase::ToolCalling => {
             if !r.tool_buf.trim().is_empty() {
                 return (
-                    extract_rolling_lines(&r.tool_buf, max_lines, max_chars_per_line),
+                    extract_rolling_lines(&r.tool_buf, max_lines, max_chars_per_line, true),
                     HIVE_TOOL_INK,
                 );
             }
@@ -10820,7 +10820,7 @@ fn run_rolling_preview(
         HivePhase::Prompting => {
             if !r.prompt_preview.trim().is_empty() {
                 return (
-                    extract_rolling_lines(&r.prompt_preview, max_lines, max_chars_per_line),
+                    extract_rolling_lines(&r.prompt_preview, max_lines, max_chars_per_line, false),
                     TEXT_SECONDARY,
                 );
             }
@@ -10831,63 +10831,115 @@ fn run_rolling_preview(
 
     if !r.output_buf.trim().is_empty() {
         return (
-            extract_rolling_lines(&r.output_buf, max_lines, max_chars_per_line),
+            extract_rolling_lines(&r.output_buf, max_lines, max_chars_per_line, true),
             HIVE_OUTPUT_INK,
         );
     }
     if !r.thinking_buf.trim().is_empty() {
         return (
-            extract_rolling_lines(&r.thinking_buf, max_lines, max_chars_per_line),
+            extract_rolling_lines(&r.thinking_buf, max_lines, max_chars_per_line, true),
             HIVE_THINK_INK,
         );
     }
     if !r.tool_buf.trim().is_empty() {
         return (
-            extract_rolling_lines(&r.tool_buf, max_lines, max_chars_per_line),
+            extract_rolling_lines(&r.tool_buf, max_lines, max_chars_per_line, true),
             HIVE_TOOL_INK,
         );
     }
     if !r.prompt_preview.trim().is_empty() {
         return (
-            extract_rolling_lines(&r.prompt_preview, max_lines, max_chars_per_line),
+            extract_rolling_lines(&r.prompt_preview, max_lines, max_chars_per_line, false),
             TEXT_SECONDARY,
         );
     }
     (vec![truncate_utf8(r.phase.label(), 24)], TEXT_MUTED)
 }
 
-fn extract_rolling_lines(text: &str, max_lines: usize, max_chars: usize) -> Vec<String> {
+/// Word-boundary-aware line extractor for live pod & petal preview boxes.
+/// Avoids chopping short words mid-letter (e.g. `"passed i" / "n 0.03s."`), snapping cleanly
+/// on whitespace while only hard-breaking single tokens wider than `max_chars`.
+fn extract_rolling_lines(
+    text: &str,
+    max_lines: usize,
+    max_chars: usize,
+    from_tail: bool,
+) -> Vec<String> {
     if max_lines == 0 || max_chars == 0 {
         return Vec::new();
     }
-    let tail = tail_str(text, 1024);
-    let mut wrapped: Vec<String> = Vec::new();
+    let slice = if from_tail {
+        let raw_tail = tail_str(text, 1024);
+        // If `tail_str` cut mid-word on a very long buffer, advance to the next clean boundary.
+        if raw_tail.len() < text.len() {
+            if let Some(pos) = raw_tail.find(|c: char| c.is_whitespace()) {
+                raw_tail[pos..].trim_start()
+            } else {
+                raw_tail
+            }
+        } else {
+            raw_tail
+        }
+    } else {
+        let end = text.len().min(1024);
+        let mut safe_end = end;
+        while safe_end > 0 && !text.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        &text[..safe_end]
+    };
 
-    for raw in tail.lines() {
+    let mut wrapped: Vec<String> = Vec::new();
+    for raw in slice.lines() {
         let trimmed = raw.trim_end_matches('\r');
         if trimmed.trim().is_empty() {
             continue;
         }
-        let mut cur = String::new();
-        let mut cur_len = 0usize;
-        for ch in trimmed.chars() {
-            if cur_len >= max_chars {
-                wrapped.push(std::mem::take(&mut cur));
-                cur_len = 0;
+        let indent_len = trimmed.chars().take_while(|c| *c == ' ').count().min(2);
+        let mut cur = " ".repeat(indent_len);
+        let mut cur_len = indent_len;
+
+        for word in trimmed.split_whitespace() {
+            let wlen = word.chars().count();
+            if cur_len > indent_len && cur_len + 1 + wlen <= max_chars {
+                cur.push(' ');
+                cur.push_str(word);
+                cur_len += 1 + wlen;
+            } else if cur_len == indent_len && cur_len + wlen <= max_chars {
+                cur.push_str(word);
+                cur_len += wlen;
+            } else {
+                if cur_len > indent_len {
+                    wrapped.push(std::mem::take(&mut cur));
+                    cur_len = 0;
+                }
+                if wlen <= max_chars {
+                    cur.push_str(word);
+                    cur_len = wlen;
+                } else {
+                    // Only hard-break single tokens longer than the entire box width.
+                    for ch in word.chars() {
+                        if cur_len >= max_chars {
+                            wrapped.push(std::mem::take(&mut cur));
+                            cur_len = 0;
+                        }
+                        cur.push(ch);
+                        cur_len += 1;
+                    }
+                }
             }
-            cur.push(ch);
-            cur_len += 1;
         }
-        if !cur.is_empty() {
+        if !cur.trim().is_empty() {
             wrapped.push(cur);
         }
     }
 
-    if wrapped.len() > max_lines {
-        wrapped.split_off(wrapped.len() - max_lines)
-    } else if wrapped.is_empty() {
+    if wrapped.is_empty() {
         vec!["…".to_string()]
+    } else if from_tail && wrapped.len() > max_lines {
+        wrapped.split_off(wrapped.len() - max_lines)
     } else {
+        wrapped.truncate(max_lines);
         wrapped
     }
 }
@@ -11712,5 +11764,23 @@ mod tests {
         let out = endpoint_inspector_copy_text(run, InspectorStreamFilter::Output).unwrap();
         let split = endpoint_inspector_copy_text(run, InspectorStreamFilter::Split).unwrap();
         assert!(split.contains("<think>") && split.contains(&th) && split.contains(&out));
+    }
+
+    #[test]
+    fn extract_rolling_lines_wraps_on_word_boundaries_without_splitting_short_words() {
+        let lines = extract_rolling_lines("All 32 unit tests passed in 0.03s.", 2, 24, true);
+        assert_eq!(lines, vec!["All 32 unit tests passed", "in 0.03s."]);
+
+        // Prompting head mode shows opening words cleanly instead of chopping tail fragments
+        let head = extract_rolling_lines(
+            "Summarize latency metrics across all endpoints and highlight any prompt anomalies.",
+            2,
+            26,
+            false,
+        );
+        assert_eq!(
+            head,
+            vec!["Summarize latency metrics", "across all endpoints and"]
+        );
     }
 }
