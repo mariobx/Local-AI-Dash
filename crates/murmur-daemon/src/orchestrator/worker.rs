@@ -960,11 +960,7 @@ fn emit_pulse(
     state.record_swarm_event(SwarmEvent::OrchestratorPulse {
         ts_ms: now_epoch_ms(),
         orchestrator,
-        goal: if req.spec.is_empty() {
-            None
-        } else {
-            Some(req.spec.clone())
-        },
+        goal: None,
         status: "running".to_string(),
         active_task,
         detail,

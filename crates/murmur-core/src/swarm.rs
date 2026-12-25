@@ -448,10 +448,36 @@ fn is_hook_tool_or_passive_task(task: &str) -> bool {
     !t.contains(' ') && (t.contains('_') || t.contains(':'))
 }
 
+fn is_scheduled_cron_prompt(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.starts_with("log scanner (")
+        || lower.starts_with("issue fixer (")
+        || lower.starts_with("[5-min")
+        || lower.starts_with("[20-min")
+        || lower.starts_with("cron:")
+        || lower.contains("(iteration ")
+        || lower.contains("finished with result:")
+}
+
+fn prompts_match(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta == tb {
+        return true;
+    }
+    let prefix_len = ta.chars().count().min(tb.chars().count());
+    if prefix_len >= 64 {
+        ta.chars().take(prefix_len).eq(tb.chars().take(prefix_len))
+    } else {
+        false
+    }
+}
+
 impl SwarmOrchestratorState {
-    /// Chronologically tracks `report_status` messages vs distinct user prompts (`lastUserInput`)
-    /// so the Orchestrator Core shows `report_status` when newer, and falls back to the latest
-    /// user prompt whenever a new prompt was the most recent thing done.
+    /// Chronologically tracks explicit `report_status` updates vs distinct real user prompts
+    /// (`lastUserInput`), ignoring same-turn tool hooks, truncation mismatches, and background
+    /// cron wakeups so `report_status` never snaps back to an old prompt until a genuinely new
+    /// user prompt arrives.
     pub fn record_pulse_subtitle(
         &mut self,
         ts_ms: i64,
@@ -474,7 +500,10 @@ impl SwarmOrchestratorState {
             || (clean_task.is_none()
                 && clean_goal.is_some()
                 && !is_hook_passive_detail
-                && self.last_prompt.as_deref() != clean_goal);
+                && !self
+                    .last_prompt
+                    .as_deref()
+                    .is_some_and(|p| clean_goal.is_some_and(|g| prompts_match(p, g))));
 
         if is_report_task {
             if let Some(t) = clean_task {
@@ -482,6 +511,7 @@ impl SwarmOrchestratorState {
                 self.status_report_ts_ms = self.status_report_ts_ms.max(ts_ms);
             }
             if let Some(g) = clean_goal
+                && !is_scheduled_cron_prompt(g)
                 && self.last_prompt.is_none()
             {
                 self.last_prompt = Some(truncate_utf8(g, 512));
@@ -491,8 +521,14 @@ impl SwarmOrchestratorState {
         }
 
         if let Some(g) = clean_goal {
+            if is_scheduled_cron_prompt(g) {
+                return;
+            }
             let truncated = truncate_utf8(g, 512);
-            let prompt_changed = self.last_prompt.as_deref() != Some(truncated.as_str());
+            let prompt_changed = self
+                .last_prompt
+                .as_deref()
+                .is_none_or(|prev| !prompts_match(prev, &truncated));
             if is_explicit_report && clean_detail.is_some() {
                 if let Some(d) = clean_detail {
                     self.status_report = Some(truncate_utf8(d, 256));
@@ -505,23 +541,32 @@ impl SwarmOrchestratorState {
         }
     }
 
-    /// Returns the last explicit `report_status` whenever one has been sent, staying on it across
-    /// subsequent hook/cron prompts; falls back to the last prompt / goal if no `report_status`
-    /// has been emitted yet.
+    /// Returns whichever happened most recently: the last explicit `report_status` (staying on
+    /// it across hooks, tool calls, worker dispatches, and crons) or a genuinely new user prompt.
     pub fn hero_subtitle(&self) -> Option<&str> {
-        if let Some(rep) = self
+        let rep = self
             .status_report
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(rep);
-        }
-        self.last_prompt
+            .filter(|s| !s.is_empty());
+        let prm = self
+            .last_prompt
             .as_deref()
             .or(self.goal.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        match (rep, prm) {
+            (Some(r), Some(p)) => {
+                if self.status_report_ts_ms >= self.last_prompt_ts_ms {
+                    Some(r)
+                } else {
+                    Some(p)
+                }
+            }
+            (Some(r), None) => Some(r),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
+        }
     }
 }
 
@@ -877,9 +922,9 @@ mod tests {
     }
 
     #[test]
-    fn hero_subtitle_stays_on_report_status_and_falls_back_to_last_prompt() {
+    fn hero_subtitle_stays_on_report_status_across_hooks_and_crons_until_new_user_prompt() {
         let mut st = SwarmOrchestratorState::default();
-        // 1. Before any report_status, falls back to the last prompt sent.
+        // 1. User sends initial prompt -> shown on Core.
         st.record_pulse_subtitle(100, Some("Build Task Orbs"), Some("Reasoning next step"), None);
         assert_eq!(st.hero_subtitle(), Some("Build Task Orbs"));
 
@@ -892,15 +937,38 @@ mod tests {
         );
         assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
 
-        // 3. Subsequent tool hooks AND new prompts/crons keep the last sent report_status!
+        // 3. Same-turn tool hook + background cron wakeup + replayed old user prompt MUST NOT
+        //    clobber report_status or snap back to the old prompt!
         st.record_pulse_subtitle(300, Some("Build Task Orbs"), Some("read_file"), Some("render.rs"));
         assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
 
-        st.record_pulse_subtitle(400, Some("Log Scanner (5m)"), Some("Reasoning next step"), None);
+        st.record_pulse_subtitle(
+            350,
+            Some("Log Scanner (5m)\nInspect Murmur logs (iteration 2)"),
+            Some("Reasoning next step"),
+            None,
+        );
         assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
 
-        // 4. Next explicit report_status updates it cleanly.
-        st.record_pulse_subtitle(500, Some("Build Task Orbs"), Some("Deployed & verified"), None);
-        assert_eq!(st.hero_subtitle(), Some("Deployed & verified"));
+        st.record_pulse_subtitle(380, Some("Build Task Orbs"), Some("edit_file"), Some("graph.rs"));
+        assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
+
+        // 4. A genuinely NEW user prompt from the user replaces the old turn's report_status!
+        st.record_pulse_subtitle(
+            450,
+            Some("Now add vendor subagents to Traces"),
+            Some("Reasoning next step"),
+            None,
+        );
+        assert_eq!(st.hero_subtitle(), Some("Now add vendor subagents to Traces"));
+
+        // 5. Next report_status for the new turn takes over cleanly.
+        st.record_pulse_subtitle(
+            500,
+            Some("Now add vendor subagents to Traces"),
+            Some("Persisting hook subagent spans"),
+            None,
+        );
+        assert_eq!(st.hero_subtitle(), Some("Persisting hook subagent spans"));
     }
 }

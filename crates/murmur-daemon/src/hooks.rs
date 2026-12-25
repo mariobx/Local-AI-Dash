@@ -240,7 +240,17 @@ fn build_antigravity_subagent_launches(
     now_ms: i64,
 ) -> (Vec<PendingSubagentLaunch>, Vec<SwarmEvent>) {
     let model_name = non_empty_str(payload.get("modelName"));
-    let goal = non_empty_str(payload.get("lastUserInput")).map(|s| truncate_utf8(&s, 180));
+    let goal = non_empty_str(payload.get("lastUserInput"))
+        .filter(|s| {
+            let l = s.trim().to_ascii_lowercase();
+            !(l.starts_with("log scanner (")
+                || l.starts_with("issue fixer (")
+                || l.starts_with("[5-min")
+                || l.starts_with("[20-min")
+                || l.contains("(iteration ")
+                || l.contains("finished with result:"))
+        })
+        .map(|s| truncate_utf8(&s, 180));
     let raw_model = non_empty_str(args.and_then(|a| a.get("Model")))
         .or_else(|| non_empty_str(args.and_then(|a| a.get("model"))))
         .or(model_name);
@@ -911,7 +921,17 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
     let session_id = non_empty_str(payload.get("conversationId"));
     let workspace = extract_workspace_from_payload(payload);
     let orchestrator = compose_orchestrator_id("Antigravity", workspace.as_deref(), None);
-    let goal = non_empty_str(payload.get("lastUserInput")).map(|s| truncate_utf8(&s, 180));
+    let goal = non_empty_str(payload.get("lastUserInput"))
+        .filter(|s| {
+            let l = s.trim().to_ascii_lowercase();
+            !(l.starts_with("log scanner (")
+                || l.starts_with("issue fixer (")
+                || l.starts_with("[5-min")
+                || l.starts_with("[20-min")
+                || l.contains("(iteration ")
+                || l.contains("finished with result:"))
+        })
+        .map(|s| truncate_utf8(&s, 180));
     let model_name = non_empty_str(payload.get("modelName"));
 
     let mut out = Vec::new();
