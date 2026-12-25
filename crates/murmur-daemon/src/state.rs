@@ -13,9 +13,10 @@ use murmur_core::{
     ModelCapabilityPrior, ModelProfileEntry, ModelRegistry, OrchestratorMode,
     OrchestratorModeUpdateRequest, ProfileSetRequest, RemoteNode, RoutingScope,
     ScheduledTaskRecord, StreamEvent, SwarmEvent, SwarmOrchestratorState, SwarmPhase,
-    SwarmRunSummary, SwarmSnapshotResponse, SwarmTokenKind, TaskOrbState, TelemetryCollector,
-    TelemetryStore, WorkspacePolicy, aggregate_coding_evals_with_profiles, compose_orchestrator_id,
-    load_model_profiles, split_orchestrator_id, truncate_utf8,
+    SwarmRunSummary, SwarmSnapshotResponse, SwarmTokenKind, TaskOrbState, TaskTriggerKind,
+    TelemetryCollector, TelemetryStore, WorkspacePolicy, aggregate_coding_evals_with_profiles,
+    compose_orchestrator_id, compute_next_run_ms, load_model_profiles, split_orchestrator_id,
+    truncate_utf8,
 };
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tracing::{info, warn};
@@ -389,7 +390,11 @@ pub(crate) fn is_generic_transport_client(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "" | "orchestrator"
+            | "mcp"
             | "mcp client"
+            | "mcp-client"
+            | "fastmcp"
+            | "python-mcp"
             | "local client"
             | "murmur"
             | "murmur-daemon"
@@ -798,18 +803,20 @@ impl SwarmTracker {
             } => {
                 let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
 
-                // Suppress bare idle "MCP client connected" phantom handshake pulses when a
+                // Suppress bare idle "MCP client connected" phantom handshake pulses whenever
+                // the client name is a generic transport ("mcp", "MCP Client", etc.) OR a
                 // workspace-qualified Core for the same harness is already tracked — so MCP
                 // reconnects never spawn a phantom Core OR overwrite an active Core's status!
                 let (raw_harness, raw_ws) = split_orchestrator_id(orchestrator);
                 if raw_ws.is_none()
                     && detail.as_deref() == Some("MCP client connected")
-                    && self.orchestrators.values().any(|o| {
-                        o.workspace.is_some()
-                            && split_orchestrator_id(&o.name)
-                                .0
-                                .eq_ignore_ascii_case(&raw_harness)
-                    })
+                    && (is_generic_transport_client(&raw_harness)
+                        || self.orchestrators.values().any(|o| {
+                            o.workspace.is_some()
+                                && split_orchestrator_id(&o.name)
+                                    .0
+                                    .eq_ignore_ascii_case(&raw_harness)
+                        }))
                 {
                     return None;
                 }
@@ -1449,13 +1456,26 @@ impl DaemonState {
         let initial_setup_completed = config.ui.setup_completed;
 
         let mut initial_hive = SwarmTracker::default();
+        let mut initial_external_tasks: HashMap<String, ScheduledTaskRecord> = HashMap::new();
+        let boot_now_ms = now_epoch_ms();
         if let Ok(guard) = store.lock()
             && let Ok(persisted_tasks) = guard.list_scheduled_tasks()
         {
-            for task in persisted_tasks {
-                if task.state != TaskOrbState::Killed {
-                    initial_hive.tasks.insert(task.id.clone(), task);
+            for mut task in persisted_tasks {
+                if task.state == TaskOrbState::Killed {
+                    continue;
                 }
+                // Roll recurring cron next_run_at_ms forward past restart downtime.
+                if let Some(ref expr) = task.cron_expr
+                    && task.next_run_at_ms.is_none_or(|n| n <= boot_now_ms)
+                    && let Ok(next_ms) = compute_next_run_ms(expr, boot_now_ms)
+                {
+                    task.next_run_at_ms = Some(next_ms);
+                }
+                if task.is_external {
+                    initial_external_tasks.insert(task.id.clone(), task.clone());
+                }
+                initial_hive.tasks.insert(task.id.clone(), task);
             }
         }
 
@@ -1484,7 +1504,7 @@ impl DaemonState {
             known_parent_convs: Mutex::new(HashMap::new()),
             external_subagents: Mutex::new(HashMap::new()),
             tasks_global_paused: AtomicBool::new(false),
-            external_tasks: Mutex::new(HashMap::new()),
+            external_tasks: Mutex::new(initial_external_tasks),
             next_request_seq: AtomicU64::new(1),
         }
     }
@@ -1619,17 +1639,34 @@ impl DaemonState {
         None
     }
 
-    /// Persists native tasks (`!is_external`) to SQLite or stores external tasks in memory,
-    /// and always broadcasts `SwarmEvent::TaskOrb` so the Swarm visualizer stays in sync.
+    /// Returns `true` for tasks that should survive `murmurd` restarts in SQLite:
+    /// all native tasks plus recurring external cron/interval tasks (never ephemeral `[CMD]` shells).
+    fn should_persist_task(task: &ScheduledTaskRecord) -> bool {
+        !task.is_external
+            || (!task.id.starts_with("ext-cmd-")
+                && !task.ephemeral_oneshot
+                && matches!(
+                    task.trigger_kind,
+                    TaskTriggerKind::Cron | TaskTriggerKind::Daemon
+                ))
+    }
+
+    /// Persists native tasks and recurring external cron/interval tasks to SQLite while keeping
+    /// transient external `[CMD]` / one-shot tasks in memory, and broadcasts `SwarmEvent::TaskOrb`.
     pub fn upsert_scheduled_task(&self, task: &ScheduledTaskRecord, heartbeat: bool) {
-        if !task.is_external {
-            if let Ok(guard) = self.store.lock()
-                && let Err(err) = guard.upsert_scheduled_task(task)
-            {
+        if task.is_external
+            && let Ok(mut ext) = self.external_tasks.lock()
+        {
+            ext.insert(task.id.clone(), task.clone());
+        }
+        if Self::should_persist_task(task)
+            && let Ok(guard) = self.store.lock()
+        {
+            if task.is_external && task.state == TaskOrbState::Killed {
+                let _ = guard.delete_scheduled_task(&task.id);
+            } else if let Err(err) = guard.upsert_scheduled_task(task) {
                 warn!(error = %err, task_id = %task.id, "failed to persist scheduled task");
             }
-        } else if let Ok(mut ext) = self.external_tasks.lock() {
-            ext.insert(task.id.clone(), task.clone());
         }
         self.record_swarm_event(SwarmEvent::TaskOrb {
             ts_ms: now_epoch_ms(),
@@ -3585,5 +3622,116 @@ mod tests {
         );
         assert_eq!(snap.orchestrators[0].name, "Antigravity · FuzzerLLM");
         assert_eq!(snap.runs[0].orchestrator, "Antigravity · FuzzerLLM");
+    }
+
+    #[test]
+    fn bare_generic_mcp_client_connected_pulse_is_suppressed() {
+        let mut tracker = SwarmTracker::default();
+        let t0 = 5_000_000_000_i64;
+        for raw in ["mcp", "MCP Client", "mcp-client", "fastmcp"] {
+            let ev = tracker.apply(
+                &SwarmEvent::OrchestratorPulse {
+                    ts_ms: t0,
+                    orchestrator: raw.to_string(),
+                    goal: None,
+                    status: "idle".to_string(),
+                    active_task: None,
+                    detail: Some("MCP client connected".to_string()),
+                    session_id: None,
+                },
+                t0,
+            );
+            assert!(ev.is_none(), "bare MCP handshake for '{raw}' must be suppressed");
+        }
+        assert!(tracker.snapshot(t0 + 100).orchestrators.is_empty());
+    }
+
+    #[test]
+    fn external_recurring_cron_persists_across_daemon_restart_while_ephemeral_cmd_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("murmur_restart_test.sqlite3");
+
+        let mut cfg = AppConfig::default();
+        cfg.storage.db_path = db_path.clone();
+
+        // Boot 1: register an external recurring cron + an ephemeral [CMD] task.
+        {
+            let store = TelemetryStore::open(&db_path).unwrap();
+            let state = DaemonState::new(cfg.clone(), store, TelemetryCollector::new());
+            let now = now_epoch_ms();
+            let cron = ScheduledTaskRecord {
+                id: "ext-sched-log-scan".to_string(),
+                name: "Log Scanner (5m)".to_string(),
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                workspace: Some("/home/mario/Work/Local-AI-Dash".to_string()),
+                parent_request_id: None,
+                trigger_kind: TaskTriggerKind::Cron,
+                action_kind: murmur_core::TaskActionKind::External,
+                state: TaskOrbState::Armed,
+                is_external: true,
+                ephemeral_oneshot: false,
+                cron_expr: Some("*/5 * * * *".to_string()),
+                check_cmd: None,
+                check_match_pattern: None,
+                command: None,
+                prompt: Some("Log Scanner (5m)".to_string()),
+                model: None,
+                target_file: None,
+                timeout_secs: 60,
+                next_run_at_ms: Some(now - 60_000), // simulate missed tick during restart
+                last_run_at_ms: None,
+                run_count: 3,
+                last_ok: Some(true),
+                last_output: String::new(),
+                created_at_ms: now - 300_000,
+                updated_at_ms: now,
+            };
+            let cmd = ScheduledTaskRecord {
+                id: "ext-cmd-build-1".to_string(),
+                name: "cargo build".to_string(),
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                workspace: Some("/home/mario/Work/Local-AI-Dash".to_string()),
+                parent_request_id: None,
+                trigger_kind: TaskTriggerKind::OneShot,
+                action_kind: murmur_core::TaskActionKind::External,
+                state: TaskOrbState::Running,
+                is_external: true,
+                ephemeral_oneshot: true,
+                cron_expr: None,
+                check_cmd: None,
+                check_match_pattern: None,
+                command: Some("cargo build".to_string()),
+                prompt: None,
+                model: None,
+                target_file: None,
+                timeout_secs: 10,
+                next_run_at_ms: None,
+                last_run_at_ms: Some(now),
+                run_count: 1,
+                last_ok: None,
+                last_output: "background".to_string(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            state.upsert_scheduled_task(&cron, true);
+            state.upsert_scheduled_task(&cmd, true);
+        }
+
+        // Boot 2: daemon restarts against the same SQLite DB.
+        let store2 = TelemetryStore::open(&db_path).unwrap();
+        let state2 = DaemonState::new(cfg, store2, TelemetryCollector::new());
+        let restored = state2
+            .get_task("ext-sched-log-scan")
+            .expect("external recurring cron must survive murmurd restart");
+        assert!(restored.is_external);
+        assert_eq!(restored.state, TaskOrbState::Armed);
+        assert!(
+            restored.next_run_at_ms.is_some_and(|n| n > now_epoch_ms() - 5_000),
+            "restarted cron next_run_at_ms must roll forward past downtime"
+        );
+        assert!(
+            state2.get_task("ext-cmd-build-1").is_none(),
+            "ephemeral shell [CMD] tasks must NOT resurrect after restart"
+        );
     }
 }

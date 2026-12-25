@@ -2359,17 +2359,24 @@ fn capture_antigravity_external_task_orb(
         {
             let task_id_arg = non_empty_str(args.and_then(|a| a.get("TaskId")));
             let all = state.list_all_tasks();
-            let matched = all.into_iter().find(|t| {
-                if !t.is_external || t.state == TaskOrbState::Killed {
-                    return false;
-                }
-                if let Some(ref tid) = task_id_arg
-                    && (t.id == *tid || t.id.ends_with(tid))
-                {
-                    return true;
-                }
-                t.orchestrator.eq_ignore_ascii_case(orchestrator)
-                    && matches!(t.state, TaskOrbState::Running | TaskOrbState::Armed)
+            let exact_match = task_id_arg.as_ref().and_then(|tid| {
+                all.iter()
+                    .find(|t| {
+                        t.is_external
+                            && t.state != TaskOrbState::Killed
+                            && (t.id == *tid || t.id.ends_with(tid))
+                    })
+                    .cloned()
+            });
+            // Never kill an unrelated Armed recurring cron when killing a background shell task
+            // whose TaskId does not match any `ext-sched-*` ID.
+            let matched = exact_match.or_else(|| {
+                all.into_iter().find(|t| {
+                    t.is_external
+                        && t.id.starts_with("ext-cmd-")
+                        && t.state == TaskOrbState::Running
+                        && t.orchestrator.eq_ignore_ascii_case(orchestrator)
+                })
             });
             if let Some(mut task) = matched {
                 task.state = TaskOrbState::Killed;
@@ -3150,6 +3157,56 @@ mod tests {
         assert!(
             state.get_task("ext-cmd-cmd-murmur-1").is_none(),
             "murmur run already emits real Swarm Endpoint Pods and must not create duplicate [CMD] cards"
+        );
+    }
+
+    #[tokio::test]
+    async fn manage_task_kill_for_shell_task_id_does_not_kill_unrelated_armed_cron() {
+        let state = test_state();
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "sched-keep-1",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": {
+                    "id": "sched-cron-keep",
+                    "name": "schedule",
+                    "args": {
+                        "CronExpression": "*/5 * * * *",
+                        "Prompt": "Log Scanner (5m)"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(
+            state.get_task("ext-sched-sched-cron-keep").unwrap().state,
+            murmur_core::TaskOrbState::Armed
+        );
+
+        // Killing an unrelated shell background task ID must NOT touch the Armed cron!
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "sched-keep-1",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": {
+                    "id": "kill-shell-1",
+                    "name": "manage_task",
+                    "args": {
+                        "Action": "kill",
+                        "TaskId": "conv/task-9999"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(
+            state.get_task("ext-sched-sched-cron-keep").unwrap().state,
+            murmur_core::TaskOrbState::Armed,
+            "killing a background shell command must never kill an Armed recurring cron"
         );
     }
 }
