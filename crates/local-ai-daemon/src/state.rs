@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,9 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const ROLLUP_INTERVAL_TICKS: u64 = 60;
 const PRUNE_INTERVAL_TICKS: u64 = 3600;
 const TPS_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+const TPS_SLIDING_WINDOW: Duration = Duration::from_secs(2);
+const TPS_MIN_SPAN_SECS: f64 = 0.04;
+const TPS_MAX_WINDOW_SAMPLES: usize = 1024;
 const HIVE_MAX_RUNS: usize = 64;
 const HIVE_TERMINAL_TTL_MS: i64 = 120_000;
 const HIVE_PREVIEW_TAIL_BYTES: usize = 6000;
@@ -45,25 +48,56 @@ pub struct RuntimeMetrics {
     pub model_prefill_tps: HashMap<String, f64>,
     last_token_ts: Option<Instant>,
     model_last_token_ts: HashMap<String, Instant>,
+    model_token_windows: HashMap<String, VecDeque<Instant>>,
     req_last_token_ts: HashMap<String, Instant>,
+    req_token_windows: HashMap<String, VecDeque<Instant>>,
     req_decode_tps: HashMap<String, f64>,
     req_models: HashMap<String, (BackendKind, String)>,
+}
+
+/// Computes an unbiased sliding-window token rate (`(count - 1) / span`) over the last 2s.
+/// Unlike `EMA(1 / dt)`, this is immune to Jensen's inequality spikes when TCP coalesces
+/// multiple SSE chunks into the same read buffer.
+fn push_sliding_window_tps(window: &mut VecDeque<Instant>, now: Instant) -> Option<f64> {
+    if let Some(&last) = window.back()
+        && now.duration_since(last) >= Duration::from_secs(5)
+    {
+        window.clear();
+    }
+    window.push_back(now);
+    while window.len() > TPS_MAX_WINDOW_SAMPLES {
+        window.pop_front();
+    }
+    while window.len() > 2 {
+        let Some(&oldest) = window.front() else {
+            break;
+        };
+        if now.duration_since(oldest) > TPS_SLIDING_WINDOW {
+            window.pop_front();
+        } else {
+            break;
+        }
+    }
+    if window.len() < 2 {
+        return None;
+    }
+    let oldest = *window.front()?;
+    let span = now.duration_since(oldest).as_secs_f64();
+    if span < TPS_MIN_SPAN_SECS {
+        return None;
+    }
+    let tps = ((window.len() - 1) as f64 / span).min(500.0);
+    Some(tps)
 }
 
 impl RuntimeMetrics {
     pub fn record_token(&mut self, backend: BackendKind, model: &str, now: Instant) -> f64 {
         let key = format!("{backend}:{model}");
-        let model_tps = if let Some(prev) = self.model_last_token_ts.insert(key.clone(), now) {
-            let dt = now.duration_since(prev).as_secs_f64();
-            if dt > 0.001 && dt < 5.0 {
-                let inst_tps = (1.0 / dt).min(500.0);
-                let prev_ema = self.model_decode_tps.get(&key).copied().unwrap_or(inst_tps);
-                let ema = prev_ema * 0.75 + inst_tps * 0.25;
-                self.model_decode_tps.insert(key, ema);
-                ema
-            } else {
-                self.model_decode_tps.get(&key).copied().unwrap_or(0.0)
-            }
+        self.model_last_token_ts.insert(key.clone(), now);
+        let window = self.model_token_windows.entry(key.clone()).or_default();
+        let model_tps = if let Some(tps) = push_sliding_window_tps(window, now) {
+            self.model_decode_tps.insert(key, tps);
+            tps
         } else {
             self.model_decode_tps.get(&key).copied().unwrap_or(0.0)
         };
@@ -80,9 +114,8 @@ impl RuntimeMetrics {
         model_tps
     }
 
-    /// Records a token for a specific concurrent request so parallel calls to the same
-    /// model (e.g. multiple COI workers on `ornith`) compute honest per-stream tok/s
-    /// instead of artificially inflating `1 / dt` across interleaved tokens.
+    /// Records a token for a specific concurrent request using a 2-second sliding window
+    /// so parallel calls and TCP-coalesced SSE bursts compute honest per-stream tok/s.
     pub fn record_request_token(
         &mut self,
         backend: BackendKind,
@@ -93,18 +126,15 @@ impl RuntimeMetrics {
         self.req_models
             .entry(request_id.to_string())
             .or_insert_with(|| (backend, model.to_string()));
+        self.req_last_token_ts.insert(request_id.to_string(), now);
 
-        let req_tps = if let Some(prev) = self.req_last_token_ts.insert(request_id.to_string(), now) {
-            let dt = now.duration_since(prev).as_secs_f64();
-            if dt > 0.001 && dt < 5.0 {
-                let inst_tps = (1.0 / dt).min(500.0);
-                let prev_ema = self.req_decode_tps.get(request_id).copied().unwrap_or(inst_tps);
-                let ema = prev_ema * 0.75 + inst_tps * 0.25;
-                self.req_decode_tps.insert(request_id.to_string(), ema);
-                ema
-            } else {
-                self.req_decode_tps.get(request_id).copied().unwrap_or(0.0)
-            }
+        let window = self
+            .req_token_windows
+            .entry(request_id.to_string())
+            .or_default();
+        let req_tps = if let Some(tps) = push_sliding_window_tps(window, now) {
+            self.req_decode_tps.insert(request_id.to_string(), tps);
+            tps
         } else {
             self.req_decode_tps.get(request_id).copied().unwrap_or(0.0)
         };
@@ -113,7 +143,7 @@ impl RuntimeMetrics {
         let model_key = format!("{backend}:{model}");
         self.model_last_token_ts.insert(model_key.clone(), now);
 
-        // Aggregate active per-request EMAs for the model & global decode_tps readouts.
+        // Aggregate active per-request sliding-window rates for the model & global decode_tps readouts.
         let model_sum: f64 = self
             .req_models
             .iter()
@@ -151,6 +181,7 @@ impl RuntimeMetrics {
 
     pub fn finish_request(&mut self, request_id: &str) {
         self.req_last_token_ts.remove(request_id);
+        self.req_token_windows.remove(request_id);
         self.req_decode_tps.remove(request_id);
         self.req_models.remove(request_id);
     }
@@ -184,6 +215,7 @@ impl RuntimeMetrics {
             .collect();
         for k in expired {
             self.model_last_token_ts.remove(&k);
+            self.model_token_windows.remove(&k);
             self.model_decode_tps.remove(&k);
             self.model_prefill_tps.remove(&k);
         }
@@ -191,6 +223,8 @@ impl RuntimeMetrics {
         self.model_decode_tps
             .retain(|k, _| active_keys.contains(k) || self.model_last_token_ts.contains_key(k));
         self.model_prefill_tps
+            .retain(|k, _| active_keys.contains(k) || self.model_last_token_ts.contains_key(k));
+        self.model_token_windows
             .retain(|k, _| active_keys.contains(k) || self.model_last_token_ts.contains_key(k));
     }
 }
@@ -1227,8 +1261,43 @@ mod tests {
         rt.finish_request("ornith#1");
         rt.finish_request("ornith#2");
         assert!(rt.req_last_token_ts.is_empty());
+        assert!(rt.req_token_windows.is_empty());
         assert!(rt.req_decode_tps.is_empty());
         assert!(rt.req_models.is_empty());
+    }
+
+    #[test]
+    fn tcp_coalesced_sse_bursts_report_honest_decode_tps() {
+        let mut rt = RuntimeMetrics::default();
+        let t0 = Instant::now();
+        let model = "Ornith-1.5-35B-A3B/UD-Q4_K_XL";
+
+        // Simulate TCP-coalesced SSE chunks: 4 tokens arriving 1ms apart every 80ms
+        // (= 50.0 tok/s true sustained rate). Previously EMA(1/dt) inflated this >200 tok/s.
+        let mut last_tps = 0.0;
+        for burst in 0..25u64 {
+            let burst_start = t0 + Duration::from_millis(burst * 80);
+            for offset in 0..4u64 {
+                last_tps = rt.record_request_token(
+                    BackendKind::Unsloth,
+                    model,
+                    "burst-req",
+                    burst_start + Duration::from_millis(offset),
+                );
+            }
+        }
+        assert!(
+            (45.0..=56.0).contains(&last_tps),
+            "expected honest ~50 tok/s despite TCP burst coalescing, got {last_tps}"
+        );
+        assert!(
+            (45.0..=56.0).contains(&rt.decode_tps),
+            "expected aggregate decode_tps ~50 tok/s, got {}",
+            rt.decode_tps
+        );
+
+        rt.finish_request("burst-req");
+        assert!(rt.req_token_windows.is_empty());
     }
 
     #[test]
@@ -1241,6 +1310,8 @@ mod tests {
         rt.model_decode_tps.insert(key.clone(), 203.7);
         rt.model_prefill_tps.insert(key.clone(), 854.2);
         rt.model_last_token_ts.insert(key.clone(), t0);
+        rt.model_token_windows
+            .insert(key.clone(), VecDeque::from([t0]));
         rt.decode_tps = 203.7;
         rt.prefill_tps = 854.2;
         rt.last_token_ts = Some(t0);
@@ -1250,6 +1321,7 @@ mod tests {
         assert_eq!(rt.decode_tps, 203.7);
         assert_eq!(rt.prefill_tps, 854.2);
         assert_eq!(rt.model_decode_tps.get(&key).copied(), Some(203.7));
+        assert!(rt.model_token_windows.contains_key(&key));
 
         // After idle timeout with 0 active requests: global & per-model readouts clear to 0 / empty.
         rt.decay_if_idle(t0 + Duration::from_secs(5));
@@ -1258,6 +1330,7 @@ mod tests {
         assert!(!rt.model_decode_tps.contains_key(&key));
         assert!(!rt.model_prefill_tps.contains_key(&key));
         assert!(!rt.model_last_token_ts.contains_key(&key));
+        assert!(!rt.model_token_windows.contains_key(&key));
     }
 
     #[test]
