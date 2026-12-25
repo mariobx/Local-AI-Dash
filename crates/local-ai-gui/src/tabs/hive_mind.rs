@@ -56,8 +56,8 @@ const SPARK_FADE_SECS: f32 = 2.0;
 
 const REPLAY_WINDOWS_SECS: [i64; 3] = [3_600, 21_600, 86_400];
 const REPLAY_WINDOW_LABELS: [&str; 3] = ["1H", "6H", "24H"];
-const REPLAY_SPEEDS: [f32; 3] = [10.0, 30.0, 60.0];
-const REPLAY_SPEED_LABELS: [&str; 3] = ["10×", "30×", "60×"];
+const REPLAY_SPEEDS: [f32; 4] = [10.0, 30.0, 60.0, 120.0];
+const REPLAY_SPEED_LABELS: [&str; 4] = ["10×", "30×", "60×", "120×"];
 const REPLAY_IDLE_GAP_THRESHOLD_MS: i64 = 2_500;
 const REPLAY_COMPRESSED_GAP_S: f32 = 0.5;
 
@@ -529,12 +529,19 @@ struct ReplayTimeSegment {
     wall_end_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReplayTick {
+    pos_frac: f32,
+    intensity: f32,
+    is_error: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ReplaySchedule {
     items: Vec<ReplayScheduleItem>,
     segments: Vec<ReplayTimeSegment>,
-    /// `(normalized_pos 0..1, is_error)` burst ticks along the Replay scrubber track.
-    density_ticks: Vec<(f32, bool)>,
+    /// Burst/error ticks (bucketed to <=96 histogram bars for large overnight runs).
+    density_ticks: Vec<ReplayTick>,
     total_compressed_s: f32,
 }
 
@@ -624,10 +631,40 @@ impl ReplaySchedule {
         }
 
         let total = max_comp.max(1.0);
-        let density_ticks: Vec<(f32, bool)> = items
-            .iter()
-            .map(|it| ((it.comp_start_s / total).clamp(0.0, 1.0), !it.span.status_ok))
-            .collect();
+        const MAX_HISTOGRAM_BUCKETS: usize = 96;
+        let density_ticks: Vec<ReplayTick> = if items.len() <= 64 {
+            items
+                .iter()
+                .map(|it| ReplayTick {
+                    pos_frac: (it.comp_start_s / total).clamp(0.0, 1.0),
+                    intensity: if it.span.status_ok { 0.70 } else { 1.0 },
+                    is_error: !it.span.status_ok,
+                })
+                .collect()
+        } else {
+            let mut counts = [0u32; MAX_HISTOGRAM_BUCKETS];
+            let mut errs = [false; MAX_HISTOGRAM_BUCKETS];
+            for it in &items {
+                let f = (it.comp_start_s / total).clamp(0.0, 0.9999);
+                let b = ((f * MAX_HISTOGRAM_BUCKETS as f32) as usize).min(MAX_HISTOGRAM_BUCKETS - 1);
+                counts[b] = counts[b].saturating_add(1);
+                if !it.span.status_ok {
+                    errs[b] = true;
+                }
+            }
+            let max_c = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+            let mut out = Vec::with_capacity(MAX_HISTOGRAM_BUCKETS);
+            for b in 0..MAX_HISTOGRAM_BUCKETS {
+                if counts[b] > 0 {
+                    out.push(ReplayTick {
+                        pos_frac: (b as f32 + 0.5) / MAX_HISTOGRAM_BUCKETS as f32,
+                        intensity: (counts[b] as f32 / max_c).clamp(0.25, 1.0),
+                        is_error: errs[b],
+                    });
+                }
+            }
+            out
+        };
 
         Self {
             items,
@@ -7818,19 +7855,22 @@ fn draw_replay_scrubber_bar(
                     let rail = Rect::from_min_size(vec2(tr.min.x, cy - 2.0), vec2(tr.width(), 4.0));
                     p.fill(rail, Corner::Capsule, Color::white(0.12));
 
-                    // Vertical ticks showing historical bursts (coral-red for errors, teal/silver for OK)
-                    for &(tf, is_err) in &ticks {
-                        let tx = tr.min.x + tf * tr.width();
-                        let tick_r = Rect::from_center_size(
-                            vec2(tx, cy),
-                            if is_err { vec2(2.2, 14.0) } else { vec2(1.8, 11.0) },
-                        );
-                        let col = if is_err {
-                            DOT_BAD.alpha(if tf <= cur_frac { 0.96 } else { 0.72 })
-                        } else if tf <= cur_frac {
-                            SEMANTIC_TEAL.alpha(0.90)
+                    // Vertical burst density histogram ticks (coral-red for errors, teal/silver for OK)
+                    for tick in &ticks {
+                        let tx = tr.min.x + tick.pos_frac * tr.width();
+                        let h = if tick.is_error {
+                            (10.0 + tick.intensity * 6.0).clamp(11.0, 16.0)
                         } else {
-                            Color::white(0.32)
+                            (5.5 + tick.intensity * 8.5).clamp(6.0, 14.0)
+                        };
+                        let w = if tick.is_error { 2.2 } else { 1.8 };
+                        let tick_r = Rect::from_center_size(vec2(tx, cy), vec2(w, h));
+                        let col = if tick.is_error {
+                            DOT_BAD.alpha(if tick.pos_frac <= cur_frac { 0.96 } else { 0.74 })
+                        } else if tick.pos_frac <= cur_frac {
+                            SEMANTIC_TEAL.alpha(0.55 + tick.intensity * 0.40)
+                        } else {
+                            Color::white(0.22 + tick.intensity * 0.24)
                         };
                         p.fill(tick_r, Corner::Capsule, col);
                     }
@@ -12057,12 +12097,32 @@ mod tests {
         };
         let sched = ReplaySchedule::build(&[ok_span, err_span]);
         assert_eq!(sched.density_ticks.len(), 2);
-        assert!(!sched.density_ticks[0].1, "first span should be OK tick");
-        assert!(sched.density_ticks[1].1, "second span should be flagged error tick");
+        assert!(!sched.density_ticks[0].is_error, "first span should be OK tick");
+        assert!(sched.density_ticks[1].is_error, "second span should be flagged error tick");
 
         let near_start = sched.nearest_item_at(sched.items[0].comp_start_s + 0.1).unwrap();
         assert_eq!(near_start.span.span_id, "s-ok");
         let near_err = sched.nearest_item_at(sched.items[1].comp_start_s + 0.1).unwrap();
         assert_eq!(near_err.span.span_id, "s-err");
+
+        // Large overnight runs (>64 spans) downsample into <=96 histogram buckets preserving errors.
+        let mut many = Vec::new();
+        for i in 0..300i64 {
+            many.push(LlmSpanSummary {
+                span_id: format!("bulk-{i}"),
+                trace_id: format!("tr-{i}"),
+                started_at_ms: 1_700_000_000_000 + i * 5000,
+                ended_at_ms: 1_700_000_000_000 + i * 5000 + 800,
+                latency_ms: 800.0,
+                node: "local".to_string(),
+                model: "Ornith".to_string(),
+                status_ok: i != 150,
+                status_code: Some(if i == 150 { 502 } else { 200 }),
+                ..Default::default()
+            });
+        }
+        let big = ReplaySchedule::build(&many);
+        assert!(big.density_ticks.len() <= 96 && big.density_ticks.len() >= 10);
+        assert!(big.density_ticks.iter().any(|t| t.is_error));
     }
 }

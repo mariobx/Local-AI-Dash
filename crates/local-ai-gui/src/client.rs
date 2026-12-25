@@ -1335,21 +1335,57 @@ async fn fetch_replay_traces_task(
     }
     wake_ui(&ctx.waker);
 
-    let url = build_query_url(
-        &format!("{base_url}/api/v1/traces"),
-        &[
-            ("since_ms", since_ms.to_string()),
-            ("limit", "250".to_string()),
-        ],
-    );
-    let fetched = match ctx.http.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            resp.json::<TracesListResponse>().await.ok().map(|mut list| {
-                list.spans.sort_by_key(|s| s.started_at_ms);
-                list.spans
-            })
+    const PAGE_LIMIT: usize = 250;
+    const MAX_REPLAY_SPANS: usize = 1_500;
+    const MAX_PAGES: usize = MAX_REPLAY_SPANS / PAGE_LIMIT;
+
+    let mut all_spans: Vec<LlmSpanSummary> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut succeeded_first = false;
+
+    for page in 0..MAX_PAGES {
+        if ctx.primary_epoch.load(Ordering::Acquire) != epoch
+            || ctx.replay_req_seq.load(Ordering::Acquire) != req_seq
+        {
+            return;
         }
-        _ => None,
+        let mut params = vec![
+            ("since_ms", since_ms.to_string()),
+            ("limit", PAGE_LIMIT.to_string()),
+        ];
+        if page > 0 {
+            params.push(("offset", (page * PAGE_LIMIT).to_string()));
+        }
+        let url = build_query_url(&format!("{base_url}/api/v1/traces"), &params);
+        let page_resp = match ctx.http.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => resp.json::<TracesListResponse>().await.ok(),
+            _ => None,
+        };
+        let Some(list) = page_resp else {
+            break;
+        };
+        if page == 0 {
+            succeeded_first = true;
+        }
+        let batch_len = list.spans.len();
+        for sp in list.spans {
+            if seen_ids.insert(sp.span_id.clone()) {
+                all_spans.push(sp);
+            }
+        }
+        if batch_len < PAGE_LIMIT
+            || all_spans.len() >= list.total
+            || all_spans.len() >= MAX_REPLAY_SPANS
+        {
+            break;
+        }
+    }
+
+    let fetched = if succeeded_first {
+        all_spans.sort_by_key(|s| s.started_at_ms);
+        Some(all_spans)
+    } else {
+        None
     };
 
     if ctx.primary_epoch.load(Ordering::Acquire) != epoch
