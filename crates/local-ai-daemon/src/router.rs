@@ -495,6 +495,86 @@ impl HiveHeaders {
     }
 }
 
+/// Incremental streaming splitter for inline `<think>...</think>` tags inside `delta.content`.
+/// Handles tags arbitrarily split across SSE chunk boundaries (e.g. `"<thi"` + `"nk>"`) so
+/// reasoning models emit live `HiveTokenKind::Thinking` -> `HiveTokenKind::Output` transitions.
+#[derive(Debug, Default)]
+struct InlineThinkSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl InlineThinkSplitter {
+    const OPEN_TAG: &'static str = "<think>";
+    const CLOSE_TAG: &'static str = "</think>";
+
+    fn push(&mut self, chunk: &str) -> Vec<(HiveTokenKind, String)> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.pending.push_str(chunk);
+        let mut out = Vec::new();
+
+        loop {
+            let needle = if self.in_think {
+                Self::CLOSE_TAG
+            } else {
+                Self::OPEN_TAG
+            };
+            let lower = self.pending.to_ascii_lowercase();
+            if let Some(idx) = lower.find(needle) {
+                if idx > 0 {
+                    let before = self.pending[..idx].to_string();
+                    let kind = if self.in_think {
+                        HiveTokenKind::Thinking
+                    } else {
+                        HiveTokenKind::Output
+                    };
+                    out.push((kind, before));
+                }
+                self.pending.drain(..idx + needle.len());
+                self.in_think = !self.in_think;
+                continue;
+            }
+
+            let max_prefix = (needle.len() - 1).min(lower.len());
+            let mut hold = 0usize;
+            for len in (1..=max_prefix).rev() {
+                let start = lower.len() - len;
+                if self.pending.is_char_boundary(start) && lower.ends_with(&needle[..len]) {
+                    hold = len;
+                    break;
+                }
+            }
+            let emit_len = self.pending.len() - hold;
+            if emit_len > 0 {
+                let emitted = self.pending[..emit_len].to_string();
+                self.pending.drain(..emit_len);
+                let kind = if self.in_think {
+                    HiveTokenKind::Thinking
+                } else {
+                    HiveTokenKind::Output
+                };
+                out.push((kind, emitted));
+            }
+            break;
+        }
+        out
+    }
+
+    fn flush(&mut self) -> Option<(HiveTokenKind, String)> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let kind = if self.in_think {
+            HiveTokenKind::Thinking
+        } else {
+            HiveTokenKind::Output
+        };
+        Some((kind, std::mem::take(&mut self.pending)))
+    }
+}
+
 /// RAII guard guaranteeing `HiveEvent::Complete` is always emitted once per dispatched
 /// LLM request (whether on normal EOF, non-2xx error, connection error, or client drop).
 pub(crate) struct HiveRunGuard {
@@ -507,13 +587,17 @@ pub(crate) struct HiveRunGuard {
     started: Instant,
     first_token: Option<Instant>,
     token_chunks: u64,
+    output_bytes: u64,
     last_decode_tps: f64,
+    timings_decode_tps: Option<f64>,
     prompt_tokens: u64,
     completion_tokens: u64,
     reasoning_tokens: u64,
     reasoning_chars: u64,
     status_code: u16,
     error: Option<String>,
+    think_splitter: InlineThinkSplitter,
+    saw_explicit_reasoning: bool,
     emitted: bool,
 }
 
@@ -537,13 +621,17 @@ impl HiveRunGuard {
             started,
             first_token: None,
             token_chunks: 0,
+            output_bytes: 0,
             last_decode_tps: 0.0,
+            timings_decode_tps: None,
             prompt_tokens: 0,
             completion_tokens: 0,
             reasoning_tokens: 0,
             reasoning_chars: 0,
             status_code: 0,
             error: None,
+            think_splitter: InlineThinkSplitter::default(),
+            saw_explicit_reasoning: false,
             emitted: false,
         }
     }
@@ -617,11 +705,12 @@ impl HiveRunGuard {
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v > 0.0)
         {
+            self.timings_decode_tps = Some(tps);
             self.last_decode_tps = tps;
         }
     }
 
-    pub(crate) fn record_token(&mut self, token_kind: HiveTokenKind, text: &str, decode_tps: f64) {
+    fn emit_token_segment(&mut self, token_kind: HiveTokenKind, text: &str, decode_tps: f64) {
         if text.is_empty() {
             return;
         }
@@ -629,6 +718,7 @@ impl HiveRunGuard {
             self.first_token = Some(Instant::now());
         }
         self.token_chunks = self.token_chunks.saturating_add(1);
+        self.output_bytes = self.output_bytes.saturating_add(text.len() as u64);
         if token_kind == HiveTokenKind::Thinking {
             self.reasoning_chars = self
                 .reasoning_chars
@@ -649,9 +739,40 @@ impl HiveRunGuard {
         });
     }
 
+    pub(crate) fn record_token(&mut self, token_kind: HiveTokenKind, text: &str, decode_tps: f64) {
+        if text.is_empty() {
+            return;
+        }
+        match token_kind {
+            HiveTokenKind::Thinking => {
+                self.saw_explicit_reasoning = true;
+                self.emit_token_segment(HiveTokenKind::Thinking, text, decode_tps);
+            }
+            HiveTokenKind::Output if !self.saw_explicit_reasoning => {
+                let segments = self.think_splitter.push(text);
+                for (kind, seg) in segments {
+                    self.emit_token_segment(kind, &seg, decode_tps);
+                }
+            }
+            HiveTokenKind::Output => {
+                self.emit_token_segment(HiveTokenKind::Output, text, decode_tps);
+            }
+            HiveTokenKind::ToolCall => {
+                if let Some((kind, seg)) = self.think_splitter.flush() {
+                    self.emit_token_segment(kind, &seg, decode_tps);
+                }
+                self.emit_token_segment(HiveTokenKind::ToolCall, text, decode_tps);
+            }
+        }
+    }
+
     pub(crate) fn finish(&mut self) {
         if self.emitted {
             return;
+        }
+        if let Some((kind, seg)) = self.think_splitter.flush() {
+            let tps = self.last_decode_tps;
+            self.emit_token_segment(kind, &seg, tps);
         }
         self.emitted = true;
 
@@ -667,6 +788,10 @@ impl HiveRunGuard {
 
         let completion_tokens = if self.completion_tokens > 0 {
             self.completion_tokens
+        } else if self.output_bytes > 0 {
+            ((self.output_bytes as f64) / 3.6)
+                .round()
+                .max(self.token_chunks as f64) as u64
         } else {
             self.token_chunks
         };
@@ -682,18 +807,22 @@ impl HiveRunGuard {
         } else {
             0
         };
-        let decode_tps = if self.last_decode_tps.is_finite() && self.last_decode_tps > 0.0 {
+        let decode_secs = match self.first_token {
+            Some(ft) => ft.elapsed().as_secs_f64(),
+            None => self.started.elapsed().as_secs_f64(),
+        };
+        // Prefer authoritative backend timings, then exact usage.completion_tokens / decode_secs
+        // (matching SQLite traces), then the live sliding-window estimate.
+        let decode_tps = if let Some(tps) = self.timings_decode_tps {
+            tps
+        } else if self.completion_tokens > 0 && decode_secs > 0.02 {
+            ((self.completion_tokens as f64) / decode_secs).min(2000.0)
+        } else if self.last_decode_tps.is_finite() && self.last_decode_tps > 0.0 {
             self.last_decode_tps
+        } else if completion_tokens > 0 && decode_secs > 0.005 {
+            ((completion_tokens as f64) / decode_secs).min(2000.0)
         } else {
-            let decode_secs = match self.first_token {
-                Some(ft) => ft.elapsed().as_secs_f64(),
-                None => self.started.elapsed().as_secs_f64(),
-            };
-            if completion_tokens > 0 && decode_secs > 0.005 {
-                ((completion_tokens as f64) / decode_secs).min(2000.0)
-            } else {
-                0.0
-            }
+            0.0
         };
 
         let ok = self.error.is_none() && (200..400).contains(&self.status_code);
@@ -1923,5 +2052,36 @@ mod tests {
             HeaderValue::from_static("CustomBoss"),
         );
         assert_eq!(infer_orchestrator(&hdrs, None), "CustomBoss");
+    }
+
+    #[test]
+    fn inline_think_splitter_handles_split_tags_utf8_and_plain_text() {
+        let mut s = InlineThinkSplitter::default();
+        let mut all = Vec::new();
+        for chunk in [
+            "pre ",
+            "<thi",
+            "nk>plan ✨",
+            " step 2</th",
+            "ink>final ",
+            "answer<th",
+        ] {
+            all.extend(s.push(chunk));
+        }
+        if let Some(tail) = s.flush() {
+            all.push(tail);
+        }
+
+        let mut think = String::new();
+        let mut out = String::new();
+        for (kind, text) in all {
+            match kind {
+                HiveTokenKind::Thinking => think.push_str(&text),
+                HiveTokenKind::Output => out.push_str(&text),
+                HiveTokenKind::ToolCall => panic!("unexpected tool call"),
+            }
+        }
+        assert_eq!(think, "plan ✨ step 2");
+        assert_eq!(out, "pre final answer<th");
     }
 }

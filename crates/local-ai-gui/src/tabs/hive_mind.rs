@@ -250,6 +250,8 @@ struct HiveRun {
     completion_tokens: u64,
     reasoning_tokens: u64,
     streamed_chunks: u64,
+    streamed_bytes_acc: f64,
+    reasoning_bytes_acc: f64,
     status_code: u16,
     error: Option<String>,
     trace_id: Option<String>,
@@ -263,10 +265,10 @@ struct HiveRun {
 
 impl HiveRun {
     fn effective_completion_tokens(&self) -> u64 {
-        if self.completion_tokens > 0 {
+        if self.phase.is_terminal() && self.completion_tokens > 0 {
             self.completion_tokens
         } else {
-            self.streamed_chunks
+            self.completion_tokens.max(self.streamed_chunks)
         }
     }
 
@@ -1220,6 +1222,8 @@ impl HiveGraph {
                     completion_tokens: 0,
                     reasoning_tokens: 0,
                     streamed_chunks: 0,
+                    streamed_bytes_acc: 0.0,
+                    reasoning_bytes_acc: 0.0,
                     status_code: 0,
                     error: None,
                     trace_id: trace_id.clone(),
@@ -1425,14 +1429,16 @@ impl HiveGraph {
                     if *decode_tps > 0.0 {
                         run.decode_tps = *decode_tps;
                     }
-                    let chunk_est = (text.chars().count().div_ceil(4)).max(1) as u64;
-                    run.streamed_chunks = run.streamed_chunks.saturating_add(chunk_est);
+                    run.streamed_bytes_acc += text.len() as f64;
+                    run.streamed_chunks = (run.streamed_bytes_acc / 3.6).round().max(1.0) as u64;
 
                     match token_kind {
                         HiveTokenKind::Thinking => {
                             run.phase = HivePhase::Thinking;
                             append_bounded_tail(&mut run.thinking_buf, text, MAX_STREAM_BUF_BYTES);
-                            run.reasoning_tokens = run.reasoning_tokens.saturating_add(chunk_est);
+                            run.reasoning_bytes_acc += text.len() as f64;
+                            run.reasoning_tokens =
+                                (run.reasoning_bytes_acc / 3.6).round().max(1.0) as u64;
                         }
                         HiveTokenKind::Output => {
                             run.phase = HivePhase::Streaming;
@@ -1587,6 +1593,11 @@ impl HiveGraph {
                 run.prompt_tokens = s.prompt_tokens;
                 run.completion_tokens = s.completion_tokens;
                 run.reasoning_tokens = s.reasoning_tokens;
+                if !s.phase.is_terminal() && s.completion_tokens > 0 {
+                    run.streamed_chunks = s.completion_tokens;
+                    run.streamed_bytes_acc = (s.completion_tokens as f64) * 3.6;
+                    run.reasoning_bytes_acc = (s.reasoning_tokens as f64) * 3.6;
+                }
                 run.status_code = s.status_code;
                 run.error = s.error.clone();
             }
@@ -5102,14 +5113,23 @@ fn draw_center_core(
     let sub_st = TextStyle::new((10.0 * z).clamp(8.0, 14.0))
         .wrap((core_rect.width() - 26.0 * z).max(40.0))
         .align(TextAlign::Center);
-    let foot_st = TextStyle::new((10.0 * z).clamp(8.0, 14.0))
+    let foot_st = TextStyle::new((9.0 * z).clamp(6.4, 13.0))
         .weight(Weight::Semibold)
         .mono();
 
     let status_lay = ui.layout_text(status_text, &status_st);
     let name_lay = ui.layout_text(&name_text, &name_st);
     let sub_lay = ui.layout_text(&sub_line, &sub_st);
-    let foot_lay = ui.layout_text(&footer_text, &foot_st);
+    let mut foot_lay = ui.layout_text(&footer_text, &foot_st);
+    let max_foot_w = (core_rect.width() * 0.76).max(32.0);
+    if foot_lay.size.x > max_foot_w && agg.active_routes > 0 {
+        let compact_foot = format!(
+            "{} · {}",
+            agg.active_routes,
+            format_compact_tps(agg.aggregate_tps)
+        );
+        foot_lay = ui.layout_text(&compact_foot, &foot_st);
+    }
 
     let mut p = ui.ctx.painter(ui.layer, inner_clip);
     let cx = core_rect.center().x;
@@ -5139,7 +5159,7 @@ fn draw_center_core(
     let name_y = pill_rect.max.y + 10.0 * z;
     p.text(vec2(cx - name_lay.size.x * 0.5, name_y), &name_lay, TEXT_PRIMARY);
 
-    let foot_y = core_rect.max.y - 22.0 * z - foot_lay.size.y * 0.5;
+    let foot_y = core_rect.max.y - 28.0 * z - foot_lay.size.y * 0.5;
     let foot_col = if agg.active_routes > 0 {
         DOT_OK
     } else {
@@ -5206,7 +5226,7 @@ fn draw_endpoint_pods(
             run.map(HiveRun::effective_tps).unwrap_or(0.0)
         };
         let tokens = run
-            .map(|r| r.effective_completion_tokens() + r.reasoning_tokens)
+            .map(|r| r.effective_completion_tokens().max(r.reasoning_tokens))
             .unwrap_or(0);
         let node_col = pod.color;
         let phase_col = phase_primary_color(phase, accent);
@@ -5339,9 +5359,6 @@ fn draw_endpoint_pods(
             .weight(Weight::Medium)
             .mono();
         let prev_st = TextStyle::new(prev_font_sz).mono();
-        let arc_num_st = TextStyle::new((7.8 * z).clamp(6.5, 11.0))
-            .weight(Weight::Bold)
-            .mono();
         let foot_st = TextStyle::new((8.4 * z).clamp(6.8, 11.2))
             .weight(Weight::Medium)
             .mono();
@@ -5374,7 +5391,13 @@ fn draw_endpoint_pods(
         } else {
             String::new()
         };
-        let arc_lay = (!arc_txt.is_empty()).then(|| ui.layout_text(&arc_txt, &arc_num_st));
+        let arc_font_sz = if arc_txt.len() >= 3 {
+            (6.8 * z).clamp(5.8, 9.6)
+        } else {
+            (7.8 * z).clamp(6.5, 11.0)
+        };
+        let arc_num_fit_st = TextStyle::new(arc_font_sz).weight(Weight::Bold).mono();
+        let arc_lay = (!arc_txt.is_empty()).then(|| ui.layout_text(&arc_txt, &arc_num_fit_st));
         let prev_lays: Vec<_> = preview_lines
             .iter()
             .map(|l| ui.layout_text(l, &prev_st))
@@ -5386,7 +5409,7 @@ fn draw_endpoint_pods(
         let pod_think_ratio = run
             .map(|r| {
                 let th = r.reasoning_tokens as f32;
-                let tot = th + r.effective_completion_tokens() as f32;
+                let tot = r.effective_completion_tokens().max(r.reasoning_tokens) as f32;
                 if tot > 0.0 {
                     (th / tot).clamp(0.0, 1.0)
                 } else if r.phase == HivePhase::Thinking {
@@ -5405,7 +5428,7 @@ fn draw_endpoint_pods(
         p.opacity = presence;
 
         // Top row: Brand Emblem Medallion + [node] badge + model name + GPU TPS Ring
-        let arc_r = (13.0 * z).clamp(8.0, 18.0);
+        let arc_r = (13.3 * z).clamp(8.2, 18.5);
         let arc_center = vec2(inner.max.x - arc_r - 1.0, inner.min.y + arc_r + 1.0);
 
         let emb_r = (8.5 * z).clamp(5.8, 12.0);
@@ -5714,7 +5737,7 @@ fn draw_subagent_petals(
         let petal_think_ratio = run
             .map(|r| {
                 let th = r.reasoning_tokens as f32;
-                let tot = th + r.effective_completion_tokens() as f32;
+                let tot = r.effective_completion_tokens().max(r.reasoning_tokens) as f32;
                 if tot > 0.0 {
                     (th / tot).clamp(0.0, 1.0)
                 } else if r.phase == HivePhase::Thinking {
@@ -6014,9 +6037,12 @@ fn draw_traveling_prompt_capsules(
         let Some(pkt) = anims.get(&w.request_id).and_then(|a| a.prompt_packet.as_ref()) else {
             continue;
         };
-        let t = pkt.t.clamp(0.02, 0.98);
+        let raw_t = pkt.t.clamp(0.0, 1.0);
+        // Keep the capsule centered cleanly along the wire interior so it launches outside
+        // the Core rim and docks cleanly ahead of the Pod border without overlapping either frame.
+        let t = 0.18 + raw_t * 0.60;
         let pos = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, t);
-        let edge_fade = (t.min(1.0 - t) * 10.0).clamp(0.20, 1.0) * w.alpha;
+        let edge_fade = (raw_t.min(1.0 - raw_t) * 6.5).clamp(0.18, 1.0) * w.alpha;
         let text = format!("→ {}", pkt.snippet);
         let lay = ui.layout_text(&text, &st);
         let cap_w = (lay.size.x + 18.0 * zoom.clamp(0.8, 1.15)).clamp(58.0, 178.0);

@@ -29,6 +29,8 @@ const TPS_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 const TPS_SLIDING_WINDOW: Duration = Duration::from_secs(2);
 const TPS_MIN_SPAN_SECS: f64 = 0.04;
 const TPS_MAX_WINDOW_SAMPLES: usize = 1024;
+const TPS_MAX_SANITY_CAP: f64 = 2000.0;
+const BYTES_PER_TOKEN_ESTIMATE: f64 = 3.6;
 const HIVE_MAX_RUNS: usize = 64;
 const HIVE_TERMINAL_TTL_MS: i64 = 120_000;
 const HIVE_PREVIEW_TAIL_BYTES: usize = 6000;
@@ -48,28 +50,44 @@ pub struct RuntimeMetrics {
     pub model_prefill_tps: HashMap<String, f64>,
     last_token_ts: Option<Instant>,
     model_last_token_ts: HashMap<String, Instant>,
-    model_token_windows: HashMap<String, VecDeque<Instant>>,
+    model_token_windows: HashMap<String, VecDeque<(Instant, f64)>>,
     req_last_token_ts: HashMap<String, Instant>,
-    req_token_windows: HashMap<String, VecDeque<Instant>>,
+    req_token_windows: HashMap<String, VecDeque<(Instant, f64)>>,
     req_decode_tps: HashMap<String, f64>,
     req_models: HashMap<String, (BackendKind, String)>,
 }
 
-/// Computes an unbiased sliding-window token rate (`(count - 1) / span`) over the last 2s.
+/// Estimates fractional token weight for a streamed SSE text chunk using UTF-8 byte length
+/// (`bytes / 3.6`). Because weights sum linearly, this is invariant to whether an upstream
+/// emits 1 BPE token per SSE chunk (Unsloth/llama.cpp) or multi-token speculative/batched
+/// chunks (vLLM/SGLang/cloud APIs).
+pub fn estimate_stream_token_weight(text: &str) -> f64 {
+    if text.is_empty() {
+        1.0
+    } else {
+        (text.len() as f64 / BYTES_PER_TOKEN_ESTIMATE).min(512.0)
+    }
+}
+
+/// Computes an unbiased sliding-window token rate (`sum(weights[1..]) / span`) over the last 2s.
 /// Unlike `EMA(1 / dt)`, this is immune to Jensen's inequality spikes when TCP coalesces
-/// multiple SSE chunks into the same read buffer.
-fn push_sliding_window_tps(window: &mut VecDeque<Instant>, now: Instant) -> Option<f64> {
-    if let Some(&last) = window.back()
+/// multiple SSE chunks into the same read buffer, and handles multi-token SSE chunks accurately.
+fn push_sliding_window_tps(
+    window: &mut VecDeque<(Instant, f64)>,
+    now: Instant,
+    token_weight: f64,
+) -> Option<f64> {
+    if let Some(&(last, _)) = window.back()
         && now.duration_since(last) >= Duration::from_secs(5)
     {
         window.clear();
     }
-    window.push_back(now);
+    window.push_back((now, token_weight.max(0.0)));
     while window.len() > TPS_MAX_WINDOW_SAMPLES {
         window.pop_front();
     }
     while window.len() > 2 {
-        let Some(&oldest) = window.front() else {
+        let Some(&(oldest, _)) = window.front() else {
             break;
         };
         if now.duration_since(oldest) > TPS_SLIDING_WINDOW {
@@ -81,21 +99,35 @@ fn push_sliding_window_tps(window: &mut VecDeque<Instant>, now: Instant) -> Opti
     if window.len() < 2 {
         return None;
     }
-    let oldest = *window.front()?;
+    let (oldest, _) = *window.front()?;
     let span = now.duration_since(oldest).as_secs_f64();
     if span < TPS_MIN_SPAN_SECS {
         return None;
     }
-    let tps = ((window.len() - 1) as f64 / span).min(500.0);
+    let total_tokens: f64 = window.iter().skip(1).map(|(_, w)| *w).sum();
+    if total_tokens <= 0.0 {
+        return None;
+    }
+    let tps = (total_tokens / span).min(TPS_MAX_SANITY_CAP);
     Some(tps)
 }
 
 impl RuntimeMetrics {
     pub fn record_token(&mut self, backend: BackendKind, model: &str, now: Instant) -> f64 {
+        self.record_token_weighted(backend, model, now, 1.0)
+    }
+
+    pub fn record_token_weighted(
+        &mut self,
+        backend: BackendKind,
+        model: &str,
+        now: Instant,
+        token_weight: f64,
+    ) -> f64 {
         let key = format!("{backend}:{model}");
         self.model_last_token_ts.insert(key.clone(), now);
         let window = self.model_token_windows.entry(key.clone()).or_default();
-        let model_tps = if let Some(tps) = push_sliding_window_tps(window, now) {
+        let model_tps = if let Some(tps) = push_sliding_window_tps(window, now, token_weight) {
             self.model_decode_tps.insert(key, tps);
             tps
         } else {
@@ -123,6 +155,17 @@ impl RuntimeMetrics {
         request_id: &str,
         now: Instant,
     ) -> f64 {
+        self.record_request_token_weighted(backend, model, request_id, now, 1.0)
+    }
+
+    pub fn record_request_token_weighted(
+        &mut self,
+        backend: BackendKind,
+        model: &str,
+        request_id: &str,
+        now: Instant,
+        token_weight: f64,
+    ) -> f64 {
         self.req_models
             .entry(request_id.to_string())
             .or_insert_with(|| (backend, model.to_string()));
@@ -132,7 +175,7 @@ impl RuntimeMetrics {
             .req_token_windows
             .entry(request_id.to_string())
             .or_default();
-        let req_tps = if let Some(tps) = push_sliding_window_tps(window, now) {
+        let req_tps = if let Some(tps) = push_sliding_window_tps(window, now, token_weight) {
             self.req_decode_tps.insert(request_id.to_string(), tps);
             tps
         } else {
@@ -287,6 +330,10 @@ fn append_tail_utf8(buf: &mut String, piece: &str, max_bytes: usize) {
 pub struct HiveTracker {
     orchestrator: HiveOrchestratorState,
     runs: HashMap<String, HiveRunSummary>,
+    /// Live fractional `(completion_tokens_est, reasoning_tokens_est)` accumulators
+    /// for active streaming runs so `/api/v1/hive/state` exposes real-time token counts
+    /// before `HiveEvent::Complete` delivers exact server `usage`.
+    live_token_acc: HashMap<String, (f64, f64)>,
 }
 
 impl HiveTracker {
@@ -404,6 +451,7 @@ impl HiveTracker {
                     error: None,
                     trace_id: trace_id.clone(),
                 };
+                self.live_token_acc.remove(request_id);
                 self.runs.insert(request_id.clone(), summary);
             }
             HiveEvent::Token {
@@ -460,9 +508,16 @@ impl HiveTracker {
                 if run.correlation_id.is_none() && correlation_id.is_some() {
                     run.correlation_id = correlation_id.clone();
                 }
+                let tok_weight = estimate_stream_token_weight(text);
+                let acc = self
+                    .live_token_acc
+                    .entry(request_id.clone())
+                    .or_insert((0.0, 0.0));
+                acc.0 += tok_weight;
                 match token_kind {
                     HiveTokenKind::Thinking => {
                         append_tail_utf8(&mut run.thinking_preview, text, HIVE_PREVIEW_TAIL_BYTES);
+                        acc.1 += tok_weight;
                         if !run.phase.is_terminal() {
                             run.phase = HivePhase::Thinking;
                         }
@@ -478,6 +533,12 @@ impl HiveTracker {
                         if !run.phase.is_terminal() {
                             run.phase = HivePhase::ToolCalling;
                         }
+                    }
+                }
+                if !run.phase.is_terminal() {
+                    run.completion_tokens = acc.0.round().max(1.0) as u64;
+                    if acc.1 > 0.0 {
+                        run.reasoning_tokens = acc.1.round().max(1.0) as u64;
                     }
                 }
                 if decode_tps.is_finite() && *decode_tps > 0.0 {
@@ -542,6 +603,7 @@ impl HiveTracker {
                         trace_id: None,
                     });
 
+                self.live_token_acc.remove(request_id);
                 run.phase = if *ok {
                     HivePhase::Done
                 } else {
@@ -627,6 +689,7 @@ impl HiveTracker {
                 break;
             }
         }
+        self.live_token_acc.retain(|k, _| self.runs.contains_key(k));
     }
 }
 
@@ -851,10 +914,11 @@ impl DaemonState {
             .lock()
             .map(|mut rt| {
                 if !done && !token.is_empty() {
+                    let weight = estimate_stream_token_weight(token);
                     if let Some(rid) = request_id {
-                        rt.record_request_token(backend, model, rid, now)
+                        rt.record_request_token_weighted(backend, model, rid, now, weight)
                     } else {
-                        rt.record_token(backend, model, now)
+                        rt.record_token_weighted(backend, model, now, weight)
                     }
                 } else if let Some(rid) = request_id {
                     rt.req_decode_tps.get(rid).copied().unwrap_or(0.0)
@@ -1301,6 +1365,34 @@ mod tests {
     }
 
     #[test]
+    fn multi_token_sse_chunks_report_true_decode_tps() {
+        let mut rt = RuntimeMetrics::default();
+        let t0 = Instant::now();
+        let model = "colab/Qwen3.8-27B-Coder390";
+        // Simulate a vLLM / speculative-decoding remote GPU emitting ~4 tokens (~14.4 bytes)
+        // per SSE chunk every 32ms (= 125 tok/s true decode rate).
+        let chunk = "def verify_it():"; // 16 bytes -> ~4.44 tokens/chunk -> ~138.9 tok/s at 32ms
+        let weight = estimate_stream_token_weight(chunk);
+        let mut last_tps = 0.0;
+        for step in 0..40u64 {
+            last_tps = rt.record_request_token_weighted(
+                BackendKind::Remote,
+                model,
+                "colab#1",
+                t0 + Duration::from_millis(step * 32),
+                weight,
+            );
+        }
+        let expected = weight / 0.032;
+        assert!(
+            (last_tps - expected).abs() < 4.0,
+            "expected multi-token SSE rate ~{expected:.1} tok/s, got {last_tps:.1}"
+        );
+        rt.finish_request("colab#1");
+        assert!(rt.req_token_windows.is_empty());
+    }
+
+    #[test]
     fn idle_decay_clears_global_and_per_model_decode_and_prefill_tps() {
         let mut rt = RuntimeMetrics::default();
         let t0 = Instant::now();
@@ -1311,7 +1403,7 @@ mod tests {
         rt.model_prefill_tps.insert(key.clone(), 854.2);
         rt.model_last_token_ts.insert(key.clone(), t0);
         rt.model_token_windows
-            .insert(key.clone(), VecDeque::from([t0]));
+            .insert(key.clone(), VecDeque::from([(t0, 1.0)]));
         rt.decode_tps = 203.7;
         rt.prefill_tps = 854.2;
         rt.last_token_ts = Some(t0);
@@ -1392,6 +1484,14 @@ mod tests {
         assert_eq!(
             tracker.snapshot(base_ms + 20).runs[0].phase,
             HivePhase::Thinking
+        );
+        assert!(
+            tracker.snapshot(base_ms + 20).runs[0].reasoning_tokens > 0,
+            "live reasoning_tokens should tick upward before Complete"
+        );
+        assert!(
+            tracker.snapshot(base_ms + 20).runs[0].completion_tokens > 0,
+            "live completion_tokens should tick upward before Complete"
         );
 
         let big_output = format!("{}✨TAIL", "a".repeat(HIVE_PREVIEW_TAIL_BYTES + 200));
