@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -63,6 +63,8 @@ const REPLAY_COMPRESSED_GAP_S: f32 = 0.5;
 
 const MAX_STREAM_BUF_BYTES: usize = 16_384;
 const MAX_RETAINED_RUNS: usize = 64;
+const TPS_SPARKLINE_CAP: usize = 36;
+const TPS_SPARKLINE_SAMPLE_DT: f32 = 0.45;
 
 const HIVE_OUTPUT_INK: Color = Color::hex(0xE8E8ED);
 const HIVE_THINK_INK: Color = Color::hex(0xC4B5FD);
@@ -313,6 +315,8 @@ struct EndpointPod {
     cooldown_elapsed: f32,
     flash_t: f32,
     selected_run_override: Option<String>,
+    /// Bounded live throughput ECG ring buffer (`tok/s` sampled every `TPS_SPARKLINE_SAMPLE_DT`).
+    tps_history: VecDeque<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -696,6 +700,8 @@ struct HiveGraph {
     sparks: BTreeMap<String, ToolSpark>,
     wire_anims: HashMap<String, WireAnimState>,
     node_color_map: HashMap<String, Color>,
+    fleet_tps_history: VecDeque<f32>,
+    tps_sample_accum: f32,
     next_order_idx: u64,
 }
 
@@ -711,6 +717,8 @@ impl Default for HiveGraph {
             sparks: BTreeMap::new(),
             wire_anims: HashMap::new(),
             node_color_map: HashMap::new(),
+            fleet_tps_history: VecDeque::with_capacity(TPS_SPARKLINE_CAP),
+            tps_sample_accum: 0.0,
             next_order_idx: 1,
         }
     }
@@ -726,6 +734,8 @@ impl HiveGraph {
         self.sparks.clear();
         self.wire_anims.clear();
         self.node_color_map.clear();
+        self.fleet_tps_history.clear();
+        self.tps_sample_accum = 0.0;
     }
 
     fn alloc_order(&mut self) -> u64 {
@@ -1333,6 +1343,7 @@ impl HiveGraph {
                             cooldown_elapsed: 0.0,
                             flash_t: 1.0,
                             selected_run_override: None,
+                            tps_history: VecDeque::with_capacity(TPS_SPARKLINE_CAP),
                         },
                     );
                 }
@@ -2516,6 +2527,52 @@ impl HiveGraph {
             }
         }
 
+        // 5. Sample real-time ECG throughput sparkline curves for fleet & every visible pod
+        self.tps_sample_accum += dt;
+        let has_active_runs = self.runs.values().any(|r| !r.phase.is_terminal());
+        let should_sample = self.tps_sample_accum >= TPS_SPARKLINE_SAMPLE_DT
+            || (has_active_runs && self.fleet_tps_history.is_empty());
+        if should_sample {
+            if self.tps_sample_accum >= TPS_SPARKLINE_SAMPLE_DT {
+                self.tps_sample_accum = (self.tps_sample_accum - TPS_SPARKLINE_SAMPLE_DT)
+                    .min(TPS_SPARKLINE_SAMPLE_DT);
+            }
+            let pod_samples: Vec<(String, f32)> = self
+                .pods
+                .values()
+                .map(|p| {
+                    let (active_threads, combined_tps, _) = self.pod_endpoint_stats(p);
+                    let v = if active_threads > 0 {
+                        combined_tps as f32
+                    } else {
+                        0.0
+                    };
+                    (p.id.clone(), v.max(0.0))
+                })
+                .collect();
+            for (pid, sample) in pod_samples {
+                if let Some(pod) = self.pods.get_mut(&pid) {
+                    if pod.tps_history.len() >= TPS_SPARKLINE_CAP {
+                        pod.tps_history.pop_front();
+                    }
+                    pod.tps_history.push_back(sample);
+                }
+            }
+            let fleet_tps: f32 = self
+                .runs
+                .values()
+                .filter(|r| !r.phase.is_terminal())
+                .map(|r| r.effective_tps() as f32)
+                .sum::<f32>()
+                .max(0.0);
+            if has_active_runs || !self.fleet_tps_history.is_empty() {
+                if self.fleet_tps_history.len() >= TPS_SPARKLINE_CAP {
+                    self.fleet_tps_history.pop_front();
+                }
+                self.fleet_tps_history.push_back(fleet_tps);
+            }
+        }
+
         needs_fast_repaint
     }
 
@@ -3251,10 +3308,58 @@ impl HiveMindState {
             base_ts + 310,
         );
 
-        for pod in self.live_graph.pods.values_mut() {
-            pod.spawn_t = 1.0;
-            pod.fade_t = 1.0;
-            pod.flash_t = 0.85;
+        let mut demo_pod_curves: Vec<(String, f32, bool)> = Vec::new();
+        for pod in self.live_graph.pods.values() {
+            let (active_threads, combined_tps, _) = self.live_graph.pod_endpoint_stats(pod);
+            let peak = if combined_tps > 0.0 {
+                combined_tps as f32
+            } else {
+                self.live_graph
+                    .runs
+                    .get(&pod.primary_run_id)
+                    .map(|r| r.effective_tps() as f32)
+                    .unwrap_or(0.0)
+            };
+            demo_pod_curves.push((pod.id.clone(), peak, active_threads > 0));
+        }
+        const DEMO_ACTIVE_SHAPE: [f32; 16] = [
+            0.18, 0.34, 0.56, 0.72, 0.85, 0.91, 0.88, 0.95, 1.00, 0.94, 0.97, 0.92, 0.99, 0.96,
+            1.02, 1.00,
+        ];
+        const DEMO_DONE_SHAPE: [f32; 16] = [
+            0.15, 0.45, 0.82, 0.98, 1.00, 0.94, 0.96, 0.89, 0.76, 0.42, 0.12, 0.0, 0.0, 0.0, 0.0,
+            0.0,
+        ];
+        for (pid, peak, is_active) in demo_pod_curves {
+            if let Some(pod) = self.live_graph.pods.get_mut(&pid) {
+                pod.spawn_t = 1.0;
+                pod.fade_t = 1.0;
+                pod.flash_t = 0.85;
+                pod.tps_history.clear();
+                if peak > 1.0 {
+                    let shape = if is_active {
+                        &DEMO_ACTIVE_SHAPE
+                    } else {
+                        &DEMO_DONE_SHAPE
+                    };
+                    for &m in shape {
+                        pod.tps_history.push_back(peak * m);
+                    }
+                }
+            }
+        }
+        let demo_fleet_peak: f32 = self
+            .live_graph
+            .runs
+            .values()
+            .filter(|r| !r.phase.is_terminal())
+            .map(|r| r.effective_tps() as f32)
+            .sum();
+        self.live_graph.fleet_tps_history.clear();
+        if demo_fleet_peak > 1.0 {
+            for &m in &DEMO_ACTIVE_SHAPE {
+                self.live_graph.fleet_tps_history.push_back(demo_fleet_peak * m);
+            }
         }
         for petal in self.live_graph.petals.values_mut() {
             petal.spawn_t = 1.0;
@@ -5580,10 +5685,105 @@ fn draw_endpoint_pods(
                 node_col.alpha(0.75)
             },
         );
-        p.text(
-            vec2(foot_dot_c.x + foot_dot_r + 4.5 * z, foot_y),
-            &foot_lay,
-            foot_col,
+        let foot_text_x = foot_dot_c.x + foot_dot_r + 4.5 * z;
+        p.text(vec2(foot_text_x, foot_y), &foot_lay, foot_col);
+
+        // Right-aligned live per-endpoint ECG throughput sparkline (strictly bounded to free space)
+        let spark_avail = inner.max.x - (foot_text_x + foot_lay.size.x + 8.0 * z);
+        if spark_avail >= 26.0 * z && pod.tps_history.len() >= 2 {
+            let sw = spark_avail.clamp(26.0 * z, 54.0 * z);
+            let sh = (10.5 * z).clamp(7.0, 13.0);
+            let spark_rect = Rect::from_min_size(
+                vec2(inner.max.x - sw, foot_y + foot_lay.size.y * 0.5 - sh * 0.5),
+                vec2(sw, sh),
+            );
+            draw_tps_sparkline(
+                &mut p,
+                spark_rect,
+                &pod.tps_history,
+                arc_col,
+                !phase.is_terminal(),
+            );
+        }
+    }
+}
+
+/// Pure-vector Apple Dark OLED ECG throughput sparkline (`tok/s` history).
+/// Draws a subtle baseline, translucent area stems, soft bloom stroke, crisp bright line,
+/// and a glowing live endpoint marker when active.
+fn draw_tps_sparkline(
+    p: &mut Painter<'_>,
+    rect: Rect,
+    samples: &VecDeque<f32>,
+    color: Color,
+    active: bool,
+) {
+    if rect.width() < 10.0 || rect.height() < 5.0 || samples.len() < 2 {
+        return;
+    }
+    let max_val = samples
+        .iter()
+        .copied()
+        .fold(0.0_f32, f32::max);
+    let baseline_y = rect.max.y - 1.0;
+    p.line(
+        vec2(rect.min.x, baseline_y),
+        vec2(rect.max.x, baseline_y),
+        0.75,
+        color.alpha(0.16),
+    );
+    if max_val <= 0.5 {
+        return;
+    }
+
+    let scale_max = (max_val * 1.12).max(20.0);
+    let n = samples.len();
+    let step_x = rect.width() / (n - 1) as f32;
+    let usable_h = (rect.height() - 2.5).max(2.0);
+    let mut prev_pt: Option<Vec2> = None;
+    let mut last_pt = vec2(rect.min.x, baseline_y);
+
+    for (i, &val) in samples.iter().enumerate() {
+        let frac_x = i as f32 / (n - 1) as f32;
+        let norm = (val.max(0.0) / scale_max).clamp(0.0, 1.0);
+        let pt = vec2(
+            rect.min.x + i as f32 * step_x,
+            baseline_y - norm * usable_h,
+        );
+        // Gentle tail fade on oldest samples so waveform dissolves cleanly into dark glass
+        let tail_fade = (0.35 + 0.65 * frac_x).clamp(0.35, 1.0);
+
+        if norm > 0.03 {
+            p.line(
+                pt,
+                vec2(pt.x, baseline_y),
+                (step_x * 0.85).clamp(1.0, 3.0),
+                color.alpha(0.11 * tail_fade),
+            );
+        }
+        if let Some(a) = prev_pt {
+            p.line(a, pt, 2.4, color.alpha(0.24 * tail_fade));
+            p.line(
+                a,
+                pt,
+                1.2,
+                color.lerp(TEXT_PRIMARY, 0.28).alpha(0.90 * tail_fade),
+            );
+        }
+        prev_pt = Some(pt);
+        last_pt = pt;
+    }
+
+    if active {
+        p.fill(
+            Rect::from_center_size(last_pt, Vec2::splat(5.0)),
+            Corner::Capsule,
+            color.alpha(0.30),
+        );
+        p.fill(
+            Rect::from_center_size(last_pt, Vec2::splat(2.6)),
+            Corner::Capsule,
+            color.lerp(Color::WHITE, 0.45),
         );
     }
 }
@@ -6222,6 +6422,43 @@ fn draw_floating_hud_bar(
                             false,
                         );
                     }
+                    ui.space(6.0);
+                }
+
+                // Live fleet-wide ECG throughput oscilloscope pill beside the status badge
+                let fleet_hist = &state.active_graph().fleet_tps_history;
+                if fleet_hist.len() >= 2
+                    && fleet_hist.iter().any(|&v| v > 0.5)
+                    && ui.available_width() > 68.0
+                {
+                    let spark_pill = ui.allocate(vec2(60.0, 22.0));
+                    let sp_col = if state.mode == HiveMode::Replay {
+                        SEMANTIC_TEAL
+                    } else if agg.active_routes > 0 {
+                        DOT_OK
+                    } else {
+                        TEXT_MUTED
+                    };
+                    let mut p = ui.painter();
+                    p.fill(spark_pill, Corner::Capsule, BG_BLACK.alpha(0.62));
+                    p.stroke(
+                        spark_pill,
+                        Corner::Capsule,
+                        1.0,
+                        if agg.active_routes > 0 {
+                            sp_col.alpha(0.36)
+                        } else {
+                            BORDER_SUBTLE
+                        },
+                    );
+                    let wave_rect = spark_pill.shrink2(vec2(8.0, 4.5));
+                    draw_tps_sparkline(
+                        &mut p,
+                        wave_rect,
+                        fleet_hist,
+                        sp_col,
+                        agg.active_routes > 0,
+                    );
                     ui.space(6.0);
                 }
 
@@ -9981,5 +10218,42 @@ mod tests {
         assert_eq!(short_agent_badge("lead-coder", 14), "lead-coder");
         let long = short_agent_badge("local-coder:code:test_crash_clusterer.py", 14);
         assert!(long.starts_with("test_crash_c"), "got {long}");
+    }
+
+    #[test]
+    fn tps_sparkline_samples_fleet_and_pods_and_bounds_history() {
+        let mut state = HiveMindState::default();
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("sp-1", "colab", "Qwen3.8-27B", None, None), None);
+        state.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: 150,
+                request_id: "sp-1".to_string(),
+                correlation_id: None,
+                node: "colab".to_string(),
+                model: "Qwen3.8-27B".to_string(),
+                token_kind: HiveTokenKind::Output,
+                text: "def fast(): pass".to_string(),
+                decode_tps: 128.0,
+            },
+            None,
+        );
+
+        // Tick across >20s (50 steps of 0.5s) -> history must populate and remain capped at TPS_SPARKLINE_CAP.
+        for _ in 0..50 {
+            state.tick(0.5, None);
+        }
+        let ep_id = endpoint_key("colab", "Qwen3.8-27B");
+        let pod_hist = &state.live_graph.pods[&ep_id].tps_history;
+        assert!(pod_hist.len() >= 10 && pod_hist.len() <= TPS_SPARKLINE_CAP);
+        assert!(pod_hist.back().copied().unwrap_or(0.0) > 100.0);
+        assert!(
+            state.live_graph.fleet_tps_history.len() >= 10
+                && state.live_graph.fleet_tps_history.len() <= TPS_SPARKLINE_CAP
+        );
+
+        state.live_graph.clear();
+        assert!(state.live_graph.fleet_tps_history.is_empty());
     }
 }
