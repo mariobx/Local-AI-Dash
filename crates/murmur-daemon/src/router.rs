@@ -611,9 +611,12 @@ impl SwarmHeaders {
         prompt_preview: &str,
         system_preview: Option<&str>,
     ) -> Self {
-        if self.explicit_orchestrator.is_none()
-            && crate::state::is_generic_transport_client(&self.orchestrator)
-        {
+        let (orch_harness, orch_ws) = murmur_core::split_orchestrator_id(&self.orchestrator);
+        let is_generic = self.explicit_orchestrator.is_none()
+            && crate::state::is_generic_transport_client(&self.orchestrator);
+        let is_bare_harness = orch_ws.is_none() && !is_generic;
+
+        if is_generic || is_bare_harness {
             let combined_prompt = if let Some(ref g) = self.goal {
                 format!("{g}\n{prompt_preview}")
             } else {
@@ -626,10 +629,20 @@ impl SwarmHeaders {
                 &combined_prompt,
                 system_preview,
             ) {
-                if self.agent_name.is_none() && self.orchestrator.eq_ignore_ascii_case("curl") {
-                    self.agent_name = Some("curl".to_string());
+                let (act_h, act_ws) = murmur_core::split_orchestrator_id(&active);
+                if is_generic
+                    || (is_bare_harness
+                        && act_ws.is_some()
+                        && act_h.eq_ignore_ascii_case(&orch_harness))
+                {
+                    if is_generic
+                        && self.agent_name.is_none()
+                        && self.orchestrator.eq_ignore_ascii_case("curl")
+                    {
+                        self.agent_name = Some("curl".to_string());
+                    }
+                    self.orchestrator = active;
                 }
-                self.orchestrator = active;
             }
         }
         self

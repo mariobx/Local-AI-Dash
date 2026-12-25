@@ -972,11 +972,61 @@ impl SwarmGraph {
         }
     }
 
+    /// Resolves a bare harness label (`"Antigravity"`) into an already-tracked workspace Core
+    /// (`"Antigravity · FuzzerLLM"` / `"Antigravity · Local-AI-Dash"`) so a 3rd bare harness Core
+    /// can NEVER appear alongside workspace-qualified project Cores.
+    fn resolve_live_orch_name(&self, raw: &str, node: &str, model: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return self.orchestrator.name.clone();
+        }
+        let (harness, ws) = split_orchestrator_id(trimmed);
+        if ws.is_some() {
+            return trimmed.to_string();
+        }
+        let best_ws = self
+            .orchestrators
+            .values()
+            .filter(|o| {
+                o.workspace.is_some()
+                    && split_orchestrator_id(&o.name)
+                        .0
+                        .eq_ignore_ascii_case(&harness)
+            })
+            .max_by_key(|o| {
+                let mut active_nm = false;
+                let mut active_node = false;
+                let mut active_any = false;
+                for r in self.runs.values() {
+                    if !r.phase.is_terminal() && r.orchestrator.eq_ignore_ascii_case(&o.name) {
+                        active_any = true;
+                        if !node.is_empty() && r.node.eq_ignore_ascii_case(node) {
+                            active_node = true;
+                            if !model.is_empty() && r.model.eq_ignore_ascii_case(model) {
+                                active_nm = true;
+                            }
+                        }
+                    }
+                }
+                (
+                    active_nm,
+                    active_node,
+                    active_any,
+                    !o.status.eq_ignore_ascii_case("idle"),
+                    o.updated_at_ms,
+                )
+            })
+            .map(|o| o.name.clone());
+        best_ws.unwrap_or_else(|| trimmed.to_string())
+    }
+
     fn upsert_orchestrator(&mut self, incoming: &SwarmOrchestratorState) {
-        let clean = incoming.name.trim();
-        if clean.is_empty() {
+        let raw_clean = incoming.name.trim();
+        if raw_clean.is_empty() {
             return;
         }
+        let resolved = self.resolve_live_orch_name(raw_clean, "", "");
+        let clean = resolved.as_str();
         let key = Self::normalize_orch_key(clean);
         let (_, inferred_ws) = split_orchestrator_id(clean);
         let entry = self
@@ -1032,20 +1082,27 @@ impl SwarmGraph {
         self.core_fade.insert(key.clone(), 1.0);
         self.core_quiet_secs.insert(key.clone(), 0.0);
 
-        // When a workspace-qualified Core arrives (e.g. `Antigravity · Local-AI-Dash`), drop any
-        // stale bare harness Core (`antigravity`) that has no active in-flight runs.
+        // When a workspace-qualified Core arrives (e.g. `Antigravity · FuzzerLLM`), ALWAYS
+        // dissolve any bare harness Core (`antigravity`) and migrate its runs & sparks cleanly so
+        // a 3rd bare `Antigravity` Core can NEVER coexist alongside workspace Cores!
         if has_ws {
             let (harness, _) = split_orchestrator_id(clean);
             let bare_key = harness.to_ascii_lowercase();
-            if bare_key != key
-                && !self.runs.values().any(|r| {
-                    !r.phase.is_terminal() && Self::normalize_orch_key(&r.orchestrator) == bare_key
-                })
-            {
+            if bare_key != key {
                 self.orchestrators.remove(&bare_key);
                 self.core_cooldowns.remove(&bare_key);
                 self.core_fade.remove(&bare_key);
                 self.core_quiet_secs.remove(&bare_key);
+                for run in self.runs.values_mut() {
+                    if Self::normalize_orch_key(&run.orchestrator) == bare_key {
+                        run.orchestrator = clean.to_string();
+                    }
+                }
+                for sp in self.sparks.values_mut() {
+                    if matches!(&sp.anchor, SparkAnchor::Core(ck) if ck == &bare_key) {
+                        sp.anchor = SparkAnchor::Core(key.clone());
+                    }
+                }
             }
         }
     }
@@ -1734,11 +1791,13 @@ impl SwarmGraph {
                     self.orchestrator.session_id = session_id.clone();
                 }
                 self.orchestrator.updated_at_ms = *ts_ms;
-                let pulse_orch_name = if !orchestrator.trim().is_empty() {
+                let raw_pulse_orch = if !orchestrator.trim().is_empty() {
                     orchestrator.trim().to_string()
                 } else {
                     self.orchestrator.name.clone()
                 };
+                let pulse_orch_name = self.resolve_live_orch_name(&raw_pulse_orch, "", "");
+                self.orchestrator.name = pulse_orch_name.clone();
                 let (_, pulse_ws) = split_orchestrator_id(&pulse_orch_name);
                 let pulse_state = SwarmOrchestratorState {
                     name: pulse_orch_name.clone(),
@@ -1793,14 +1852,23 @@ impl SwarmGraph {
                 trace_id,
                 ..
             } => {
-                if !orchestrator.trim().is_empty() {
+                let resolved_dispatch_orch = self.resolve_live_orch_name(
+                    if orchestrator.trim().is_empty() {
+                        &self.orchestrator.name
+                    } else {
+                        orchestrator.trim()
+                    },
+                    node,
+                    model,
+                );
+                if !resolved_dispatch_orch.trim().is_empty() {
                     if self.orchestrator.name == "Orchestrator"
                         || self.orchestrator.updated_at_ms == 0
                     {
-                        self.orchestrator.name = orchestrator.trim().to_string();
+                        self.orchestrator.name = resolved_dispatch_orch.clone();
                     }
                     let d_orch = SwarmOrchestratorState {
-                        name: orchestrator.trim().to_string(),
+                        name: resolved_dispatch_orch.clone(),
                         status: "active".to_string(),
                         updated_at_ms: *ts_ms,
                         ..Default::default()
@@ -1916,7 +1984,7 @@ impl SwarmGraph {
                     request_id: canon_id.clone(),
                     correlation_id: correlation_id.clone(),
                     parent_request_id: resolved_parent.clone(),
-                    orchestrator: orchestrator.clone(),
+                    orchestrator: resolved_dispatch_orch,
                     agent_name: agent_name.clone(),
                     node: clean_node.clone(),
                     backend: *backend,
@@ -2124,13 +2192,18 @@ impl SwarmGraph {
                 let canon_id =
                     self.resolve_canonical_req_id(request_id, correlation_id.as_deref());
                 if !self.runs.contains_key(&canon_id) {
+                    let fallback_orch = self.resolve_live_orch_name(
+                        &self.orchestrator.name,
+                        node,
+                        model,
+                    );
                     self.ingest_event(
                         &SwarmEvent::Dispatch {
                             ts_ms: *ts_ms,
                             request_id: canon_id.clone(),
                             correlation_id: correlation_id.clone(),
                             parent_request_id: None,
-                            orchestrator: self.orchestrator.name.clone(),
+                            orchestrator: fallback_orch,
                             agent_name: None,
                             node: node.clone(),
                             backend: BackendKind::Remote,
@@ -6926,15 +6999,6 @@ fn draw_center_core(
     let breathe = 0.5 + 0.5 * (state.anim_time * 1.5).sin();
     let corner = Corner::Radius((42.0 * z).clamp(16.0, 56.0));
 
-    // Count how many active Cores share each normalized harness so same-harness multi-project
-    // tabs (e.g. `Antigravity · Local-AI-Dash` + `Antigravity · FuzzerLLM`) promote the project
-    // folder name to bold hero title + deterministic project rim hue!
-    let mut harness_counts: HashMap<String, usize> = HashMap::new();
-    for (_, _, st) in &cores {
-        let (h, _) = split_orchestrator_id(&st.name);
-        *harness_counts.entry(h.to_ascii_lowercase()).or_insert(0) += 1;
-    }
-
     for (core_idx, (core_key, core_pos, core_orch)) in cores.iter().enumerate() {
         let core_rect = state
             .camera
@@ -7209,22 +7273,22 @@ fn draw_center_core(
 
         let (parsed_harness, parsed_ws) = split_orchestrator_id(&core_orch.name);
         let ws_opt = core_orch.workspace.clone().or(parsed_ws);
-        let same_harness_siblings = harness_counts
-            .get(&parsed_harness.to_ascii_lowercase())
-            .copied()
-            .unwrap_or(0)
-            >= 2;
+        let has_project_ws = ws_opt.is_some();
 
-        // When 2+ Cores share the same harness, promote Project Folder to bold primary hero title!
-        let (name_text, orch_tag) = if same_harness_siblings
-            && let Some(ref ws) = ws_opt
-        {
-            (truncate_chars(ws, 14), Some(truncate_chars(&parsed_harness, 14)))
+        // Always promote Project Folder (`FuzzerLLM`, `Local-AI-Dash`) to bold hero title
+        // with the harness (`Antigravity`) as the clean badge underneath so titles stay
+        // consistent whether 1 or 2+ project tabs are awake (and never duplicate `Antigravity`
+        // under `Antigravity`).
+        let (name_text, orch_tag) = if let Some(ref ws) = ws_opt {
+            (
+                truncate_chars(ws, 14),
+                Some(truncate_chars(&parsed_harness, 14)),
+            )
         } else {
             format_core_orchestrator_title(&core_orch.name)
         };
         let chat_count = core_orch.active_sessions.len();
-        let meta_badge: Option<String> = match (same_harness_siblings.then_some(parsed_harness.as_str()), chat_count >= 2) {
+        let meta_badge: Option<String> = match (has_project_ws.then_some(parsed_harness.as_str()), chat_count >= 2) {
             (Some(h), true) => Some(format!("{} · {chat_count} chats", truncate_chars(h, 11))),
             (Some(h), false) => Some(truncate_chars(h, 16)),
             (None, true) => Some(format!("{chat_count} chats")),
@@ -7243,7 +7307,7 @@ fn draw_center_core(
                 if peer_count == 1 { "" } else { "s" }
             )
         } else if let Some(tag) = orch_tag
-            && !same_harness_siblings
+            && !has_project_ws
         {
             format!(
                 "{tag} · {online_nodes} node{}",
@@ -7833,10 +7897,14 @@ fn draw_endpoint_pods(
         }
         if let Some(ref sl) = sub_lay {
             let sw = sl.size.x + 10.0 * z;
-            let sr = Rect::from_min_size(vec2(inner.max.x - sw, row2_y), vec2(sw, ph_h));
-            p.fill(sr, Corner::Capsule, node_col.alpha(0.20));
-            p.stroke(sr, Corner::Capsule, 1.0, node_col.alpha(0.68));
-            p.text_centered(sr, sl, node_col.lerp(TEXT_PRIMARY, 0.55), 1.0);
+            let sx_pill = inner.max.x - sw;
+            // Guard against overlapping the phase pill (`STREAMING` / `THINKING`) when zoomed out!
+            if sx_pill >= ph_rect.max.x + 3.0 {
+                let sr = Rect::from_min_size(vec2(sx_pill, row2_y), vec2(sw, ph_h));
+                p.fill(sr, Corner::Capsule, node_col.alpha(0.20));
+                p.stroke(sr, Corner::Capsule, 1.0, node_col.alpha(0.68));
+                p.text_centered(sr, sl, node_col.lerp(TEXT_PRIMARY, 0.55), 1.0);
+            }
         }
 
         // Micro-footer reserved strictly at bottom (ZERO overlap with rolling preview!)
@@ -15932,5 +16000,88 @@ mod tests {
                 .map(|s| (&s.anchor, &s.label))
                 .collect::<Vec<_>>()
         );
+
+        // Bare `"Antigravity"` Core arriving BEFORE OR AFTER workspace-qualified Cores
+        // (`Local-AI-Dash`, `FuzzerLLM`) must NEVER spawn a 3rd bare `"Antigravity"` Core!
+        let mut g2 = SwarmGraph::default();
+        g2.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0,
+                request_id: "local/Ornith#1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: None,
+                node: "local".to_string(),
+                backend: BackendKind::Unsloth,
+                model: "Ornith-1.5-35B-A3B".to_string(),
+                asked_model: "Ornith-1.5-35B-A3B".to_string(),
+                task_type: None,
+                route_reason: None,
+                attempt: None,
+                prompt_preview: "fix".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+        g2.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 50,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Fuzz".to_string()),
+                status: "active".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("s1".to_string()),
+            },
+            None,
+        );
+        g2.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 60,
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                goal: Some("Dash".to_string()),
+                status: "active".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("s2".to_string()),
+            },
+            None,
+        );
+        // Another bare `"Antigravity"` dispatch arriving AFTER workspace Cores exist:
+        g2.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0 + 100,
+                request_id: "nous/qwen#2".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: None,
+                node: "nous".to_string(),
+                backend: BackendKind::Remote,
+                model: "qwen".to_string(),
+                asked_model: "nous/qwen".to_string(),
+                task_type: None,
+                route_reason: None,
+                attempt: None,
+                prompt_preview: "code".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+        let cores = g2.active_cores();
+        assert_eq!(
+            cores.len(),
+            2,
+            "bare Antigravity must NEVER coexist as a 3rd Core: {:?}",
+            cores.iter().map(|(_, _, o)| &o.name).collect::<Vec<_>>()
+        );
+        assert!(cores.iter().all(|(_, _, o)| o.workspace.is_some()));
     }
 }

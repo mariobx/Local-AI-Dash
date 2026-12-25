@@ -547,18 +547,27 @@ impl SwarmTracker {
             }
         }
 
-        // If a workspace-qualified Core now exists for this harness, drop any stale bare
-        // MCP-init phantom entry for the same harness that has no active runs.
+        // If a workspace-qualified Core now exists for this harness (e.g. `Antigravity · FuzzerLLM`),
+        // ALWAYS dissolve any bare harness entry (`Antigravity`) and migrate its runs cleanly so a
+        // bare harness Core can NEVER coexist alongside workspace-qualified Cores of the same harness!
         if ws.is_some() {
             let bare_key = harness.to_ascii_lowercase();
             if bare_key != candidate_key
                 && let Some(bare) = self.orchestrators.get(&bare_key)
                 && bare.workspace.is_none()
-                && !self.runs.values().any(|r| {
-                    !r.phase.is_terminal() && r.orchestrator.eq_ignore_ascii_case(&bare.name)
-                })
             {
+                let bare_name = bare.name.clone();
                 self.orchestrators.remove(&bare_key);
+                for run in self.runs.values_mut() {
+                    if run.orchestrator.eq_ignore_ascii_case(&bare_name)
+                        || split_orchestrator_id(&run.orchestrator)
+                            .0
+                            .eq_ignore_ascii_case(&harness)
+                            && split_orchestrator_id(&run.orchestrator).1.is_none()
+                    {
+                        run.orchestrator = composed.clone();
+                    }
+                }
             }
         }
 
@@ -2595,5 +2604,48 @@ mod tests {
             corr_ws_mention.as_deref(),
             Some("Antigravity · Local-AI-Dash")
         );
+
+        // 4. Bare harness Core arriving BEFORE any workspace Core (e.g. right after daemon restart)
+        //    must be dissolved and its active runs migrated once a workspace Core arrives.
+        let mut t2 = SwarmTracker::default();
+        t2.apply(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0,
+                request_id: "nous/qwen#1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: None,
+                node: "nous".to_string(),
+                backend: BackendKind::Remote,
+                model: "qwen".to_string(),
+                asked_model: "nous/qwen".to_string(),
+                task_type: None,
+                route_reason: None,
+                attempt: None,
+                prompt_preview: "fix".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            t0,
+        );
+        t2.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 200,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Build arena".to_string()),
+                status: "active".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("s-fuzz".to_string()),
+            },
+            t0 + 200,
+        );
+        let snap = t2.snapshot(t0 + 300);
+        assert_eq!(snap.orchestrators.len(), 1);
+        assert_eq!(snap.orchestrators[0].name, "Antigravity · FuzzerLLM");
+        assert_eq!(snap.runs[0].orchestrator, "Antigravity · FuzzerLLM");
     }
 }
