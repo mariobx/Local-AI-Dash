@@ -4626,6 +4626,7 @@ pub fn show_hive_mind_fullscreen(
     // 6B. Bottom Floating Bar:
     //   - Replay mode: Slim 38pt Floating Quick-Timelapse Scrubber
     //   - Live mode: Compact centered Apple Dark Liquid Glass Fleet Legend & Quick-Jump Dock
+    let mut hovered_dock: Option<(FleetDockEntry, Rect)> = None;
     if state.mode == HiveMode::Replay {
         let scrub_w = (usable_w - 36.0).clamp(430.0, 740.0).min(area.width() - 28.0);
         let scrub_h = 38.0;
@@ -4639,7 +4640,7 @@ pub fn show_hive_mind_fullscreen(
             action = scrub_action;
         }
     } else {
-        draw_live_fleet_dock(ctx, area, usable_w, glass_mat, state, live);
+        hovered_dock = draw_live_fleet_dock(ctx, area, usable_w, glass_mat, state, live);
     }
 
     // 7. Right-Side Slide-Out Liquid Glass Inspector (Order::Bar, strictly below HUD bar)
@@ -4662,6 +4663,19 @@ pub fn show_hive_mind_fullscreen(
         if insp_action != HiveAction::None {
             action = insp_action;
         }
+    }
+
+    // 7B. Floating Apple Dark Liquid Glass Hover Tooltip (Order::Tooltip, non-blocking)
+    if state.drag.is_none() && !state.replay.scrub_dragging {
+        draw_hive_hover_tooltip(
+            ctx,
+            area,
+            glass_mat,
+            accent,
+            state,
+            live,
+            hovered_dock.as_ref(),
+        );
     }
 
     // 8. 60fps repaint during activity/motion/replay, ~20fps breathing at idle
@@ -6779,19 +6793,19 @@ fn draw_live_fleet_dock(
     glass_mat: Material,
     state: &mut HiveMindState,
     live: &LiveDataState,
-) {
+) -> Option<(FleetDockEntry, Rect)> {
     let entries = collect_fleet_dock_entries(
         &state.live_graph,
         live.snapshot.as_ref(),
         state.selection.as_ref(),
     );
     if entries.is_empty() {
-        return;
+        return None;
     }
 
     let max_dock_w = (usable_w - 68.0).min(area.width() - 68.0);
     if max_dock_w < 150.0 {
-        return;
+        return None;
     }
 
     let name_st = TextStyle::new(9.2).weight(Weight::Semibold).mono();
@@ -6848,7 +6862,7 @@ fn draw_live_fleet_dock(
     }
 
     if visible.is_empty() {
-        return;
+        return None;
     }
 
     let dock_w = (total_chips_w + dock_pad_x * 2.0).min(max_dock_w);
@@ -6859,6 +6873,7 @@ fn draw_live_fleet_dock(
     let dock_rect = Rect::from_min_size(vec2(dock_x, dock_y), vec2(dock_w, dock_h));
 
     let mut clicked_pod: Option<(String, Option<Vec2>)> = None;
+    let mut hovered_chip: Option<(FleetDockEntry, Rect)> = None;
 
     Panel::new("hive_live_fleet_dock", dock_rect)
         .corner(Corner::Capsule)
@@ -6879,8 +6894,11 @@ fn draw_live_fleet_dock(
                     r,
                     if clickable { Sense::Click } else { Sense::Hover },
                 );
-                if resp.hovered && clickable {
-                    ui.ctx.cursor = Cursor::Pointer;
+                if resp.hovered {
+                    hovered_chip = Some((chip.entry.clone(), r));
+                    if clickable {
+                        ui.ctx.cursor = Cursor::Pointer;
+                    }
                 }
                 if resp.clicked
                     && let Some(ref pid) = chip.entry.primary_pod_id
@@ -6986,6 +7004,389 @@ fn draw_live_fleet_dock(
         }
         ctx.request_repaint();
     }
+    hovered_chip
+}
+
+// ---------------------------------------------------------------------------
+// Pass 7B: Floating Apple Dark Liquid Glass Hover Tooltip (Order::Tooltip)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct HiveTooltipContent {
+    color: Color,
+    tag: String,
+    title: String,
+    subtitle: String,
+    detail: Option<String>,
+    hint: Option<&'static str>,
+}
+
+fn build_hive_hover_tooltip(
+    graph: &HiveGraph,
+    hovered: &HitTarget,
+    selection: Option<&HiveSelection>,
+    snapshot: Option<&DashboardSnapshot>,
+    hovered_dock: Option<&FleetDockEntry>,
+    accent: AccentPreset,
+) -> Option<HiveTooltipContent> {
+    if let Some(dock) = hovered_dock {
+        let mut status_parts: Vec<String> = Vec::new();
+        let mut model_detail: Option<String> = None;
+
+        if dock.node_key == "local" {
+            status_parts.push(if dock.active_threads > 0 {
+                format!("ACTIVE · {} thread{}", dock.active_threads, if dock.active_threads == 1 { "" } else { "s" })
+            } else {
+                "LOCAL · READY".to_string()
+            });
+            if dock.live_tps >= 1.0 {
+                status_parts.push(format_compact_tps(dock.live_tps));
+            }
+            if let Some(snap) = snapshot {
+                let mut hw: Vec<String> = Vec::new();
+                if let Some(t) = snap.hardware.gpu_temp_c {
+                    hw.push(format!("{t:.0}°C"));
+                }
+                if let Some(w) = snap.hardware.gpu_power_w {
+                    hw.push(format!("{w:.0}W"));
+                }
+                let (used, total) = local_gpu_memory_gb(snap);
+                if total > 0.05 {
+                    hw.push(format!("{used:.1}/{total:.0}G"));
+                }
+                if !hw.is_empty() {
+                    model_detail = Some(hw.join(" · "));
+                }
+            }
+        } else if let Some(rn) = snapshot
+            .and_then(|s| s.remote_nodes.iter().find(|r| r.name.eq_ignore_ascii_case(&dock.node_key)))
+        {
+            let kind = if rn.ephemeral { "EPHEMERAL" } else { "REMOTE" };
+            if rn.online {
+                let ping = if rn.latency_ms > 0.0 {
+                    format!("{:.0}ms", rn.latency_ms)
+                } else {
+                    "online".to_string()
+                };
+                status_parts.push(format!(
+                    "{kind} · {ping} · {} model{}",
+                    rn.models.len(),
+                    if rn.models.len() == 1 { "" } else { "s" }
+                ));
+            } else {
+                status_parts.push(format!("{kind} · OFFLINE"));
+            }
+            if dock.active_threads > 0 && dock.live_tps >= 1.0 {
+                status_parts.push(format_compact_tps(dock.live_tps));
+            }
+            if !rn.models.is_empty() {
+                let preview: Vec<String> = rn
+                    .models
+                    .iter()
+                    .take(2)
+                    .map(|m| truncate_chars(m, 34))
+                    .collect();
+                let suffix = if rn.models.len() > 2 {
+                    format!(" +{}", rn.models.len() - 2)
+                } else {
+                    String::new()
+                };
+                model_detail = Some(format!("{}{suffix}", preview.join(", ")));
+            }
+        } else {
+            status_parts.push(if dock.active_threads > 0 {
+                format!("{} active · {}", dock.active_threads, format_compact_tps(dock.live_tps))
+            } else {
+                "ENDPOINT".to_string()
+            });
+        }
+
+        return Some(HiveTooltipContent {
+            color: dock.color,
+            tag: if dock.active_threads > 0 {
+                "LIVE NODE".to_string()
+            } else if dock.online {
+                "STANDBY".to_string()
+            } else {
+                "OFFLINE".to_string()
+            },
+            title: dock.display_name.clone(),
+            subtitle: status_parts.join(" · "),
+            detail: model_detail,
+            hint: dock.primary_pod_id.is_some().then_some("Click to focus pod"),
+        });
+    }
+
+    match hovered {
+        HitTarget::Spark(sid) => {
+            if matches!(selection, Some(HiveSelection::Spark(id)) if id == sid) {
+                return None;
+            }
+            let sp = graph.sparks.get(sid)?;
+            let (col, tag) = match sp.kind {
+                SparkKind::VerifyPass => (DOT_OK, "VERIFY PASS"),
+                SparkKind::VerifyFail => (DOT_BAD, "VERIFY FAIL"),
+                SparkKind::Tool => (SEMANTIC_TEAL, "TOOL EVENT"),
+            };
+            let detail = (!sp.detail.trim().is_empty())
+                .then(|| truncate_chars(sp.detail.trim(), 160));
+            Some(HiveTooltipContent {
+                color: col,
+                tag: tag.to_string(),
+                title: sp.label.clone(),
+                subtitle: match &sp.anchor {
+                    SparkAnchor::Core => "Anchored to Orchestrator Core".to_string(),
+                    SparkAnchor::Pod(ep) => format!("Anchored to {}", truncate_chars(ep, 32)),
+                    SparkAnchor::Petal(rid) => format!("Anchored to {}", truncate_chars(rid, 32)),
+                },
+                detail,
+                hint: Some("Click to inspect"),
+            })
+        }
+        HitTarget::Petal(rid) => {
+            if matches!(selection, Some(HiveSelection::Petal(id)) if id == rid) {
+                return None;
+            }
+            let run = graph.runs.get(rid)?;
+            let col = graph.lookup_node_color(&run.node, &run.model, run.backend);
+            let title = run
+                .agent_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&run.model);
+            let tps = run.effective_tps();
+            let toks = run.effective_completion_tokens().max(run.reasoning_tokens);
+            let mut parts = vec![run.phase.label().to_string()];
+            if tps >= 1.0 {
+                parts.push(format_compact_tps(tps));
+            }
+            if let Some(ttft) = run.ttft_ms {
+                parts.push(format!("TTFT {:.0}ms", ttft));
+            }
+            if toks > 0 {
+                parts.push(format!("{toks} tok"));
+            }
+            if let Some(att) = run.attempt {
+                parts.push(format!("try #{att}"));
+            }
+            let prompt_snip = {
+                let c = collapse_whitespace(&run.prompt_preview);
+                (!c.is_empty()).then(|| format!("→ {}", truncate_chars(&c, 92)))
+            };
+            Some(HiveTooltipContent {
+                color: col,
+                tag: format!("[{}]", truncate_chars(&run.node.to_ascii_uppercase(), 10)),
+                title: truncate_chars(title, 42),
+                subtitle: format!("{} · {}", truncate_chars(&run.model, 28), parts.join(" · ")),
+                detail: prompt_snip,
+                hint: Some("Click to inspect thread"),
+            })
+        }
+        HitTarget::Wire(rid) => {
+            if matches!(selection, Some(HiveSelection::Wire(id)) if id == rid) {
+                return None;
+            }
+            let run = graph.runs.get(rid)?;
+            let col = if run.phase == HivePhase::Error {
+                DOT_BAD
+            } else {
+                graph.lookup_node_color(&run.node, &run.model, run.backend)
+            };
+            let tps = run.effective_tps();
+            let mut stats = vec![run.phase.label().to_string()];
+            if tps >= 1.0 {
+                stats.push(format_compact_tps(tps));
+            }
+            if let Some(ttft) = run.ttft_ms {
+                stats.push(format!("TTFT {:.0}ms", ttft));
+            } else {
+                stats.push(format!("{:.1}s", run.effective_latency_ms() / 1000.0));
+            }
+            let toks = run.effective_completion_tokens().max(run.reasoning_tokens);
+            if toks > 0 {
+                stats.push(format!("{toks} tok"));
+            }
+            let detail = run
+                .route_reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|r| format!("Route: {}", truncate_chars(r.trim(), 88)))
+                .or_else(|| {
+                    let c = collapse_whitespace(&run.prompt_preview);
+                    (!c.is_empty()).then(|| format!("→ {}", truncate_chars(&c, 92)))
+                });
+            Some(HiveTooltipContent {
+                color: if col == Color::TRANSPARENT {
+                    phase_primary_color(run.phase, accent)
+                } else {
+                    col
+                },
+                tag: "ROUTE".to_string(),
+                title: format!(
+                    "[{}] {}",
+                    truncate_chars(&run.node.to_ascii_uppercase(), 9),
+                    truncate_chars(&run.model, 28)
+                ),
+                subtitle: stats.join(" · "),
+                detail,
+                hint: Some("Click wire to inspect route"),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn draw_hive_hover_tooltip(
+    ctx: &mut Context,
+    area: Rect,
+    glass_mat: Material,
+    accent: AccentPreset,
+    state: &HiveMindState,
+    live: &LiveDataState,
+    hovered_dock: Option<&(FleetDockEntry, Rect)>,
+) {
+    let Some(tip) = build_hive_hover_tooltip(
+        state.active_graph(),
+        &state.hovered,
+        state.selection.as_ref(),
+        live.snapshot.as_ref(),
+        hovered_dock.map(|(e, _)| e),
+        accent,
+    ) else {
+        return;
+    };
+
+    let max_text_w = 276.0;
+    let tag_st = TextStyle::new(8.2).weight(Weight::Semibold).mono();
+    let title_st = TextStyle::new(11.0).weight(Weight::Semibold);
+    let sub_st = TextStyle::new(9.2).weight(Weight::Medium).mono().wrap(max_text_w);
+    let det_st = TextStyle::new(9.2).mono().wrap(max_text_w);
+    let hint_st = TextStyle::new(8.2).mono();
+
+    let tag_lay = ctx.text.layout(&tip.tag, &tag_st);
+    let title_lay = ctx.text.layout(&tip.title, &title_st);
+    let sub_lay = ctx.text.layout(&tip.subtitle, &sub_st);
+    let det_lay = tip.detail.as_deref().map(|d| ctx.text.layout(d, &det_st));
+    let hint_lay = tip.hint.map(|h| ctx.text.layout(h, &hint_st));
+
+    let pad_x = 11.0;
+    let pad_y = 8.0;
+    let top_row_w = 10.0 + tag_lay.size.x + 8.0 + title_lay.size.x;
+    let content_w = top_row_w
+        .max(sub_lay.size.x)
+        .max(det_lay.as_ref().map(|l| l.size.x).unwrap_or(0.0))
+        .max(hint_lay.as_ref().map(|l| l.size.x).unwrap_or(0.0))
+        .clamp(140.0, max_text_w);
+
+    let mut content_h = title_lay.size.y.max(tag_lay.size.y) + 4.0 + sub_lay.size.y;
+    if let Some(ref dl) = det_lay {
+        content_h += 5.0 + dl.size.y.min(44.0);
+    }
+    if let Some(ref hl) = hint_lay {
+        content_h += 5.0 + hl.size.y;
+    }
+
+    let tip_w = content_w + pad_x * 2.0;
+    let tip_h = content_h + pad_y * 2.0;
+
+    // Anchor cleanly above the hovered dock chip, or near the pointer (never off-screen)
+    let raw_pos = if let Some((_, chip_rect)) = hovered_dock {
+        vec2(
+            chip_rect.center().x - tip_w * 0.5,
+            chip_rect.min.y - tip_h - 10.0,
+        )
+    } else if let Some(ptr) = ctx.input.pointer {
+        let prefer_right = ptr.x + 16.0 + tip_w <= area.max.x - 14.0;
+        let x = if prefer_right {
+            ptr.x + 16.0
+        } else {
+            ptr.x - tip_w - 14.0
+        };
+        let prefer_above = ptr.y - tip_h - 14.0 >= area.min.y + 60.0;
+        let y = if prefer_above {
+            ptr.y - tip_h - 14.0
+        } else {
+            ptr.y + 18.0
+        };
+        vec2(x, y)
+    } else {
+        return;
+    };
+
+    let clamped_x = raw_pos
+        .x
+        .clamp(area.min.x + 12.0, (area.max.x - 12.0 - tip_w).max(area.min.x + 12.0));
+    let clamped_y = raw_pos
+        .y
+        .clamp(area.min.y + 12.0, (area.max.y - 12.0 - tip_h).max(area.min.y + 12.0));
+    let tip_rect = Rect::from_min_size(vec2(clamped_x, clamped_y), vec2(tip_w, tip_h));
+
+    let mut mat = hive_pill_glass_material(glass_mat, ctx.theme.reduce_transparency);
+    if !ctx.theme.reduce_transparency {
+        mat.tint = Some(BG_BLACK.lerp(tip.color, 0.08).alpha(0.90));
+        mat.rim = 0.52;
+    }
+
+    Panel::new("hive_hover_tooltip", tip_rect)
+        .corner(Corner::Radius(11.0))
+        .material(mat)
+        .padding(0.0)
+        .order(Order::Tooltip)
+        .show(ctx, |ui| {
+            let r = ui.available();
+            let mut p = ui.painter();
+            p.stroke(r, Corner::Radius(11.0), 1.0, tip.color.alpha(0.55));
+
+            let x = r.min.x + pad_x;
+            let mut y = r.min.y + pad_y;
+            let row_h = title_lay.size.y.max(tag_lay.size.y);
+
+            let dot_c = vec2(x + 3.0, y + row_h * 0.5);
+            p.fill(
+                Rect::from_center_size(dot_c, Vec2::splat(6.0)),
+                Corner::Capsule,
+                tip.color,
+            );
+            p.text(
+                vec2(x + 10.0, y + (row_h - tag_lay.size.y) * 0.5),
+                &tag_lay,
+                tip.color.lerp(TEXT_PRIMARY, 0.35),
+            );
+            let title_x = x + 10.0 + tag_lay.size.x + 8.0;
+            let old_clip = p.clip;
+            p.clip = Rect {
+                min: vec2(title_x, y),
+                max: vec2(r.max.x - pad_x, y + row_h + 2.0),
+            }
+            .intersect(old_clip);
+            p.text(
+                vec2(title_x, y + (row_h - title_lay.size.y) * 0.5),
+                &title_lay,
+                TEXT_PRIMARY,
+            );
+            p.clip = old_clip;
+            y += row_h + 4.0;
+
+            p.text(vec2(x, y), &sub_lay, TEXT_SECONDARY);
+            y += sub_lay.size.y;
+
+            if let Some(ref dl) = det_lay {
+                y += 5.0;
+                let det_clip = Rect {
+                    min: vec2(x, y),
+                    max: vec2(r.max.x - pad_x, (y + 44.0).min(r.max.y - pad_y)),
+                }
+                .intersect(old_clip);
+                p.clip = det_clip;
+                p.text(vec2(x, y), dl, TEXT_PRIMARY.alpha(0.88));
+                p.clip = old_clip;
+                y += dl.size.y.min(44.0);
+            }
+            if let Some(ref hl) = hint_lay {
+                y += 5.0;
+                p.text(vec2(x, y), hl, TEXT_MUTED);
+            }
+        });
 }
 
 // ---------------------------------------------------------------------------
@@ -10668,5 +11069,76 @@ mod tests {
                 e.display_name
             );
         }
+    }
+
+    #[test]
+    fn hover_tooltip_builds_rich_summaries_for_spark_petal_wire_and_dock() {
+        let mut state = HiveMindState::default();
+        state.seed_demo_burst();
+
+        // 1. Spark tooltip
+        let spark_id = state.live_graph.sparks.keys().next().unwrap().clone();
+        let spark_tip = build_hive_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Spark(spark_id.clone()),
+            None,
+            None,
+            None,
+            AccentPreset::AppleBlue,
+        )
+        .expect("spark tooltip should build");
+        assert!(!spark_tip.title.is_empty());
+        assert!(spark_tip.detail.is_some());
+        // Suppressed when already selected in Inspector
+        assert!(
+            build_hive_hover_tooltip(
+                &state.live_graph,
+                &HitTarget::Spark(spark_id.clone()),
+                Some(&HiveSelection::Spark(spark_id)),
+                None,
+                None,
+                AccentPreset::AppleBlue,
+            )
+            .is_none()
+        );
+
+        // 2. Petal tooltip
+        let petal_id = state.live_graph.petals.keys().next().unwrap().clone();
+        let petal_tip = build_hive_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Petal(petal_id.clone()),
+            None,
+            None,
+            None,
+            AccentPreset::AppleBlue,
+        )
+        .expect("petal tooltip should build");
+        assert!(!petal_tip.subtitle.is_empty());
+
+        // 3. Wire tooltip
+        let wire_tip = build_hive_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Wire(petal_id),
+            None,
+            None,
+            None,
+            AccentPreset::AppleBlue,
+        )
+        .expect("wire tooltip should build");
+        assert_eq!(wire_tip.tag, "ROUTE");
+
+        // 4. Fleet Dock chip tooltip
+        let dock_entries = collect_fleet_dock_entries(&state.live_graph, None, None);
+        let dock_tip = build_hive_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Background,
+            None,
+            None,
+            dock_entries.first(),
+            AccentPreset::AppleBlue,
+        )
+        .expect("dock tooltip should build");
+        assert_eq!(dock_tip.tag, "LIVE NODE");
+        assert_eq!(dock_tip.hint, Some("Click to focus pod"));
     }
 }

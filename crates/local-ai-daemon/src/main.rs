@@ -11,7 +11,9 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
+// Cap Tokio workers to 6 instead of spawning one per logical core (32+ on Strix Halo),
+// preventing glibc multi-arena RSS proliferation while keeping async I/O throughput high.
+#[tokio::main(worker_threads = 6)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
