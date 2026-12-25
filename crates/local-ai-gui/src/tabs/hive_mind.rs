@@ -708,6 +708,18 @@ impl ReplaySchedule {
         })
     }
 
+    fn error_count(&self) -> usize {
+        self.items.iter().filter(|it| !it.span.status_ok).count()
+    }
+
+    /// Returns the next error span after `comp_s` (wrapping cleanly to the first error).
+    fn next_error_after(&self, comp_s: f32) -> Option<&ReplayScheduleItem> {
+        self.items
+            .iter()
+            .find(|it| !it.span.status_ok && it.comp_start_s > comp_s + 0.08)
+            .or_else(|| self.items.iter().find(|it| !it.span.status_ok))
+    }
+
     fn wall_ms_at(&self, comp_s: f32) -> Option<i64> {
         let first = self.segments.first()?;
         if comp_s <= first.comp_start_s {
@@ -7757,12 +7769,14 @@ fn draw_replay_scrubber_bar(
     let mut switch_window: Option<usize> = None;
     let mut toggle_play = false;
     let mut cycle_speed = false;
+    let mut jump_next_err = false;
     let mut seek_frac: Option<f32> = None;
     let mut exit_to_live = false;
     let mut hovered_scrub: Option<(f32, f32)> = None;
 
     let total = state.replay.schedule.total_compressed_s.max(0.001);
     let cur_frac = (state.replay.playhead_s / total).clamp(0.0, 1.0);
+    let err_count = state.replay.schedule.error_count();
     let time_label = if live.hive_replay_loading {
         "Loading…".to_string()
     } else if state.replay.schedule.items.is_empty() {
@@ -7814,11 +7828,26 @@ fn draw_replay_scrubber_bar(
                 }
                 ui.space(4.0);
 
-                // Speed cycle pill (10× / 30× / 60×)
-                if hive_compact_pill_btn(ui, speed_lbl, 36.0, false, None) {
+                // Speed cycle pill (10× / 30× / 60× / 120×)
+                if hive_compact_pill_btn(ui, speed_lbl, 40.0, false, None) {
                     cycle_speed = true;
                 }
-                ui.space(8.0);
+                ui.space(4.0);
+
+                // Conditional 1-click jump-to-next-error pill (0px chrome when error-free!)
+                if err_count > 0 {
+                    let err_lbl = if err_count > 99 {
+                        "99+ err".to_string()
+                    } else {
+                        format!("{err_count} err")
+                    };
+                    if hive_compact_pill_btn(ui, &err_lbl, 52.0, true, Some(DOT_BAD)) {
+                        jump_next_err = true;
+                    }
+                    ui.space(6.0);
+                } else {
+                    ui.space(4.0);
+                }
 
                 // Right-side fixed reserve: clock readout (58pt) + gap (6) + Live exit pill (52pt)
                 let right_reserve = 58.0 + 6.0 + 52.0;
@@ -8042,6 +8071,22 @@ fn draw_replay_scrubber_bar(
         state.replay.speed_idx = (state.replay.speed_idx + 1) % REPLAY_SPEEDS.len();
         ctx.request_repaint();
     }
+    if jump_next_err
+        && let Some(err_item) = state
+            .replay
+            .schedule
+            .next_error_after(state.replay.playhead_s)
+            .cloned()
+    {
+        let target_s = err_item.comp_end_s.min(state.replay.schedule.total_compressed_s);
+        state.replay.playing = false;
+        state.seek_replay(target_s, live.snapshot.as_ref());
+        let rid = err_item.span.span_id.clone();
+        if state.replay_graph.runs.contains_key(&rid) {
+            state.selection = Some(HiveSelection::Wire(rid));
+        }
+        ctx.request_repaint();
+    }
     if let Some(frac) = seek_frac {
         let target_s = frac * state.replay.schedule.total_compressed_s;
         state.seek_replay(target_s, live.snapshot.as_ref());
@@ -8085,6 +8130,7 @@ fn draw_right_inspector_panel(
     let mut focus_clicked = false;
     let mut next_selection: Option<HiveSelection> = None;
     let mut copy_payload: Option<String> = None;
+    let mut enter_replay_6h = false;
     let mut pod_run_override: Option<(String, String)> = None;
     let mut next_stream_filter: Option<InspectorStreamFilter> = None;
 
@@ -8147,6 +8193,7 @@ fn draw_right_inspector_panel(
                             state.mode,
                             state.replay.playing,
                             &mut next_selection,
+                            &mut enter_replay_6h,
                         );
                     }
                     HiveSelection::Wire(req_id) => {
@@ -8237,10 +8284,21 @@ fn draw_right_inspector_panel(
         state.selection = None;
         ctx.request_repaint();
     }
+    if enter_replay_6h {
+        state.selection = None;
+        state.mode = HiveMode::Replay;
+        state.replay.window_idx = 1; // 6H overnight window
+        state.replay.demo_synthetic = false;
+        let since_ms = compute_replay_since_ms(1);
+        action = HiveAction::FetchReplayTraces { since_ms };
+        state.pending_fit_all = true;
+        ctx.request_repaint();
+    }
 
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_core_inspector_body(
     ui: &mut Ui,
     graph: &HiveGraph,
@@ -8249,6 +8307,7 @@ fn draw_core_inspector_body(
     mode: HiveMode,
     replay_playing: bool,
     next_selection: &mut Option<HiveSelection>,
+    enter_replay_6h: &mut bool,
 ) {
     let (status_lbl, status_col, is_active) = orchestrator_status_presentation(
         &graph.orchestrator.status,
@@ -8597,10 +8656,17 @@ fn draw_core_inspector_body(
     if recent.is_empty() {
         draw_recessed_card(ui, |ui| {
             ui.styled_text(
-                "No routes dispatched yet. Stream requests through the daemon or click Test Pulse to preview.",
+                "No live routes right now. Stream requests through the daemon, click Test Pulse, or replay your recent fleet session.",
                 TextStyle::new(11.5),
                 TEXT_MUTED,
             );
+            if mode == HiveMode::Live {
+                ui.space(10.0);
+                let bw = ui.available_width();
+                if hive_hud_button(ui, "Replay Last 6H", Some(SEMANTIC_TEAL), bw, true, true) {
+                    *enter_replay_6h = true;
+                }
+            }
         });
         return;
     }
@@ -12124,5 +12190,12 @@ mod tests {
         let big = ReplaySchedule::build(&many);
         assert!(big.density_ticks.len() <= 96 && big.density_ticks.len() >= 10);
         assert!(big.density_ticks.iter().any(|t| t.is_error));
+        assert_eq!(big.error_count(), 1);
+        let first_err = big.next_error_after(0.0).expect("should find error at idx 150");
+        assert_eq!(first_err.span.span_id, "bulk-150");
+        let wrapped = big
+            .next_error_after(first_err.comp_end_s + 1.0)
+            .expect("should wrap back to first error");
+        assert_eq!(wrapped.span.span_id, "bulk-150");
     }
 }
