@@ -7886,34 +7886,102 @@ fn draw_core_inspector_body(
         ),
     });
 
-    // Fleet Threads & Speed Breakdown (collision-free per-node color bars)
-    let mut node_buckets: BTreeMap<String, (String, usize, usize, f64, Color)> = BTreeMap::new();
+    // Live Fleet Throughput Oscilloscope Waveform (real sampled tok/s history)
+    if graph.fleet_tps_history.len() >= 2
+        && graph.fleet_tps_history.iter().any(|&v| v > 0.5)
+    {
+        let peak_tps = graph
+            .fleet_tps_history
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        let cur_tps = agg.aggregate_tps as f32;
+        ui.space(10.0);
+        draw_recessed_card(ui, |ui| {
+            let hdr_w = ui.available_width();
+            let hdr_r = ui.allocate(vec2(hdr_w, 14.0));
+            let title_lay = ui.layout_text(
+                "FLEET THROUGHPUT WAVEFORM",
+                &TextStyle::new(9.2).weight(Weight::Semibold).mono(),
+            );
+            let stat_str = format!(
+                "Now {} · Peak {}",
+                format_compact_tps(cur_tps as f64),
+                format_compact_tps(peak_tps as f64)
+            );
+            let stat_lay = ui.layout_text(
+                &stat_str,
+                &TextStyle::new(9.2).weight(Weight::Semibold).mono(),
+            );
+            {
+                let mut p = ui.painter();
+                p.text(hdr_r.min, &title_lay, TEXT_MUTED);
+                p.text(
+                    vec2(hdr_r.max.x - stat_lay.size.x, hdr_r.min.y),
+                    &stat_lay,
+                    if agg.active_routes > 0 { DOT_OK } else { TEXT_SECONDARY },
+                );
+            }
+            ui.space(6.0);
+            let wave_w = ui.available_width();
+            let wave_r = ui.allocate(vec2(wave_w, 34.0));
+            let mut p = ui.painter();
+            p.fill(wave_r, 6.0, BG_BLACK.alpha(0.60));
+            p.stroke(wave_r, 6.0, 1.0, BORDER_SUBTLE);
+            draw_tps_sparkline(
+                &mut p,
+                wave_r.shrink2(vec2(6.0, 4.0)),
+                &graph.fleet_tps_history,
+                if agg.active_routes > 0 { DOT_OK } else { SEMANTIC_TEAL },
+                agg.active_routes > 0,
+            );
+        });
+    }
+
+    // Fleet Threads & Speed Breakdown (collision-free per-node color bars; click to inspect pod)
+    struct NodeFleetRow {
+        node_name: String,
+        active_n: usize,
+        total_n: usize,
+        node_tps: f64,
+        sig_col: Color,
+        pod_id: Option<String>,
+    }
+    let mut node_buckets: BTreeMap<String, NodeFleetRow> = BTreeMap::new();
     for run in graph.runs.values() {
         let key = run.node.trim().to_ascii_lowercase();
-        let col = graph
-            .pods
-            .get(&run.endpoint_id)
+        let pod_opt = graph.pods.get(&run.endpoint_id);
+        let col = pod_opt
             .map(|p| p.color)
             .unwrap_or_else(|| graph.lookup_node_color(&run.node, &run.model, run.backend));
-        let entry = node_buckets
-            .entry(key)
-            .or_insert_with(|| (run.node.clone(), 0, 0, 0.0, col));
-        entry.2 += 1;
+        let pod_id = pod_opt.map(|p| p.id.clone());
+        let entry = node_buckets.entry(key).or_insert_with(|| NodeFleetRow {
+            node_name: run.node.clone(),
+            active_n: 0,
+            total_n: 0,
+            node_tps: 0.0,
+            sig_col: col,
+            pod_id: pod_id.clone(),
+        });
+        if entry.pod_id.is_none() && pod_id.is_some() {
+            entry.pod_id = pod_id;
+        }
+        entry.total_n += 1;
         if !run.phase.is_terminal() {
-            entry.1 += 1;
-            entry.3 += run.effective_tps();
+            entry.active_n += 1;
+            entry.node_tps += run.effective_tps();
         }
     }
     if !node_buckets.is_empty() {
-        let mut rows: Vec<(String, usize, usize, f64, Color)> =
-            node_buckets.into_values().collect();
+        let mut rows: Vec<NodeFleetRow> = node_buckets.into_values().collect();
         rows.sort_by(|a, b| {
-            b.3.partial_cmp(&a.3)
+            b.node_tps
+                .partial_cmp(&a.node_tps)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| b.active_n.cmp(&a.active_n))
+                .then_with(|| a.node_name.cmp(&b.node_name))
         });
-        let max_tps = rows.iter().map(|r| r.3).fold(1.0_f64, f64::max);
+        let max_tps = rows.iter().map(|r| r.node_tps).fold(1.0_f64, f64::max);
 
         ui.space(12.0);
         draw_recessed_card(ui, |ui| {
@@ -7923,14 +7991,36 @@ fn draw_core_inspector_body(
                 TEXT_MUTED,
             );
             ui.space(6.0);
-            for (idx, (node_name, active_n, total_n, node_tps, sig_col)) in
-                rows.iter().take(6).enumerate()
-            {
+            for (idx, row) in rows.iter().take(6).enumerate() {
+                let NodeFleetRow {
+                    node_name,
+                    active_n,
+                    total_n,
+                    node_tps,
+                    sig_col,
+                    pod_id,
+                } = row;
                 if idx > 0 {
                     ui.space(6.0);
                 }
                 let row_w = ui.available_width();
                 let r = ui.allocate(vec2(row_w, 28.0));
+                let row_id = ui.make_id(("core_fleet_row", node_name));
+                let clickable = pod_id.is_some();
+                let resp = ui.interact(
+                    row_id,
+                    r.expand2(vec2(4.0, 2.0)),
+                    if clickable { Sense::Click } else { Sense::Hover },
+                );
+                if resp.hovered && clickable {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked
+                    && let Some(pid) = pod_id
+                {
+                    *next_selection = Some(HiveSelection::Pod(pid.clone()));
+                }
+
                 let node_txt = format!("[{}]", truncate_chars(&node_name.to_ascii_uppercase(), 10));
                 let threads_txt = if *active_n > 0 {
                     format!("{active_n} thread{}", if *active_n == 1 { "" } else { "s" })
@@ -7953,10 +8043,22 @@ fn draw_core_inspector_body(
                     ui.layout_text(&tps_txt, &TextStyle::new(10.5).weight(Weight::Bold).mono());
 
                 let mut p = ui.painter();
+                if resp.hovered && clickable {
+                    p.fill(
+                        r.expand2(vec2(4.0, 2.0)),
+                        6.0,
+                        sig_col.alpha(0.08),
+                    );
+                }
                 let nb_w = n_lay.size.x + 10.0;
                 let nb_rect = Rect::from_min_size(r.min, vec2(nb_w, 17.0));
                 p.fill(nb_rect, 4.5, BG_BLACK.lerp(*sig_col, 0.16).alpha(0.85));
-                p.stroke(nb_rect, 4.5, 1.0, sig_col.alpha(0.72));
+                p.stroke(
+                    nb_rect,
+                    4.5,
+                    1.0,
+                    sig_col.alpha(if resp.hovered && clickable { 0.95 } else { 0.72 }),
+                );
                 p.text_centered(nb_rect, &n_lay, sig_col.lerp(TEXT_PRIMARY, 0.35), 1.0);
 
                 p.text(
@@ -10052,16 +10154,22 @@ fn endpoint_key(node: &str, model: &str) -> String {
 }
 
 fn ring1_angle(index: usize, count: usize) -> f32 {
+    // Keep Pod 0 anchored stably in the upper-right quadrant across 1 -> 2 -> 3 -> 4+ pods
+    // so adding a second endpoint never flips Pod 0 (or its petals) 180 deg across the Core.
     match count {
         0 | 1 => -0.22,
         2 => {
             if index == 0 {
-                PI
+                -0.18
             } else {
-                0.0
+                PI - 0.18
             }
         }
-        3 => -FRAC_PI_2 + (index as f32) * (TAU / 3.0),
+        3 => match index {
+            0 => -PI / 6.0,
+            1 => -5.0 * PI / 6.0,
+            _ => FRAC_PI_2,
+        },
         _ => -FRAC_PI_2 + (PI / count as f32) + (index as f32) * (TAU / count as f32),
     }
 }
@@ -11140,5 +11248,27 @@ mod tests {
         .expect("dock tooltip should build");
         assert_eq!(dock_tip.tag, "LIVE NODE");
         assert_eq!(dock_tip.hint, Some("Click to focus pod"));
+    }
+
+    #[test]
+    fn ring1_angle_never_flips_existing_pod_across_core_on_growth() {
+        let angles: Vec<f32> = (1..=4).map(|n| ring1_angle(0, n)).collect();
+        for (i, &a) in angles.iter().enumerate() {
+            assert!(
+                a.cos() > 0.5,
+                "pod 0 at count={} should stay in right half-plane, got rad={a}",
+                i + 1
+            );
+        }
+        for w in angles.windows(2) {
+            let delta = (w[1] - w[0]).abs();
+            assert!(
+                delta < 0.8,
+                "pod 0 moved too far ({delta:.2} rad) across growth step"
+            );
+        }
+        // Pod 1 stays on the left half-plane from count=2 -> count=3
+        assert!(ring1_angle(1, 2).cos() < -0.5);
+        assert!(ring1_angle(1, 3).cos() < -0.5);
     }
 }
