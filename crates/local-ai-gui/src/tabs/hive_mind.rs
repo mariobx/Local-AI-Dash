@@ -533,7 +533,8 @@ struct ReplayTimeSegment {
 struct ReplaySchedule {
     items: Vec<ReplayScheduleItem>,
     segments: Vec<ReplayTimeSegment>,
-    density_ticks: Vec<f32>,
+    /// `(normalized_pos 0..1, is_error)` burst ticks along the Replay scrubber track.
+    density_ticks: Vec<(f32, bool)>,
     total_compressed_s: f32,
 }
 
@@ -623,9 +624,9 @@ impl ReplaySchedule {
         }
 
         let total = max_comp.max(1.0);
-        let density_ticks: Vec<f32> = items
+        let density_ticks: Vec<(f32, bool)> = items
             .iter()
-            .map(|it| (it.comp_start_s / total).clamp(0.0, 1.0))
+            .map(|it| ((it.comp_start_s / total).clamp(0.0, 1.0), !it.span.status_ok))
             .collect();
 
         Self {
@@ -634,6 +635,40 @@ impl ReplaySchedule {
             density_ticks,
             total_compressed_s: total,
         }
+    }
+
+    /// Finds the active span covering `comp_s` (preferring an error span if multiple overlap),
+    /// or the closest span in compressed timeline space for scrubber hover preview.
+    fn nearest_item_at(&self, comp_s: f32) -> Option<&ReplayScheduleItem> {
+        let mut active_best: Option<&ReplayScheduleItem> = None;
+        for it in &self.items {
+            if comp_s >= it.comp_start_s && comp_s <= it.comp_end_s {
+                match active_best {
+                    None => active_best = Some(it),
+                    Some(prev) => {
+                        if (!it.span.status_ok && prev.span.status_ok)
+                            || (it.span.status_ok == prev.span.status_ok
+                                && (comp_s - it.comp_start_s).abs()
+                                    < (comp_s - prev.comp_start_s).abs())
+                        {
+                            active_best = Some(it);
+                        }
+                    }
+                }
+            }
+        }
+        if active_best.is_some() {
+            return active_best;
+        }
+        self.items.iter().min_by(|a, b| {
+            let da = (comp_s - a.comp_start_s)
+                .abs()
+                .min((comp_s - a.comp_end_s).abs());
+            let db = (comp_s - b.comp_start_s)
+                .abs()
+                .min((comp_s - b.comp_end_s).abs());
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
     }
 
     fn wall_ms_at(&self, comp_s: f32) -> Option<i64> {
@@ -4738,7 +4773,7 @@ pub fn show_hive_mind_fullscreen(
         let scrub_y = area.max.y - scrub_h - 12.0;
         let scrub_rect = Rect::from_min_size(vec2(scrub_x, scrub_y), vec2(scrub_w, scrub_h));
 
-        let scrub_action = draw_replay_scrubber_bar(ctx, scrub_rect, glass_mat, accent, state, live);
+        let scrub_action = draw_replay_scrubber_bar(ctx, area, scrub_rect, glass_mat, accent, state, live);
         if scrub_action != HiveAction::None {
             action = scrub_action;
         }
@@ -7674,6 +7709,7 @@ fn draw_manual_zoom_pill(
 
 fn draw_replay_scrubber_bar(
     ctx: &mut Context,
+    area: Rect,
     scrub_rect: Rect,
     glass_mat: Material,
     accent: AccentPreset,
@@ -7686,6 +7722,7 @@ fn draw_replay_scrubber_bar(
     let mut cycle_speed = false;
     let mut seek_frac: Option<f32> = None;
     let mut exit_to_live = false;
+    let mut hovered_scrub: Option<(f32, f32)> = None;
 
     let total = state.replay.schedule.total_compressed_s.max(0.001);
     let cur_frac = (state.replay.playhead_s / total).clamp(0.0, 1.0);
@@ -7764,7 +7801,16 @@ fn draw_replay_scrubber_bar(
                     state.replay.scrub_dragging = false;
                 }
 
-                // Paint slim scrub bar + vertical burst density ticks + playhead
+                if track_resp.hovered
+                    && let Some(ptr) = track_resp.pointer
+                {
+                    let tr = track_resp.rect;
+                    let hf = ((ptr.x - tr.min.x) / tr.width().max(1.0)).clamp(0.0, 1.0);
+                    let hx = tr.min.x + hf * tr.width();
+                    hovered_scrub = Some((hf, hx));
+                }
+
+                // Paint slim scrub bar + vertical burst/error density ticks + hover guide + playhead
                 {
                     let mut p = ui.painter();
                     let tr = track_resp.rect;
@@ -7772,11 +7818,16 @@ fn draw_replay_scrubber_bar(
                     let rail = Rect::from_min_size(vec2(tr.min.x, cy - 2.0), vec2(tr.width(), 4.0));
                     p.fill(rail, Corner::Capsule, Color::white(0.12));
 
-                    // Vertical bright ticks showing historical burst density
-                    for &tf in &ticks {
+                    // Vertical ticks showing historical bursts (coral-red for errors, teal/silver for OK)
+                    for &(tf, is_err) in &ticks {
                         let tx = tr.min.x + tf * tr.width();
-                        let tick_r = Rect::from_center_size(vec2(tx, cy), vec2(1.8, 12.0));
-                        let col = if tf <= cur_frac {
+                        let tick_r = Rect::from_center_size(
+                            vec2(tx, cy),
+                            if is_err { vec2(2.2, 14.0) } else { vec2(1.8, 11.0) },
+                        );
+                        let col = if is_err {
+                            DOT_BAD.alpha(if tf <= cur_frac { 0.96 } else { 0.72 })
+                        } else if tf <= cur_frac {
                             SEMANTIC_TEAL.alpha(0.90)
                         } else {
                             Color::white(0.32)
@@ -7797,6 +7848,12 @@ fn draw_replay_scrubber_bar(
                             Corner::Capsule,
                             fill_col.alpha(0.92),
                         );
+                    }
+
+                    // Subtle glowing ghost hairline at hovered scrub position
+                    if let Some((_, hx)) = hovered_scrub {
+                        let guide = Rect::from_center_size(vec2(hx, cy), vec2(1.6, 16.0));
+                        p.fill(guide, Corner::Capsule, Color::white(0.65));
                     }
 
                     // Crisp playhead thumb
@@ -7832,6 +7889,98 @@ fn draw_replay_scrubber_bar(
                 }
             });
         });
+
+    // Floating Apple Dark Liquid Glass scrubber hover preview directly above the timeline track
+    if let Some((hf, hx)) = hovered_scrub
+        && !state.replay.schedule.items.is_empty()
+    {
+        let comp_s = hf * total;
+        let hover_clock = state
+            .replay
+            .schedule
+            .wall_ms_at(comp_s)
+            .map(format_hh_mm_ss)
+            .unwrap_or_else(|| "--:--:--".to_string());
+        if let Some(item) = state.replay.schedule.nearest_item_at(comp_s) {
+            let sp = &item.span;
+            let is_err = !sp.status_ok;
+            let dot_col = if is_err {
+                DOT_BAD
+            } else {
+                state.replay_graph.lookup_node_color(
+                    &sp.node,
+                    &sp.model,
+                    BackendKind::Remote,
+                )
+            };
+            let head_str = format!(
+                "{hover_clock}  [{}] {}",
+                truncate_chars(&sp.node.to_ascii_uppercase(), 9),
+                truncate_chars(&sp.model, 24)
+            );
+            let mut meta_parts: Vec<String> = Vec::new();
+            if is_err {
+                meta_parts.push(match sp.status_code {
+                    Some(code) => format!("ERR {code}"),
+                    None => "ERROR".to_string(),
+                });
+            } else if let Some(tps) = sp.decode_tps.filter(|&v| v >= 1.0) {
+                meta_parts.push(format_compact_tps(tps));
+            }
+            meta_parts.push(format!("{:.1}s", (sp.latency_ms / 1000.0).max(0.0)));
+            if sp.completion_tokens > 0 {
+                meta_parts.push(format!("{} tok", sp.completion_tokens));
+            }
+            let sub_str = meta_parts.join(" · ");
+
+            let head_st = TextStyle::new(9.6).weight(Weight::Semibold).mono();
+            let sub_st = TextStyle::new(8.8).weight(Weight::Medium).mono();
+            let head_lay = ctx.text.layout(&head_str, &head_st);
+            let sub_lay = ctx.text.layout(&sub_str, &sub_st);
+
+            let tip_w = (head_lay.size.x.max(sub_lay.size.x) + 28.0).clamp(150.0, 290.0);
+            let tip_h = head_lay.size.y + sub_lay.size.y + 18.0;
+            let tip_x = (hx - tip_w * 0.5).clamp(
+                area.min.x + 14.0,
+                (area.max.x - 14.0 - tip_w).max(area.min.x + 14.0),
+            );
+            let tip_y = (scrub_rect.min.y - tip_h - 10.0).max(area.min.y + 60.0);
+            let tip_rect = Rect::from_min_size(vec2(tip_x, tip_y), vec2(tip_w, tip_h));
+
+            let mut mat = hive_pill_glass_material(glass_mat, ctx.theme.reduce_transparency);
+            if !ctx.theme.reduce_transparency {
+                mat.tint = Some(BG_BLACK.lerp(dot_col, 0.10).alpha(0.90));
+                mat.rim = 0.54;
+            }
+            Panel::new("hive_replay_scrub_tip", tip_rect)
+                .corner(Corner::Radius(10.0))
+                .material(mat)
+                .padding(0.0)
+                .order(Order::Tooltip)
+                .show(ctx, |ui| {
+                    let r = ui.available();
+                    let mut p = ui.painter();
+                    p.stroke(r, Corner::Radius(10.0), 1.0, dot_col.alpha(0.58));
+                    let x = r.min.x + 10.0;
+                    let y = r.min.y + 7.0;
+                    p.fill(
+                        Rect::from_center_size(vec2(x + 3.0, y + head_lay.size.y * 0.5), Vec2::splat(5.5)),
+                        Corner::Capsule,
+                        dot_col,
+                    );
+                    p.text(vec2(x + 10.0, y), &head_lay, TEXT_PRIMARY);
+                    p.text(
+                        vec2(x + 10.0, y + head_lay.size.y + 3.0),
+                        &sub_lay,
+                        if is_err {
+                            DOT_BAD.lerp(TEXT_PRIMARY, 0.20)
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    );
+                });
+        }
+    }
 
     if let Some(win_idx) = switch_window {
         state.replay.window_idx = win_idx;
@@ -11876,5 +12025,44 @@ mod tests {
             head,
             vec!["Summarize latency metrics", "across all endpoints and"]
         );
+    }
+
+    #[test]
+    fn replay_schedule_marks_error_ticks_and_finds_nearest_span_at_scrub() {
+        let ok_span = LlmSpanSummary {
+            span_id: "s-ok".to_string(),
+            trace_id: "t-1".to_string(),
+            started_at_ms: 1_700_000_000_000,
+            ended_at_ms: 1_700_000_002_000,
+            latency_ms: 2000.0,
+            node: "colab".to_string(),
+            model: "Qwen3.8".to_string(),
+            status_ok: true,
+            status_code: Some(200),
+            decode_tps: Some(115.0),
+            completion_tokens: 230,
+            ..Default::default()
+        };
+        let err_span = LlmSpanSummary {
+            span_id: "s-err".to_string(),
+            trace_id: "t-2".to_string(),
+            started_at_ms: 1_700_000_060_000,
+            ended_at_ms: 1_700_000_061_000,
+            latency_ms: 1000.0,
+            node: "NYX".to_string(),
+            model: "gemma-4".to_string(),
+            status_ok: false,
+            status_code: Some(502),
+            ..Default::default()
+        };
+        let sched = ReplaySchedule::build(&[ok_span, err_span]);
+        assert_eq!(sched.density_ticks.len(), 2);
+        assert!(!sched.density_ticks[0].1, "first span should be OK tick");
+        assert!(sched.density_ticks[1].1, "second span should be flagged error tick");
+
+        let near_start = sched.nearest_item_at(sched.items[0].comp_start_s + 0.1).unwrap();
+        assert_eq!(near_start.span.span_id, "s-ok");
+        let near_err = sched.nearest_item_at(sched.items[1].comp_start_s + 0.1).unwrap();
+        assert_eq!(near_err.span.span_id, "s-err");
     }
 }
