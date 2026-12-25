@@ -4296,12 +4296,19 @@ pub fn show_hive_mind_fullscreen(
     };
     let usable_w = (area.width() - (inspector_w + 14.0) * inspector_slide).max(220.0);
     let canvas_top_clear = hud_rect.max.y + 6.0;
-    let replay_bottom_reserve = if state.mode == HiveMode::Replay {
+    let bottom_reserve = if state.mode == HiveMode::Replay {
         52.0
+    } else if !state.active_graph().pods.is_empty()
+        || live
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| !s.remote_nodes.is_empty() || !s.host.hostname.is_empty())
+    {
+        44.0
     } else {
         0.0
     };
-    let usable_h = (area.max.y - canvas_top_clear - replay_bottom_reserve).max(160.0);
+    let usable_h = (area.max.y - canvas_top_clear - bottom_reserve).max(160.0);
     state.last_viewport_size = vec2(usable_w, usable_h);
 
     if state.pending_fit_all {
@@ -4616,7 +4623,9 @@ pub fn show_hive_mind_fullscreen(
         action = hud_action;
     }
 
-    // 6B. Slim 38pt Floating Quick-Timelapse Scrubber (ONLY in Replay mode — 0px chrome in Live!)
+    // 6B. Bottom Floating Bar:
+    //   - Replay mode: Slim 38pt Floating Quick-Timelapse Scrubber
+    //   - Live mode: Compact centered Apple Dark Liquid Glass Fleet Legend & Quick-Jump Dock
     if state.mode == HiveMode::Replay {
         let scrub_w = (usable_w - 36.0).clamp(430.0, 740.0).min(area.width() - 28.0);
         let scrub_h = 38.0;
@@ -4629,6 +4638,8 @@ pub fn show_hive_mind_fullscreen(
         if scrub_action != HiveAction::None {
             action = scrub_action;
         }
+    } else {
+        draw_live_fleet_dock(ctx, area, usable_w, glass_mat, state, live);
     }
 
     // 7. Right-Side Slide-Out Liquid Glass Inspector (Order::Bar, strictly below HUD bar)
@@ -6594,6 +6605,387 @@ fn draw_floating_hud_bar(
     }
 
     action
+}
+
+// ---------------------------------------------------------------------------
+// Pass 6B-Live: Floating Color-Coded Fleet Legend & Quick-Jump Dock
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct FleetDockEntry {
+    node_key: String,
+    display_name: String,
+    color: Color,
+    active_threads: usize,
+    live_tps: f64,
+    online: bool,
+    ephemeral: bool,
+    primary_pod_id: Option<String>,
+    primary_pod_pos: Option<Vec2>,
+    is_selected: bool,
+    order_idx: u64,
+}
+
+fn collect_fleet_dock_entries(
+    graph: &HiveGraph,
+    snapshot: Option<&DashboardSnapshot>,
+    selection: Option<&HiveSelection>,
+) -> Vec<FleetDockEntry> {
+    let mut by_key: HashMap<String, FleetDockEntry> = HashMap::new();
+    let local_host = snapshot
+        .map(|s| s.host.hostname.trim())
+        .filter(|h| !h.is_empty());
+
+    let selected_node_key: Option<String> = match selection {
+        Some(HiveSelection::Pod(ep_id)) => graph
+            .pods
+            .get(ep_id)
+            .map(|p| p.node.trim().to_ascii_lowercase()),
+        Some(HiveSelection::Petal(req_id) | HiveSelection::Wire(req_id)) => graph
+            .runs
+            .get(req_id)
+            .map(|r| r.node.trim().to_ascii_lowercase()),
+        _ => None,
+    };
+
+    // 1. Aggregate every live/recent EndpointPod on the canvas with its exact assigned Hive color
+    for pod in graph.pods.values() {
+        let key = pod.node.trim().to_ascii_lowercase();
+        let (threads, combined_tps, _) = graph.pod_endpoint_stats(pod);
+        let disp = if key == "local" {
+            local_host
+                .map(|h| truncate_chars(&h.to_ascii_uppercase(), 9))
+                .unwrap_or_else(|| "LOCAL".to_string())
+        } else {
+            truncate_chars(&pod.node.trim().to_ascii_uppercase(), 9)
+        };
+        let entry = by_key.entry(key.clone()).or_insert_with(|| FleetDockEntry {
+            node_key: key.clone(),
+            display_name: disp,
+            color: pod.color,
+            active_threads: 0,
+            live_tps: 0.0,
+            online: true,
+            ephemeral: false,
+            primary_pod_id: Some(pod.id.clone()),
+            primary_pod_pos: Some(pod.pos),
+            is_selected: selected_node_key.as_deref() == Some(key.as_str()),
+            order_idx: pod.order_idx,
+        });
+        entry.active_threads = entry.active_threads.saturating_add(threads);
+        entry.live_tps += combined_tps;
+        if threads > 0 && combined_tps >= entry.live_tps * 0.5 {
+            entry.primary_pod_id = Some(pod.id.clone());
+            entry.primary_pod_pos = Some(pod.pos);
+        }
+        entry.order_idx = entry.order_idx.min(pod.order_idx);
+    }
+
+    // 2. Merge standby nodes from live telemetry snapshot (`local` + `remote_nodes`)
+    if let Some(snap) = snapshot {
+        let local_key = "local".to_string();
+        by_key.entry(local_key.clone()).or_insert_with(|| {
+            let disp = local_host
+                .map(|h| truncate_chars(&h.to_ascii_uppercase(), 9))
+                .unwrap_or_else(|| "LOCAL".to_string());
+            let col = graph.lookup_node_color("local", "", BackendKind::Unsloth);
+            FleetDockEntry {
+                node_key: local_key.clone(),
+                display_name: disp,
+                color: col,
+                active_threads: 0,
+                live_tps: 0.0,
+                online: true,
+                ephemeral: false,
+                primary_pod_id: None,
+                primary_pod_pos: None,
+                is_selected: false,
+                order_idx: u64::MAX - 2,
+            }
+        });
+
+        for rn in &snap.remote_nodes {
+            let key = rn.name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(existing) = by_key.get_mut(&key) {
+                existing.online = existing.online || rn.online;
+                existing.ephemeral = rn.ephemeral;
+                continue;
+            }
+            let first_model = rn.models.first().map(String::as_str).unwrap_or("");
+            let brand = infer_endpoint_brand(
+                &rn.name,
+                first_model,
+                BackendKind::Remote,
+                Some(&rn.url),
+                local_host,
+            );
+            let col = brand
+                .vendor_color()
+                .unwrap_or_else(|| graph.lookup_node_color(&rn.name, first_model, BackendKind::Remote));
+            by_key.insert(
+                key.clone(),
+                FleetDockEntry {
+                    node_key: key,
+                    display_name: truncate_chars(&rn.name.trim().to_ascii_uppercase(), 9),
+                    color: col,
+                    active_threads: 0,
+                    live_tps: 0.0,
+                    online: rn.online,
+                    ephemeral: rn.ephemeral,
+                    primary_pod_id: None,
+                    primary_pod_pos: None,
+                    is_selected: false,
+                    order_idx: u64::MAX,
+                },
+            );
+        }
+    }
+
+    let mut list: Vec<FleetDockEntry> = by_key.into_values().collect();
+    list.sort_by(|a, b| {
+        let rank = |e: &FleetDockEntry| -> u8 {
+            if e.active_threads > 0 {
+                0
+            } else if e.primary_pod_id.is_some() {
+                1
+            } else if e.online && e.node_key == "local" {
+                2
+            } else if e.online {
+                3
+            } else {
+                4
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| {
+                b.live_tps
+                    .partial_cmp(&a.live_tps)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.order_idx.cmp(&b.order_idx))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    list
+}
+
+fn draw_live_fleet_dock(
+    ctx: &mut Context,
+    area: Rect,
+    usable_w: f32,
+    glass_mat: Material,
+    state: &mut HiveMindState,
+    live: &LiveDataState,
+) {
+    let entries = collect_fleet_dock_entries(
+        &state.live_graph,
+        live.snapshot.as_ref(),
+        state.selection.as_ref(),
+    );
+    if entries.is_empty() {
+        return;
+    }
+
+    let max_dock_w = (usable_w - 68.0).min(area.width() - 68.0);
+    if max_dock_w < 150.0 {
+        return;
+    }
+
+    let name_st = TextStyle::new(9.2).weight(Weight::Semibold).mono();
+    let meta_st = TextStyle::new(8.8).weight(Weight::Medium).mono();
+    let chip_h = 22.0;
+    let chip_gap = 6.0;
+    let dock_pad_x = 10.0;
+
+    // Pre-measure every pill so the dock hugs its exact content width without clipping
+    struct MeasuredChip {
+        entry: FleetDockEntry,
+        meta_text: String,
+        width: f32,
+    }
+    let mut visible: Vec<MeasuredChip> = Vec::new();
+    let mut total_chips_w = 0.0_f32;
+    let avail_inner_w = (max_dock_w - dock_pad_x * 2.0).max(0.0);
+
+    for entry in entries {
+        let meta_text = if entry.active_threads > 1 && entry.live_tps >= 1.0 {
+            format!("{}× {}", entry.active_threads, format_compact_tps(entry.live_tps))
+        } else if entry.active_threads > 1 {
+            format!("{}× live", entry.active_threads)
+        } else if entry.active_threads == 1 && entry.live_tps >= 1.0 {
+            format_compact_tps(entry.live_tps)
+        } else if entry.active_threads == 1 {
+            "prefill".to_string()
+        } else if entry.primary_pod_id.is_some() {
+            "done".to_string()
+        } else if entry.online {
+            "ready".to_string()
+        } else if entry.ephemeral {
+            "idle".to_string()
+        } else {
+            "off".to_string()
+        };
+        let nw = ctx.text.layout(&entry.display_name, &name_st).size.x;
+        let mw = ctx.text.layout(&meta_text, &meta_st).size.x;
+        let w = (19.0 + nw + 6.0 + mw + 10.0).clamp(68.0, 186.0);
+        let next_w = if visible.is_empty() {
+            w
+        } else {
+            total_chips_w + chip_gap + w
+        };
+        if next_w > avail_inner_w {
+            break;
+        }
+        total_chips_w = next_w;
+        visible.push(MeasuredChip {
+            entry,
+            meta_text,
+            width: w,
+        });
+    }
+
+    if visible.is_empty() {
+        return;
+    }
+
+    let dock_w = (total_chips_w + dock_pad_x * 2.0).min(max_dock_w);
+    let dock_h = 32.0;
+    let dock_x = (area.min.x + (usable_w - dock_w) * 0.5)
+        .clamp(area.min.x + 28.0, (area.max.x - 28.0 - dock_w).max(area.min.x + 28.0));
+    let dock_y = area.max.y - dock_h - 12.0;
+    let dock_rect = Rect::from_min_size(vec2(dock_x, dock_y), vec2(dock_w, dock_h));
+
+    let mut clicked_pod: Option<(String, Option<Vec2>)> = None;
+
+    Panel::new("hive_live_fleet_dock", dock_rect)
+        .corner(Corner::Capsule)
+        .material(glass_mat)
+        .padding(0.0)
+        .order(Order::Bar)
+        .show(ctx, |ui| {
+            let avail = ui.available();
+            let row_y = avail.center().y - chip_h * 0.5;
+            let mut x = avail.min.x + dock_pad_x;
+
+            for chip in &visible {
+                let r = Rect::from_min_size(vec2(x, row_y), vec2(chip.width, chip_h));
+                let id = ui.make_id(("hive_dock_chip", &chip.entry.node_key));
+                let clickable = chip.entry.primary_pod_id.is_some();
+                let resp = ui.interact(
+                    id,
+                    r,
+                    if clickable { Sense::Click } else { Sense::Hover },
+                );
+                if resp.hovered && clickable {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if resp.clicked
+                    && let Some(ref pid) = chip.entry.primary_pod_id
+                {
+                    clicked_pod = Some((pid.clone(), chip.entry.primary_pod_pos));
+                }
+
+                let col = chip.entry.color;
+                let active = chip.entry.active_threads > 0;
+                let sel = chip.entry.is_selected;
+
+                let fill_col = if sel {
+                    BG_BLACK.lerp(col, 0.24).alpha(0.90)
+                } else if active {
+                    BG_BLACK.lerp(col, 0.14).alpha(0.84)
+                } else if resp.hovered && clickable {
+                    BG_ELEVATED.alpha(0.88)
+                } else {
+                    BG_BLACK.alpha(0.56)
+                };
+                let stroke_col = if sel {
+                    col.alpha(0.92)
+                } else if active {
+                    col.alpha(if resp.hovered { 0.80 } else { 0.52 })
+                } else if chip.entry.primary_pod_id.is_some() {
+                    col.alpha(if resp.hovered { 0.65 } else { 0.34 })
+                } else if chip.entry.online {
+                    BORDER
+                } else {
+                    BORDER_SUBTLE
+                };
+
+                let name_lay = ui.layout_text(&chip.entry.display_name, &name_st);
+                let meta_lay = ui.layout_text(&chip.meta_text, &meta_st);
+
+                let mut p = ui.painter();
+                p.fill(r, Corner::Capsule, fill_col);
+                p.stroke(r, Corner::Capsule, if sel { 1.3 } else { 1.0 }, stroke_col);
+
+                let dot_c = vec2(r.min.x + 11.0, r.center().y);
+                let dot_col = if active || chip.entry.primary_pod_id.is_some() {
+                    col
+                } else if chip.entry.online {
+                    col.alpha(0.72)
+                } else {
+                    DOT_IDLE
+                };
+                if active {
+                    p.fill(
+                        Rect::from_center_size(dot_c, Vec2::splat(9.5)),
+                        Corner::Capsule,
+                        col.alpha(0.28),
+                    );
+                }
+                p.fill(
+                    Rect::from_center_size(dot_c, Vec2::splat(5.0)),
+                    Corner::Capsule,
+                    dot_col,
+                );
+
+                let name_x = r.min.x + 19.0;
+                let name_col = if active || sel {
+                    col.lerp(TEXT_PRIMARY, 0.45)
+                } else if chip.entry.online || chip.entry.primary_pod_id.is_some() {
+                    TEXT_SECONDARY
+                } else {
+                    TEXT_MUTED
+                };
+                p.text(
+                    vec2(name_x, r.center().y - name_lay.size.y * 0.5),
+                    &name_lay,
+                    name_col,
+                );
+
+                let meta_x = name_x + name_lay.size.x + 6.0;
+                let meta_col = if active {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                };
+                p.text(
+                    vec2(meta_x, r.center().y - meta_lay.size.y * 0.5),
+                    &meta_lay,
+                    meta_col,
+                );
+
+                x += chip.width + chip_gap;
+            }
+        });
+
+    if let Some((pod_id, pod_pos)) = clicked_pod {
+        let already_selected =
+            matches!(&state.selection, Some(HiveSelection::Pod(id)) if id == &pod_id);
+        if already_selected {
+            state.selection = None;
+        } else {
+            state.selection = Some(HiveSelection::Pod(pod_id));
+            if !state.auto_fit
+                && let Some(pos) = pod_pos
+            {
+                state.camera.target_pan = pos;
+            }
+        }
+        ctx.request_repaint();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10255,5 +10647,26 @@ mod tests {
 
         state.live_graph.clear();
         assert!(state.live_graph.fleet_tps_history.is_empty());
+    }
+
+    #[test]
+    fn fleet_dock_collects_active_and_standby_nodes_with_consistent_colors() {
+        let mut state = HiveMindState::default();
+        state.seed_demo_burst();
+        let entries = collect_fleet_dock_entries(&state.live_graph, None, None);
+        assert_eq!(entries.len(), 4, "demo burst has 4 distinct endpoint nodes");
+        // Active streaming endpoints sort ahead of terminal/standby nodes by live TPS desc
+        assert!(entries[0].active_threads > 0);
+        assert!(entries[0].live_tps >= entries[1].live_tps);
+        for e in &entries {
+            assert!(e.primary_pod_id.is_some());
+            let pod = &state.live_graph.pods[e.primary_pod_id.as_ref().unwrap()];
+            assert_eq!(
+                e.color.to_hex(),
+                pod.color.to_hex(),
+                "dock chip color for {} must match endpoint pod color",
+                e.display_name
+            );
+        }
     }
 }
