@@ -553,13 +553,15 @@ impl ReplaySchedule {
         let mut sorted: Vec<LlmSpanSummary> = spans.to_vec();
         sorted.sort_by_key(|s| s.started_at_ms);
 
-        // Merge overlapping active intervals so any silent gap > 2.5s collapses to 0.5s.
+        // Merge overlapping active intervals so any silent gap > 2.5s collapses to 0.5s,
+        // while keeping active runs at exact 1:1 wall-clock ratios so sequential calls
+        // NEVER artificially overlap into fake concurrent subagent petals.
         let mut bursts: Vec<(i64, i64)> = Vec::new();
         for s in &sorted {
             let st = s.started_at_ms;
             let en = s
                 .ended_at_ms
-                .max(st + (s.latency_ms.round() as i64).max(400));
+                .max(st + (s.latency_ms.round() as i64).max(1));
             if let Some(last) = bursts.last_mut()
                 && st <= last.1 + REPLAY_IDLE_GAP_THRESHOLD_MS
             {
@@ -578,7 +580,7 @@ impl ReplaySchedule {
                 let comp_gap = if raw_gap_ms > REPLAY_IDLE_GAP_THRESHOLD_MS {
                     REPLAY_COMPRESSED_GAP_S
                 } else {
-                    (raw_gap_ms as f32 / 1000.0).max(0.05)
+                    (raw_gap_ms as f32 / 1000.0).max(0.001)
                 };
                 segments.push(ReplayTimeSegment {
                     comp_start_s: comp_cursor,
@@ -588,7 +590,7 @@ impl ReplaySchedule {
                 });
                 comp_cursor += comp_gap;
             }
-            let raw_dur_s = ((b_end - b_start).max(500) as f32 / 1000.0).min(18.0);
+            let raw_dur_s = ((b_end - b_start).max(1) as f32 / 1000.0).max(0.05);
             segments.push(ReplayTimeSegment {
                 comp_start_s: comp_cursor,
                 comp_end_s: comp_cursor + raw_dur_s,
@@ -618,8 +620,8 @@ impl ReplaySchedule {
             let st = map_wall_to_comp(span.started_at_ms, &segments);
             let raw_end = span
                 .ended_at_ms
-                .max(span.started_at_ms + (span.latency_ms.round() as i64).max(400));
-            let en = map_wall_to_comp(raw_end, &segments).max(st + 0.75);
+                .max(span.started_at_ms + (span.latency_ms.round() as i64).max(1));
+            let en = map_wall_to_comp(raw_end, &segments).max(st + 0.001);
             let tok = lerp(st, en, 0.36);
             max_comp = max_comp.max(en + 0.6);
             items.push(ReplayScheduleItem {
@@ -1418,6 +1420,24 @@ impl HiveGraph {
                     if !pod.run_ids.contains(&canon_id) {
                         pod.run_ids.push(canon_id.clone());
                     }
+                    // Keep pod.run_ids bounded so long replays stay O(1) and old terminal runs can prune
+                    const MAX_POD_HISTORY_RUNS: usize = 10;
+                    if pod.run_ids.len() > MAX_POD_HISTORY_RUNS {
+                        let excess = pod.run_ids.len() - MAX_POD_HISTORY_RUNS;
+                        let mut dropped = 0usize;
+                        pod.run_ids.retain(|rid| {
+                            if dropped < excess
+                                && rid != &pod.primary_run_id
+                                && !self.petals.contains_key(rid)
+                                && self.runs.get(rid).is_none_or(|r| r.phase.is_terminal())
+                            {
+                                dropped += 1;
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
                     pod.backend = *backend;
                     pod.brand = brand;
                     pod.color = assigned_color;
@@ -1648,6 +1668,9 @@ impl HiveGraph {
 
                 let ep_id = run.endpoint_id.clone();
                 let wire = self.wire_anims.entry(canon_id.clone()).or_default();
+                wire.travel_t = 1.0;
+                wire.impact_triggered = true;
+                wire.prompt_packet = None;
                 wire.flash_t = 1.0;
                 wire.flash_is_error = !*ok;
 
@@ -2415,14 +2438,15 @@ impl HiveGraph {
                         needs_fast_repaint = true;
                     }
                 } else if let Some(max_s) = cooldown_limit {
+                    let fade_span = FADE_OUT_SECS.min(max_s * 0.55).max(0.15);
                     petal.cooldown_elapsed += dt;
-                    let fade_start = (max_s - FADE_OUT_SECS).max(0.0);
+                    let fade_start = (max_s - fade_span).max(0.0);
                     if petal.cooldown_elapsed >= max_s {
                         expired_petals.push(rid);
                         needs_fast_repaint = true;
                     } else if petal.cooldown_elapsed >= fade_start {
-                        let rem = (max_s - petal.cooldown_elapsed).clamp(0.0, FADE_OUT_SECS);
-                        petal.fade_t = (rem / FADE_OUT_SECS).clamp(0.0, 1.0);
+                        let rem = (max_s - petal.cooldown_elapsed).clamp(0.0, fade_span);
+                        petal.fade_t = (rem / fade_span).clamp(0.0, 1.0);
                         needs_fast_repaint = true;
                     } else {
                         petal.fade_t = 1.0;
@@ -2483,14 +2507,15 @@ impl HiveGraph {
                         needs_fast_repaint = true;
                     }
                 } else if let Some(max_s) = cooldown_limit {
+                    let fade_span = FADE_OUT_SECS.min(max_s * 0.55).max(0.15);
                     pod.cooldown_elapsed += dt;
-                    let fade_start = (max_s - FADE_OUT_SECS).max(0.0);
+                    let fade_start = (max_s - fade_span).max(0.0);
                     if pod.cooldown_elapsed >= max_s {
                         expired_pods.push(pid);
                         needs_fast_repaint = true;
                     } else if pod.cooldown_elapsed >= fade_start {
-                        let rem = (max_s - pod.cooldown_elapsed).clamp(0.0, FADE_OUT_SECS);
-                        pod.fade_t = (rem / FADE_OUT_SECS).clamp(0.0, 1.0);
+                        let rem = (max_s - pod.cooldown_elapsed).clamp(0.0, fade_span);
+                        pod.fade_t = (rem / fade_span).clamp(0.0, 1.0);
                         needs_fast_repaint = true;
                     } else {
                         pod.fade_t = 1.0;
@@ -3691,12 +3716,14 @@ impl HiveMindState {
             updated_at_ms: self.replay.schedule.wall_ms_at(clamped).unwrap_or(0),
         };
 
+        // Process recent & active events in strict chronological order (Complete before Dispatch
+        // on equal timestamps) so sequential calls NEVER overlap into fake Ring-2 petals.
         let items = self.replay.schedule.items.clone();
-        for item in &items {
+        let mut events: Vec<(f32, u8, usize)> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
             if item.comp_start_s > clamped {
                 continue;
             }
-            // Skip spans that completed far earlier than the replay cooldown window
             let completed_ago = clamped - item.comp_end_s;
             if completed_ago > 18.0 {
                 self.replay
@@ -3710,47 +3737,79 @@ impl HiveMindState {
                     .insert(item.span.span_id.clone());
                 continue;
             }
-
-            let dispatch = span_to_dispatch_event(&item.span);
-            self.replay_graph.ingest_event(&dispatch, snapshot);
-            self.replay
-                .emitted_dispatches
-                .insert(item.span.span_id.clone());
-
+            events.push((item.comp_start_s, 1, idx));
             if item.comp_token_s <= clamped {
-                let tok = span_to_token_event(&item.span);
-                self.replay_graph.ingest_event(&tok, snapshot);
-                self.replay
-                    .emitted_tokens
-                    .insert(item.span.span_id.clone());
+                events.push((item.comp_token_s, 2, idx));
             }
-
             if item.comp_end_s <= clamped {
-                let comp = span_to_complete_event(&item.span);
-                self.replay_graph.ingest_event(&comp, snapshot);
-                self.replay
-                    .emitted_completes
-                    .insert(item.span.span_id.clone());
-                if let Some(w) = self.replay_graph.wire_anims.get_mut(&item.span.span_id) {
+                events.push((item.comp_end_s, 0, idx));
+            }
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+        for (_, kind, idx) in events {
+            let item = &items[idx];
+            let sid = &item.span.span_id;
+            match kind {
+                0 => {
+                    self.replay.emitted_completes.insert(sid.clone());
+                    self.replay_graph
+                        .ingest_event(&span_to_complete_event(&item.span), snapshot);
+                }
+                1 => {
+                    self.replay.emitted_dispatches.insert(sid.clone());
+                    self.replay_graph
+                        .ingest_event(&span_to_dispatch_event(&item.span), snapshot);
+                }
+                _ => {
+                    self.replay.emitted_tokens.insert(sid.clone());
+                    self.replay_graph
+                        .ingest_event(&span_to_token_event(&item.span), snapshot);
+                }
+            }
+        }
+
+        // Prune stale historical petals that already completed well before the seek head
+        // (keep active petals, petals completed within 2.5s, and recent error petals within 5.0s).
+        let stale_petals: Vec<String> = items
+            .iter()
+            .filter(|it| {
+                let ago = clamped - it.comp_end_s;
+                let max_trail = if !it.span.status_ok { 5.0 } else { 2.5 };
+                ago > max_trail && self.replay_graph.petals.contains_key(&it.span.span_id)
+            })
+            .map(|it| it.span.span_id.clone())
+            .collect();
+        for sid in stale_petals {
+            self.replay_graph.petals.remove(&sid);
+            self.replay_graph.wire_anims.remove(&sid);
+        }
+
+        for item in &items {
+            if item.comp_start_s > clamped {
+                continue;
+            }
+            if let Some(w) = self.replay_graph.wire_anims.get_mut(&item.span.span_id) {
+                if item.comp_end_s <= clamped {
                     w.travel_t = 1.0;
                     w.impact_triggered = true;
                     w.prompt_packet = None;
-                }
-            } else if let Some(w) = self.replay_graph.wire_anims.get_mut(&item.span.span_id) {
-                let flight = clamped - item.comp_start_s;
-                w.travel_t = (flight / 0.35).clamp(0.35, 1.0);
-                w.impact_triggered = w.travel_t >= 0.95;
-                if flight < 0.95 {
-                    w.prompt_packet = Some(PromptPacket {
-                        t: (flight / 0.95).clamp(0.12, 0.88),
-                        speed: 0.95,
-                        snippet: truncate_chars(
-                            &collapse_whitespace(&item.span.input_preview),
-                            20,
-                        ),
-                    });
                 } else {
-                    w.prompt_packet = None;
+                    let flight = clamped - item.comp_start_s;
+                    w.travel_t = (flight / 0.35).clamp(0.35, 1.0);
+                    w.impact_triggered = w.travel_t >= 0.95;
+                    if flight < 0.95 {
+                        w.prompt_packet = Some(PromptPacket {
+                            t: (flight / 0.95).clamp(0.12, 0.88),
+                            speed: 0.95,
+                            snippet: truncate_chars(
+                                &collapse_whitespace(&item.span.input_preview),
+                                20,
+                            ),
+                        });
+                    } else {
+                        w.prompt_packet = None;
+                    }
                 }
             }
         }
@@ -3776,7 +3835,7 @@ impl HiveMindState {
         {
             return false;
         }
-        let speed_rate = REPLAY_SPEEDS[self.replay.speed_idx] / 10.0;
+        let speed_rate = REPLAY_SPEEDS[self.replay.speed_idx];
         self.replay.playhead_s += dt * speed_rate;
         let total = self.replay.schedule.total_compressed_s;
         if self.replay.playhead_s >= total {
@@ -3786,22 +3845,42 @@ impl HiveMindState {
 
         let head = self.replay.playhead_s;
         let items = self.replay.schedule.items.clone();
-        for item in &items {
+        // Sort all due events chronologically (Complete=0 before Dispatch=1 before Token=2)
+        // so high-speed frame steps faithfully preserve true wall-clock concurrency.
+        let mut due: Vec<(f32, u8, usize)> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
             let sid = &item.span.span_id;
             if item.comp_start_s <= head && !self.replay.emitted_dispatches.contains(sid) {
-                self.replay.emitted_dispatches.insert(sid.clone());
-                self.replay_graph
-                    .ingest_event(&span_to_dispatch_event(&item.span), snapshot);
+                due.push((item.comp_start_s, 1, idx));
             }
             if item.comp_token_s <= head && !self.replay.emitted_tokens.contains(sid) {
-                self.replay.emitted_tokens.insert(sid.clone());
-                self.replay_graph
-                    .ingest_event(&span_to_token_event(&item.span), snapshot);
+                due.push((item.comp_token_s, 2, idx));
             }
             if item.comp_end_s <= head && !self.replay.emitted_completes.contains(sid) {
-                self.replay.emitted_completes.insert(sid.clone());
-                self.replay_graph
-                    .ingest_event(&span_to_complete_event(&item.span), snapshot);
+                due.push((item.comp_end_s, 0, idx));
+            }
+        }
+        due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+        for (_, kind, idx) in due {
+            let item = &items[idx];
+            let sid = &item.span.span_id;
+            match kind {
+                0 => {
+                    self.replay.emitted_completes.insert(sid.clone());
+                    self.replay_graph
+                        .ingest_event(&span_to_complete_event(&item.span), snapshot);
+                }
+                1 => {
+                    self.replay.emitted_dispatches.insert(sid.clone());
+                    self.replay_graph
+                        .ingest_event(&span_to_dispatch_event(&item.span), snapshot);
+                }
+                _ => {
+                    self.replay.emitted_tokens.insert(sid.clone());
+                    self.replay_graph
+                        .ingest_event(&span_to_token_event(&item.span), snapshot);
+                }
             }
         }
         self.replay_graph.orchestrator.updated_at_ms =
@@ -4237,6 +4316,15 @@ impl HiveMindState {
         let anim_time = self.anim_time;
         let mut sel = self.selection.clone();
 
+        let replay_cooldown = if !self.replay.playing {
+            None
+        } else {
+            cooldown.map(|max_s| {
+                let speed = REPLAY_SPEEDS[self.replay.speed_idx];
+                (max_s * 0.45 / (speed / 10.0).powf(0.55)).clamp(0.45, max_s)
+            })
+        };
+
         let graph_moving = match self.mode {
             HiveMode::Live => self.live_graph.tick(
                 dt,
@@ -4249,7 +4337,7 @@ impl HiveMindState {
             HiveMode::Replay => self.replay_graph.tick(
                 dt,
                 anim_time,
-                cooldown,
+                replay_cooldown,
                 pinned_key.as_deref(),
                 &hovered,
                 &mut sel,
@@ -4507,13 +4595,16 @@ pub fn show_hive_mind_fullscreen(
             }
             ctx.request_repaint();
         }
+        let step_s = (REPLAY_SPEEDS[state.replay.speed_idx] * 2.0)
+            .min((state.replay.schedule.total_compressed_s * 0.15).max(1.5))
+            .max(1.5);
         if ctx.input.take_key(Key::Left) {
-            let target = (state.replay.playhead_s - 2.0).max(0.0);
+            let target = (state.replay.playhead_s - step_s).max(0.0);
             state.seek_replay(target, live.snapshot.as_ref());
             ctx.request_repaint();
         }
         if ctx.input.take_key(Key::Right) {
-            let target = (state.replay.playhead_s + 2.0)
+            let target = (state.replay.playhead_s + step_s)
                 .min(state.replay.schedule.total_compressed_s);
             state.seek_replay(target, live.snapshot.as_ref());
             ctx.request_repaint();
@@ -12383,5 +12474,98 @@ mod tests {
             .find(|w| !w.is_ring2 && w.request_id.contains("local"))
             .expect("demo burst has local Ring-1 wire");
         assert!(!local_wire.is_hovered, "unrelated wires should stay unhovered");
+    }
+
+    #[test]
+    fn replay_preserves_true_wall_clock_concurrency_without_fake_petal_explosion() {
+        // 120 sequential back-to-back ChatCompletions over 60 minutes (0.5s gap < 2.5s merge
+        // threshold!) plus ONE genuine 3-way parallel burst at the end.
+        let base = 1_700_000_000_000_i64;
+        let mut spans = Vec::new();
+        let mut cursor = base;
+        for i in 0..120i64 {
+            let dur = 29_500_i64; // 29.5s each, 0.5s gap -> 60 minutes in 1 continuous burst
+            spans.push(LlmSpanSummary {
+                span_id: format!("seq-{i}"),
+                trace_id: format!("tr-{i}"),
+                started_at_ms: cursor,
+                ended_at_ms: cursor + dur,
+                latency_ms: dur as f64,
+                node: "local".to_string(),
+                model: "Ornith-1.5-35B-A3B".to_string(),
+                status_ok: true,
+                status_code: Some(200),
+                decode_tps: Some(95.0),
+                completion_tokens: 400,
+                ..Default::default()
+            });
+            cursor += dur + 500;
+        }
+        let seq_end_wall = cursor;
+
+        // Genuine 3-way parallel burst on the same endpoint (1 Pod + 2 Petals)
+        for p in 0..3i64 {
+            spans.push(LlmSpanSummary {
+                span_id: format!("par-{p}"),
+                trace_id: format!("tr-par-{p}"),
+                started_at_ms: seq_end_wall + 5_000 + p * 400,
+                ended_at_ms: seq_end_wall + 25_000 + p * 400,
+                latency_ms: 20_000.0,
+                node: "local".to_string(),
+                model: "Ornith-1.5-35B-A3B".to_string(),
+                status_ok: true,
+                status_code: Some(200),
+                decode_tps: Some(42.0),
+                completion_tokens: 300,
+                ..Default::default()
+            });
+        }
+
+        let mut state = HiveMindState {
+            mode: HiveMode::Replay,
+            ..Default::default()
+        };
+        state.replay.speed_idx = 3; // 120× fastest speed
+        state.replay.playing = true;
+        state.replay.schedule = ReplaySchedule::build(&spans);
+        let par_start_s = state.replay.schedule.items[120].comp_start_s;
+
+        // Every sequential span must strictly end BEFORE the next sequential span starts
+        for i in 0..119 {
+            assert!(
+                state.replay.schedule.items[i].comp_end_s
+                    < state.replay.schedule.items[i + 1].comp_start_s,
+                "sequential spans {i} and {} must not overlap in compressed time",
+                i + 1
+            );
+        }
+
+        // Step across the entire 60-minute sequential run at 120× speed: ZERO fake petals!
+        state.seek_replay(0.0, None);
+        let mut max_petals_during_seq = 0usize;
+        while state.replay.playhead_s < par_start_s - 0.1 && state.replay.playing {
+            state.tick(0.05, None);
+            if state.replay.playhead_s < par_start_s {
+                max_petals_during_seq = max_petals_during_seq.max(state.replay_graph.petals.len());
+            }
+        }
+        assert_eq!(
+            max_petals_during_seq, 0,
+            "120 back-to-back sequential ChatCompletions must produce 0 fake petals"
+        );
+
+        // Scrubbing into the middle of the sequential run must also show 1 Pod and 0 Petals
+        state.seek_replay(par_start_s * 0.5, None);
+        assert_eq!(state.replay_graph.pods.len(), 1);
+        assert_eq!(state.replay_graph.petals.len(), 0);
+
+        // Scrubbing into the genuine 3-way parallel burst MUST show 1 Pod + 2 Petals!
+        state.seek_replay(par_start_s + 5.0, None);
+        assert_eq!(state.replay_graph.pods.len(), 1);
+        assert_eq!(
+            state.replay_graph.petals.len(),
+            2,
+            "genuine 3-way parallel requests must show 1 Pod + 2 Ring-2 Petals"
+        );
     }
 }
