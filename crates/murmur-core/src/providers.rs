@@ -258,29 +258,31 @@ pub fn default_sdk_snippets(gateway_base_url: &str) -> Vec<SdkConnectSnippet> {
     let base = gateway_base_url.trim_end_matches('/');
     vec![
         SdkConnectSnippet {
-            name: "Claude Code / Anthropic SDK".to_string(),
-            protocol: "POST /v1/messages".to_string(),
-            env_hint: format!("ANTHROPIC_BASE_URL={base} ANTHROPIC_API_KEY=local"),
+            name: "Any OpenTelemetry / OpenInference SDK (Multi-Hop Trees)".to_string(),
+            protocol: "POST /v1/traces (OTLP JSON & Protobuf)".to_string(),
+            env_hint: format!(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT={base}/v1/traces PHOENIX_COLLECTOR_ENDPOINT={base}"
+            ),
         },
         SdkConnectSnippet {
-            name: "OpenAI / Codex / Agents SDK / DSPy / LangChain".to_string(),
+            name: "Any OpenAI-Compatible SDK".to_string(),
             protocol: "POST /v1/chat/completions & /v1/responses".to_string(),
             env_hint: format!("OPENAI_BASE_URL={base}/v1 OPENAI_API_KEY=local"),
         },
         SdkConnectSnippet {
-            name: "Google GenAI SDK (google-genai)".to_string(),
+            name: "Any Anthropic Messages SDK".to_string(),
+            protocol: "POST /v1/messages".to_string(),
+            env_hint: format!("ANTHROPIC_BASE_URL={base} ANTHROPIC_API_KEY=local"),
+        },
+        SdkConnectSnippet {
+            name: "Any Google GenAI SDK".to_string(),
             protocol: "POST /v1beta/models/{model}:generateContent".to_string(),
             env_hint: format!("http_options={{\"base_url\": \"{base}\"}}"),
         },
         SdkConnectSnippet {
-            name: "OpenTelemetry / Phoenix / LangGraph".to_string(),
-            protocol: "POST /v1/traces".to_string(),
-            env_hint: format!("PHOENIX_COLLECTOR_ENDPOINT={base}"),
-        },
-        SdkConnectSnippet {
-            name: "Custom Orchestrator -> Swarm".to_string(),
-            protocol: "X-Murmur-* headers / POST /api/v1/swarm/events".to_string(),
-            env_hint: format!("curl -X POST {base}/api/v1/swarm/events -d '{{\"orchestrator\":\"MyAgent\",\"goal\":\"...\"}}'"),
+            name: "Any MCP Client / Custom Orchestrator".to_string(),
+            protocol: "Streamable HTTP /mcp & POST /api/v1/swarm/events".to_string(),
+            env_hint: format!("{base}/mcp"),
         },
     ]
 }

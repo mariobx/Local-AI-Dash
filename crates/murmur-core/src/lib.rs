@@ -10,6 +10,7 @@ pub mod models;
 pub mod orchestrator;
 pub mod providers;
 pub mod store;
+pub mod tasks;
 pub mod telemetry;
 pub mod traces;
 
@@ -67,6 +68,11 @@ pub use store::{
     HistoryWindow, METRIC_COLUMNS, ModelProfileEntry, TelemetrySample, TelemetryStore,
     aggregate_coding_evals_with_profiles, append_coding_eval, load_coding_evals_and_profiles,
     load_model_profiles, normalize_eval_model_key,
+};
+pub use tasks::{
+    ScheduleTaskRequest, ScheduledTaskRecord, TaskActionKind, TaskActionRequest,
+    TaskActionResponse, TaskOrbState, TaskTriggerKind, TasksListResponse, compute_next_run_ms,
+    format_countdown,
 };
 pub use telemetry::{
     BatteryStatus, HardwareSnapshot, HostProfile, InferenceMetrics, SensorKind, SensorReading,

@@ -5,13 +5,17 @@ use std::collections::BTreeMap;
 
 /// Orchestrator execution mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OrchestratorMode {
     /// No orchestration.
     #[default]
+    #[serde(alias = "Off")]
     Off,
     /// Full orchestration.
+    #[serde(alias = "Orchestrate")]
     Orchestrate,
     /// Triage only.
+    #[serde(alias = "Triage")]
     Triage,
 }
 
@@ -38,13 +42,17 @@ impl OrchestratorMode {
 
 /// Routing scope for orchestration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RoutingScope {
     /// Local only.
     #[default]
+    #[serde(alias = "LocalOnly", alias = "local")]
     LocalOnly,
     /// All nodes.
+    #[serde(alias = "All", alias = "hybrid")]
     All,
     /// Cloud only.
+    #[serde(alias = "CloudOnly", alias = "cloud")]
     CloudOnly,
 }
 
@@ -71,19 +79,26 @@ impl RoutingScope {
 
 /// Kinds of tasks the orchestrator can route.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     /// Code generation.
     #[default]
+    #[serde(alias = "Code")]
     Code,
     /// Bug fix.
+    #[serde(alias = "Fix")]
     Fix,
     /// Testing.
+    #[serde(alias = "Test")]
     Test,
     /// Markdown documentation.
+    #[serde(alias = "Markdown")]
     Markdown,
     /// Architecture.
+    #[serde(alias = "Architecture")]
     Architecture,
     /// Security.
+    #[serde(alias = "Security")]
     Security,
 }
 

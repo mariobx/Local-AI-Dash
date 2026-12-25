@@ -11,11 +11,11 @@ use murmur_core::{
     AppConfig, BackendKind, CodingEvalRecord, CodingEvalsResponse, DashboardSnapshot,
     HardwareSnapshot, HostProfile, InferenceMetrics, LlmSpanRecord, MemoryHeadroom,
     ModelCapabilityPrior, ModelProfileEntry, ModelRegistry, OrchestratorMode,
-    OrchestratorModeUpdateRequest, ProfileSetRequest, RemoteNode, RoutingScope, StreamEvent,
-    SwarmEvent, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary, SwarmSnapshotResponse,
-    SwarmTokenKind, TelemetryCollector, TelemetryStore, WorkspacePolicy,
-    aggregate_coding_evals_with_profiles, compose_orchestrator_id, load_model_profiles,
-    split_orchestrator_id, truncate_utf8,
+    OrchestratorModeUpdateRequest, ProfileSetRequest, RemoteNode, RoutingScope,
+    ScheduledTaskRecord, StreamEvent, SwarmEvent, SwarmOrchestratorState, SwarmPhase,
+    SwarmRunSummary, SwarmSnapshotResponse, SwarmTokenKind, TaskOrbState, TelemetryCollector,
+    TelemetryStore, WorkspacePolicy, aggregate_coding_evals_with_profiles, compose_orchestrator_id,
+    load_model_profiles, split_orchestrator_id, truncate_utf8,
 };
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tracing::{info, warn};
@@ -415,6 +415,8 @@ pub struct SwarmTracker {
     /// for active streaming runs so `/api/v1/swarm/state` exposes real-time token counts
     /// before `SwarmEvent::Complete` delivers exact server `usage`.
     live_token_acc: HashMap<String, (f64, f64)>,
+    /// Active & recently-completed scheduled Task Orbs keyed by task ID.
+    tasks: BTreeMap<String, ScheduledTaskRecord>,
 }
 
 impl SwarmTracker {
@@ -1126,6 +1128,13 @@ impl SwarmTracker {
                     run.correlation_id = correlation_id.clone();
                 }
             }
+            SwarmEvent::TaskOrb {
+                ts_ms: _,
+                task,
+                heartbeat: _,
+            } => {
+                self.tasks.insert(task.id.clone(), (**task).clone());
+            }
         }
         self.prune(now_ms);
         Some(event.clone())
@@ -1146,6 +1155,7 @@ impl SwarmTracker {
             orchestrator: self.orchestrator.clone(),
             orchestrators,
             runs,
+            tasks: self.tasks.values().cloned().collect(),
         }
     }
 
@@ -1213,6 +1223,21 @@ impl SwarmTracker {
                     .values()
                     .any(|r| r.orchestrator.trim().to_ascii_lowercase() == *k)
                 || now_ms.saturating_sub(orch.updated_at_ms) <= HIVE_TERMINAL_TTL_MS
+        });
+
+        // Prune killed Task Orbs after 3s and ephemeral one-shot terminal Task Orbs after 12s.
+        // Recurring Armed/Waiting/Paused/Running tasks stay indefinitely until killed.
+        self.tasks.retain(|_, t| {
+            let age_ms = now_ms.saturating_sub(t.updated_at_ms);
+            if t.state == TaskOrbState::Killed {
+                return age_ms <= 3_000;
+            }
+            if t.ephemeral_oneshot
+                && matches!(t.state, TaskOrbState::Done | TaskOrbState::Failed)
+            {
+                return age_ms <= 12_000;
+            }
+            true
         });
     }
 }
@@ -1296,6 +1321,8 @@ pub struct DaemonState {
     subagent_convs: Mutex<HashMap<String, ActiveSubagentConv>>,
     known_parent_convs: Mutex<HashMap<String, i64>>,
     external_subagents: Mutex<HashMap<String, ExternalSubagentEntry>>,
+    tasks_global_paused: AtomicBool,
+    external_tasks: Mutex<HashMap<String, ScheduledTaskRecord>>,
     next_request_seq: AtomicU64,
 }
 
@@ -1362,6 +1389,17 @@ impl DaemonState {
         let initial_remote_nodes = config.remote_nodes.clone();
         let initial_setup_completed = config.ui.setup_completed;
 
+        let mut initial_hive = SwarmTracker::default();
+        if let Ok(guard) = store.lock()
+            && let Ok(persisted_tasks) = guard.list_scheduled_tasks()
+        {
+            for task in persisted_tasks {
+                if task.state != TaskOrbState::Killed {
+                    initial_hive.tasks.insert(task.id.clone(), task);
+                }
+            }
+        }
+
         Self {
             config,
             config_path: None,
@@ -1380,12 +1418,14 @@ impl DaemonState {
             latest_hardware: Arc::new(RwLock::new(initial_hw)),
             latest_snapshot: Arc::new(RwLock::new(None)),
             runtime: Arc::new(Mutex::new(RuntimeMetrics::default())),
-            hive: Mutex::new(SwarmTracker::default()),
+            hive: Mutex::new(initial_hive),
             coding_eval_cache: Mutex::new(CodingEvalCache::default()),
             pending_subagent_launches: Mutex::new(Vec::new()),
             subagent_convs: Mutex::new(HashMap::new()),
             known_parent_convs: Mutex::new(HashMap::new()),
             external_subagents: Mutex::new(HashMap::new()),
+            tasks_global_paused: AtomicBool::new(false),
+            external_tasks: Mutex::new(HashMap::new()),
             next_request_seq: AtomicU64::new(1),
         }
     }
@@ -1431,6 +1471,131 @@ impl DaemonState {
 
     pub fn set_setup_completed(&self, done: bool) {
         self.setup_completed.store(done, Ordering::Relaxed);
+    }
+
+    pub fn tasks_global_paused(&self) -> bool {
+        self.tasks_global_paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tasks_global_paused(&self, paused: bool) {
+        self.tasks_global_paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Merges persisted native SQLite scheduled tasks with live external Task Orbs,
+    /// sorted by `updated_at_ms` desc, filtering out killed tasks older than 10s.
+    pub fn list_all_tasks(&self) -> Vec<ScheduledTaskRecord> {
+        let now_ms = now_epoch_ms();
+        let mut by_id: HashMap<String, ScheduledTaskRecord> = HashMap::new();
+        if let Ok(guard) = self.store.lock()
+            && let Ok(persisted) = guard.list_scheduled_tasks()
+        {
+            for t in persisted {
+                by_id.insert(t.id.clone(), t);
+            }
+        }
+        if let Ok(ext) = self.external_tasks.lock() {
+            for (k, v) in ext.iter() {
+                by_id.insert(k.clone(), v.clone());
+            }
+        }
+        let mut list: Vec<ScheduledTaskRecord> = by_id
+            .into_values()
+            .filter(|t| {
+                !(t.state == TaskOrbState::Killed
+                    && now_ms.saturating_sub(t.updated_at_ms) > 10_000)
+            })
+            .collect();
+        list.sort_by_key(|t| std::cmp::Reverse(t.updated_at_ms));
+        list
+    }
+
+    pub fn get_task(&self, id: &str) -> Option<ScheduledTaskRecord> {
+        if let Ok(ext) = self.external_tasks.lock()
+            && let Some(t) = ext.get(id)
+        {
+            return Some(t.clone());
+        }
+        if let Ok(guard) = self.store.lock()
+            && let Ok(persisted) = guard.list_scheduled_tasks()
+        {
+            return persisted.into_iter().find(|t| t.id == id);
+        }
+        None
+    }
+
+    /// Persists native tasks (`!is_external`) to SQLite or stores external tasks in memory,
+    /// and always broadcasts `SwarmEvent::TaskOrb` so the Swarm visualizer stays in sync.
+    pub fn upsert_scheduled_task(&self, task: &ScheduledTaskRecord, heartbeat: bool) {
+        if !task.is_external {
+            if let Ok(guard) = self.store.lock()
+                && let Err(err) = guard.upsert_scheduled_task(task)
+            {
+                warn!(error = %err, task_id = %task.id, "failed to persist scheduled task");
+            }
+        } else if let Ok(mut ext) = self.external_tasks.lock() {
+            ext.insert(task.id.clone(), task.clone());
+        }
+        self.record_swarm_event(SwarmEvent::TaskOrb {
+            ts_ms: now_epoch_ms(),
+            task: Box::new(task.clone()),
+            heartbeat,
+        });
+    }
+
+    /// Removes a task from SQLite / `external_tasks` and emits a `Killed` `TaskOrb` event.
+    pub fn delete_task(&self, id: &str) -> bool {
+        let mut removed = self.get_task(id);
+        let mut existed = false;
+        if let Ok(mut ext) = self.external_tasks.lock()
+            && let Some(t) = ext.remove(id)
+        {
+            removed = Some(t);
+            existed = true;
+        }
+        if let Ok(guard) = self.store.lock()
+            && let Ok(deleted) = guard.delete_scheduled_task(id)
+            && deleted
+        {
+            existed = true;
+        }
+        if let Some(mut task) = removed {
+            task.state = TaskOrbState::Killed;
+            task.updated_at_ms = now_epoch_ms();
+            self.record_swarm_event(SwarmEvent::TaskOrb {
+                ts_ms: task.updated_at_ms,
+                task: Box::new(task),
+                heartbeat: false,
+            });
+        }
+        existed
+    }
+
+    /// Resolves an OTLP `project_name` to a live workspace-matched Orchestrator Core if active.
+    pub fn resolve_otlp_orchestrator(&self, project_name: &str) -> String {
+        let trimmed = project_name.trim();
+        if !trimmed.is_empty()
+            && let Ok(tracker) = self.hive.lock()
+        {
+            let norm = trimmed.to_ascii_lowercase();
+            let matched = tracker
+                .orchestrators
+                .values()
+                .filter(|o| {
+                    o.workspace
+                        .as_deref()
+                        .is_some_and(|w| w.trim().to_ascii_lowercase() == norm)
+                })
+                .max_by_key(|o| (!o.status.eq_ignore_ascii_case("idle"), o.updated_at_ms))
+                .map(|o| o.name.clone());
+            if let Some(name) = matched {
+                return name;
+            }
+        }
+        if trimmed.is_empty() {
+            "OTLP".to_string()
+        } else {
+            trimmed.to_string()
+        }
     }
 
     /// Updates the in-memory Swarm tracker and broadcasts the canonicalized event over `/api/v1/stream`.

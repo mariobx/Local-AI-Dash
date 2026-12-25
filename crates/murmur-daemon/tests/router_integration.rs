@@ -2883,6 +2883,7 @@ async fn swarm_proxy_headers_sse_tokens_remote_correlation_and_error_completion(
                     assert!(trace_id.is_some());
                     saw_complete = true;
                 }
+                SwarmEvent::TaskOrb { .. } => {}
             }
         }
     }
@@ -4352,7 +4353,7 @@ async fn mcp_server_hooks_secrets_engines_and_csrf_guard_end_to_end() {
         .await
         .expect("json");
     let tools_arr = list_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_arr.len(), 9);
+    assert_eq!(tools_arr.len(), 11);
     let tool_names: Vec<&str> = tools_arr
         .iter()
         .filter_map(|t| t["name"].as_str())

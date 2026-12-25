@@ -50,7 +50,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         DaemonState::new(config.clone(), store, collector).with_config_path(config_path),
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let sampler_handle = spawn_sampler_task(Arc::clone(&state), shutdown_rx).await;
+    let sampler_handle = spawn_sampler_task(Arc::clone(&state), shutdown_rx.clone()).await;
+    let task_runner_handle =
+        murmur_daemon::task_runner::spawn_task_runner_task(Arc::clone(&state), shutdown_rx);
 
     info!(
         listen = %bind_addr,
@@ -91,6 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = shutdown_tx.send(true);
     let _ = sampler_handle.await;
+    let _ = task_runner_handle.await;
     state.wake_lock.shutdown().await;
     Ok(())
 }

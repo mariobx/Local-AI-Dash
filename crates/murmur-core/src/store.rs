@@ -413,7 +413,12 @@ impl TelemetryStore {
                 verify_cmd TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_orch_coding_evals_model_task
-                ON orch_coding_evals(model_id, task_type);",
+                ON orch_coding_evals(model_id, task_type);
+            CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );",
         )?;
         crate::traces::init_trace_schema(&conn)?;
 
@@ -950,6 +955,44 @@ impl TelemetryStore {
             })
         })?;
         rows.collect()
+    }
+
+    pub fn upsert_scheduled_task(
+        &self,
+        task: &crate::tasks::ScheduledTaskRecord,
+    ) -> Result<(), rusqlite::Error> {
+        let payload = serde_json::to_string(task).unwrap_or_else(|_| "{}".to_string());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO scheduled_tasks (id, payload_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![task.id, payload, task.updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_scheduled_tasks(
+        &self,
+    ) -> Result<Vec<crate::tasks::ScheduledTaskRecord>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM scheduled_tasks ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for raw in rows {
+            if let Ok(text) = raw
+                && let Ok(rec) = serde_json::from_str::<crate::tasks::ScheduledTaskRecord>(&text)
+            {
+                out.push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_scheduled_task(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
     }
 
     pub fn import_legacy_orch_files_if_empty(

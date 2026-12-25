@@ -1,0 +1,367 @@
+#![forbid(unsafe_code)]
+
+//! Native scheduled & condition-check task runner for `murmurd`.
+//!
+//! Periodically scans persisted native tasks and executes due ones across
+//! `Shell`, `ModelPrompt`, `OrchestrateFile`, and `External` actions.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use murmur_core::{
+    compute_next_run_ms, truncate_utf8, OrchestrateFileRequest, ScheduledTaskRecord,
+    TaskActionKind, TaskOrbState, TaskTriggerKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR,
+    MURMUR_HDR_PARENT,
+};
+use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::time::{interval, timeout};
+
+use crate::orchestrator::signatures::resolve_workspace_root;
+use crate::orchestrator::worker::run_orchestrate_file;
+use crate::router::with_sanitized_header;
+use crate::state::{now_epoch_ms, DaemonState};
+
+const RUNNER_TICK_SECS: u64 = 2;
+const OUTPUT_TRUNCATE_BYTES: usize = 2048;
+const FALLBACK_RESCHEDULE_MS: i64 = 300_000;
+
+/// Spawn the background native task runner loop.
+///
+/// Wakes every 2 seconds, checks global pause, marks due native tasks as
+/// `Running` before spawning to prevent duplicate concurrent executions, and
+/// dispatches each via [`execute_task_now`].
+pub fn spawn_task_runner_task(
+    state: Arc<DaemonState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(RUNNER_TICK_SECS));
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if state.tasks_global_paused() {
+                        continue;
+                    }
+                    let now_ms = now_epoch_ms();
+                    let due: Vec<ScheduledTaskRecord> = state
+                        .list_all_tasks()
+                        .into_iter()
+                        .filter(|t| {
+                            !t.is_external
+                                && t.state == TaskOrbState::Armed
+                                && t.next_run_at_ms.is_some_and(|n| n <= now_ms)
+                        })
+                        .collect();
+
+                    for mut task in due {
+                        task.state = TaskOrbState::Running;
+                        task.updated_at_ms = now_ms;
+                        state.upsert_scheduled_task(&task, true);
+
+                        let task_state = Arc::clone(&state);
+                        let task_id = task.id.clone();
+                        tokio::spawn(async move {
+                            let _ = execute_task_now(task_state, &task_id).await;
+                        });
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Execute a single native scheduled task immediately by ID.
+pub async fn execute_task_now(
+    state: Arc<DaemonState>,
+    task_id: &str,
+) -> Result<ScheduledTaskRecord, String> {
+    let mut task = state
+        .get_task(task_id)
+        .ok_or_else(|| "task not found".to_string())?;
+    if task.is_external {
+        return Err("cannot execute external hook-observed task".to_string());
+    }
+
+    let now_ms = now_epoch_ms();
+    task.state = TaskOrbState::Running;
+    task.run_count = task.run_count.saturating_add(1);
+    task.last_run_at_ms = Some(now_ms);
+    task.updated_at_ms = now_ms;
+    state.upsert_scheduled_task(&task, true);
+
+    let cwd = resolve_task_cwd(task.workspace.as_deref())?;
+    let run_timeout = Duration::from_secs(task.timeout_secs.clamp(5, 1800));
+
+    let (ok, output) = if task.trigger_kind == TaskTriggerKind::ConditionCheck {
+        let check_cmd = task.check_cmd.as_deref().unwrap_or_default().trim();
+        let (check_ok, check_out) = run_shell_command(check_cmd, &cwd, run_timeout).await;
+        if is_clean_condition_check(check_ok, &check_out, task.check_match_pattern.as_deref()) {
+            let msg = if check_out.trim().is_empty() {
+                "clean check (no action needed)".to_string()
+            } else {
+                check_out
+            };
+            (true, msg)
+        } else {
+            run_task_action(&state, &task, &cwd, run_timeout, Some(&check_out)).await
+        }
+    } else {
+        run_task_action(&state, &task, &cwd, run_timeout, None).await
+    };
+
+    let finish_ms = now_epoch_ms();
+    task.last_ok = Some(ok);
+    task.last_output = truncate_utf8(&output, OUTPUT_TRUNCATE_BYTES);
+    task.updated_at_ms = finish_ms;
+
+    // Reload current state so an external Pause/Kill during execution is respected.
+    if let Some(latest) = state.get_task(&task.id)
+        && matches!(latest.state, TaskOrbState::Killed | TaskOrbState::Paused)
+    {
+        task.state = latest.state;
+        task.next_run_at_ms = latest.next_run_at_ms;
+    } else if !task.ephemeral_oneshot {
+        let next_ms = task
+            .cron_expr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|expr| compute_next_run_ms(expr, finish_ms).ok())
+            .unwrap_or(finish_ms + FALLBACK_RESCHEDULE_MS);
+        task.next_run_at_ms = Some(next_ms);
+        task.state = TaskOrbState::Armed;
+    } else {
+        task.next_run_at_ms = None;
+        task.state = if ok {
+            TaskOrbState::Done
+        } else {
+            TaskOrbState::Failed
+        };
+    }
+
+    state.upsert_scheduled_task(&task, false);
+    Ok(task)
+}
+
+fn resolve_task_cwd(workspace: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(ws) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        resolve_workspace_root(ws)
+    } else {
+        std::env::current_dir().map_err(|e| format!("failed to resolve current directory: {e}"))
+    }
+}
+
+/// Returns `true` when a condition check passed and did not match the failure pattern,
+/// allowing the runner to skip invoking the task action (saving model tokens).
+fn is_clean_condition_check(
+    exit_ok: bool,
+    combined_output: &str,
+    match_pattern: Option<&str>,
+) -> bool {
+    if !exit_ok {
+        return false;
+    }
+    match match_pattern.map(str::trim).filter(|p| !p.is_empty()) {
+        None => true,
+        Some(pattern) => !combined_output
+            .to_ascii_lowercase()
+            .contains(&pattern.to_ascii_lowercase()),
+    }
+}
+
+async fn run_task_action(
+    state: &Arc<DaemonState>,
+    task: &ScheduledTaskRecord,
+    cwd: &Path,
+    run_timeout: Duration,
+    check_context: Option<&str>,
+) -> (bool, String) {
+    match task.action_kind {
+        TaskActionKind::Shell => {
+            let cmd = task.command.as_deref().unwrap_or_default();
+            run_shell_command(cmd, cwd, run_timeout).await
+        }
+        TaskActionKind::ModelPrompt => {
+            run_model_prompt(state, task, run_timeout, check_context).await
+        }
+        TaskActionKind::OrchestrateFile => {
+            let workspace = task
+                .workspace
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| cwd.display().to_string());
+            let target = task.target_file.clone().unwrap_or_default();
+            let spec = task.prompt.clone().unwrap_or_default();
+            let req = OrchestrateFileRequest {
+                workspace,
+                target,
+                spec,
+                model: task.model.clone(),
+                orchestrator: Some(task.orchestrator.clone()),
+                parent_request_id: Some(task.id.clone()),
+                agent_name: Some(task.name.clone()),
+                ..Default::default()
+            };
+            let resp = run_orchestrate_file(Arc::clone(state), req).await;
+            let detail = if resp.ok {
+                format!(
+                    "ok · {} attempts · {} lines written",
+                    resp.attempts, resp.lines_written
+                )
+            } else {
+                resp.error
+                    .unwrap_or_else(|| format!("orchestrate_file failed: {}", resp.verify_output))
+            };
+            (resp.ok, detail)
+        }
+        TaskActionKind::External => (true, "external hook task (no-op)".to_string()),
+    }
+}
+
+async fn run_shell_command(cmd: &str, cwd: &Path, run_timeout: Duration) -> (bool, String) {
+    if cmd.trim().is_empty() {
+        return (false, "empty shell command".to_string());
+    }
+    let fut = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(cwd)
+        .output();
+
+    match timeout(run_timeout, fut).await {
+        Ok(Ok(output)) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut combined = String::new();
+            if !stdout.is_empty() {
+                combined.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            (output.status.success(), combined)
+        }
+        Ok(Err(e)) => (false, format!("failed to spawn shell command: {e}")),
+        Err(_) => (
+            false,
+            format!("command timed out after {}s", run_timeout.as_secs()),
+        ),
+    }
+}
+
+async fn run_model_prompt(
+    state: &Arc<DaemonState>,
+    task: &ScheduledTaskRecord,
+    run_timeout: Duration,
+    check_context: Option<&str>,
+) -> (bool, String) {
+    let model = match task.model.as_deref().map(str::trim) {
+        Some(m) if !m.is_empty() && !m.eq_ignore_ascii_case("auto") => m.to_string(),
+        _ => {
+            let snap = state.current_snapshot().await;
+            crate::mcp::select_auto_model(&snap)
+                .unwrap_or_else(|| "auto".to_string())
+        }
+    };
+
+    let mut prompt = task.prompt.clone().unwrap_or_default();
+    if let Some(ctx) = check_context
+        && !ctx.trim().is_empty()
+    {
+        prompt.push_str("\n\n# Condition check output\n");
+        prompt.push_str(&truncate_utf8(ctx, OUTPUT_TRUNCATE_BYTES));
+    }
+
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "stream": false,
+    });
+
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", state.config.port);
+    let client = reqwest::Client::new();
+    let mut rb = client.post(&url).timeout(run_timeout).json(&body);
+    rb = with_sanitized_header(
+        rb,
+        reqwest::header::HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
+        &task.orchestrator,
+        128,
+    );
+    rb = with_sanitized_header(
+        rb,
+        reqwest::header::HeaderName::from_static(MURMUR_HDR_PARENT),
+        &task.id,
+        128,
+    );
+    rb = with_sanitized_header(
+        rb,
+        reqwest::header::HeaderName::from_static(MURMUR_HDR_AGENT),
+        &task.name,
+        128,
+    );
+
+    match rb.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return (false, format!("loopback returned {status}: {text}"));
+            }
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(json) => {
+                    let reply = json["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    (true, reply)
+                }
+                Err(e) => (false, format!("invalid JSON from loopback: {e}")),
+            }
+        }
+        Err(e) => (false, format!("model_prompt request failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_run_shell_command_pass_fail_and_empty() {
+        let dir = std::env::temp_dir();
+        let (ok, out) = run_shell_command("echo task-runner-ok", &dir, Duration::from_secs(5)).await;
+        assert!(ok);
+        assert!(out.contains("task-runner-ok"));
+
+        let (ok2, out2) =
+            run_shell_command("echo task-runner-err >&2; exit 3", &dir, Duration::from_secs(5))
+                .await;
+        assert!(!ok2);
+        assert!(out2.contains("task-runner-err"));
+
+        let (ok3, out3) = run_shell_command("   ", &dir, Duration::from_secs(5)).await;
+        assert!(!ok3);
+        assert!(out3.contains("empty"));
+    }
+
+    #[test]
+    fn test_is_clean_condition_check() {
+        assert!(is_clean_condition_check(true, "all good", None));
+        assert!(is_clean_condition_check(true, "all good", Some("ERROR")));
+        assert!(!is_clean_condition_check(true, "found Error in log", Some("error")));
+        assert!(!is_clean_condition_check(false, "all good", None));
+        assert!(!is_clean_condition_check(false, "all good", Some("ERROR")));
+    }
+}

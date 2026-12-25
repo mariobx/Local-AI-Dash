@@ -2077,6 +2077,184 @@ pub(super) fn draw_tool_sparks(
             );
         }
     }
+    draw_task_orbs(ui, graph, state, viewport_center, clip);
+}
+
+pub(super) fn draw_task_orbs(
+    ui: &mut Ui,
+    graph: &SwarmGraph,
+    state: &SwarmCanvasState,
+    vp_center: Vec2,
+    clip: Rect,
+) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let zoom = state.camera.zoom;
+    let orbs = graph.ordered_task_orbs();
+    if orbs.is_empty() {
+        return;
+    }
+    for orb in orbs {
+        let fade = orb.fade_t.clamp(0.0, 1.0);
+        if fade <= 0.02 {
+            continue;
+        }
+        let sc = ease_out_cubic(orb.spawn_t).max(0.25);
+        let orb_rect = state
+            .camera
+            .world_rect_to_screen(orb.pos, TASK_ORB_SIZE * sc, vp_center);
+        if !orb_rect.expand(48.0).intersects(&clip) {
+            continue;
+        }
+        let is_selected =
+            matches!(&state.selection, Some(SwarmSelection::TaskOrb(id)) if id == &orb.task.id);
+        let is_hovered = matches!(&state.hovered, HitTarget::TaskOrb(id) if id == &orb.task.id);
+        let is_running = orb.task.state == TaskOrbState::Running;
+        let is_pulsing = is_running || orb.heartbeat_t > 0.05;
+        let is_sleeping = orb.task.state.is_sleeping() && !is_pulsing;
+
+        let base_alpha = if is_selected || is_hovered {
+            0.94
+        } else if is_pulsing {
+            0.92 + 0.06 * orb.heartbeat_t
+        } else if is_sleeping {
+            0.40
+        } else {
+            0.88
+        } * fade;
+
+        let accent_col = match orb.task.state {
+            TaskOrbState::Running => SEMANTIC_TEAL,
+            TaskOrbState::Done => DOT_OK,
+            TaskOrbState::Failed => DOT_BAD,
+            TaskOrbState::Paused => SEMANTIC_AMBER,
+            TaskOrbState::Killed => DOT_IDLE,
+            TaskOrbState::Armed | TaskOrbState::Waiting => {
+                if orb.heartbeat_t > 0.05 {
+                    SEMANTIC_TEAL
+                } else {
+                    TEXT_SECONDARY
+                }
+            }
+        };
+
+        // 4. Glyph + truncated name + live countdown (lay out before borrowing ui.painter())
+        let glyph = match orb.task.state {
+            TaskOrbState::Done => "✓",
+            TaskOrbState::Failed => "✗",
+            TaskOrbState::Paused => "⏸",
+            _ => match orb.task.trigger_kind {
+                TaskTriggerKind::Daemon | TaskTriggerKind::ConditionCheck => "⚙",
+                _ => "⏱",
+            },
+        };
+        let countdown = if orb.task.state == TaskOrbState::Paused {
+            "paused".to_string()
+        } else if orb.task.state == TaskOrbState::Running {
+            "running".to_string()
+        } else if orb.task.state == TaskOrbState::Done {
+            "done".to_string()
+        } else if orb.task.state == TaskOrbState::Failed {
+            "failed".to_string()
+        } else if let Some(next_ms) = orb.task.next_run_at_ms {
+            format_countdown(next_ms, now_ms)
+        } else {
+            orb.task.cadence_label()
+        };
+
+        let glyph_st = TextStyle::new((10.5 * zoom).clamp(8.0, 12.5)).weight(Weight::Semibold);
+        let name_st = TextStyle::new((9.5 * zoom).clamp(7.5, 11.5)).weight(Weight::Medium);
+        let sub_st = TextStyle::new((8.5 * zoom).clamp(7.0, 10.0)).mono();
+
+        let glyph_lay = ui.layout_text(glyph, &glyph_st);
+        let name_txt = truncate_chars(&orb.task.name, 14);
+        let name_lay = ui.layout_text(&name_txt, &name_st);
+        let sub_lay = ui.layout_text(&countdown, &sub_st);
+
+        // 1. Tether wire from anchor rim to Task Orb
+        let anchor_world = graph.task_orb_anchor_pos(&orb.anchor);
+        let anchor_screen = state.camera.world_to_screen(anchor_world, vp_center);
+        let wire_alpha = if is_selected || is_hovered {
+            0.82
+        } else if is_pulsing {
+            0.55 + 0.37 * orb.heartbeat_t
+        } else {
+            0.26
+        } * fade;
+        let mut wp = ui.painter();
+        wp.clip = clip;
+        let wire_col = if is_pulsing {
+            accent_col.alpha(wire_alpha)
+        } else {
+            BORDER_STRONG.alpha(wire_alpha)
+        };
+        wp.line(
+            anchor_screen,
+            orb_rect.center(),
+            if is_pulsing { 1.6 } else { 1.0 },
+            wire_col,
+        );
+
+        // 2. Soft expanding heartbeat glow ring when waking up / running
+        if is_pulsing {
+            let expand = (1.0 - orb.heartbeat_t) * 10.0 * zoom.clamp(0.6, 1.4);
+            let ring_rect = orb_rect.expand(3.0 + expand);
+            let ring_alpha = (0.28 + 0.35 * orb.heartbeat_t) * fade;
+            wp.stroke(
+                ring_rect,
+                Corner::Capsule,
+                1.6,
+                accent_col.alpha(ring_alpha),
+            );
+        }
+
+        // 3. Glassed-out capsule surface
+        let bg_fill = BG_ELEVATED.lerp(accent_col, if is_pulsing { 0.16 } else { 0.05 });
+        wp.fill(
+            orb_rect,
+            Corner::Capsule,
+            bg_fill.alpha(base_alpha * 0.88),
+        );
+        let rim_w = if is_selected || is_hovered || is_pulsing {
+            1.4
+        } else {
+            1.0
+        };
+        wp.stroke(
+            orb_rect,
+            Corner::Capsule,
+            rim_w,
+            accent_col.alpha(
+                (if is_sleeping && !is_selected && !is_hovered {
+                    0.32
+                } else {
+                    0.78
+                }) * fade,
+            ),
+        );
+
+        let inner_clip = orb_rect.shrink(4.0).intersect(clip);
+        if inner_clip.is_positive() {
+            wp.clip = inner_clip;
+            let cy = orb_rect.center().y;
+            let gx = orb_rect.min.x + 9.0;
+            wp.text(
+                vec2(gx, cy - glyph_lay.size.y * 0.5),
+                &glyph_lay,
+                accent_col.alpha(base_alpha),
+            );
+            let tx = gx + glyph_lay.size.x + 5.0;
+            let total_text_h = name_lay.size.y + sub_lay.size.y - 1.0;
+            let ty = cy - total_text_h * 0.5;
+            wp.text(vec2(tx, ty), &name_lay, TEXT_PRIMARY.alpha(base_alpha));
+            wp.text(
+                vec2(tx, ty + name_lay.size.y - 1.0),
+                &sub_lay,
+                accent_col
+                    .lerp(TEXT_SECONDARY, 0.55)
+                    .alpha(base_alpha * 0.9),
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3219,6 +3397,43 @@ pub(super) fn build_swarm_hover_tooltip(
                 subtitle,
                 detail,
                 hint,
+            })
+        }
+        HitTarget::TaskOrb(tid) => {
+            if matches!(selection, Some(SwarmSelection::TaskOrb(id)) if id == tid) {
+                return None;
+            }
+            let orb = graph.task_orbs.get(tid)?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let col = match orb.task.state {
+                TaskOrbState::Running => SEMANTIC_TEAL,
+                TaskOrbState::Done => DOT_OK,
+                TaskOrbState::Failed => DOT_BAD,
+                TaskOrbState::Paused => SEMANTIC_AMBER,
+                _ => TEXT_SECONDARY,
+            };
+            let countdown = orb
+                .task
+                .next_run_at_ms
+                .map(|ms| format_countdown(ms, now_ms))
+                .unwrap_or_else(|| orb.task.cadence_label());
+            let detail = orb
+                .task
+                .command
+                .as_deref()
+                .or(orb.task.check_cmd.as_deref())
+                .or(orb.task.prompt.as_deref())
+                .map(|s| truncate_chars(s.trim(), 120));
+            Some(SwarmTooltipContent {
+                color: col,
+                tag: format!("TASK · {}", orb.task.state.as_str().to_ascii_uppercase()),
+                title: orb.task.name.clone(),
+                subtitle: format!(
+                    "{} · {} · {} runs",
+                    orb.task.orchestrator, countdown, orb.task.run_count
+                ),
+                detail,
+                hint: Some("Click to inspect & control"),
             })
         }
         HitTarget::Spark(sid) => {

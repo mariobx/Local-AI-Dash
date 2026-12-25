@@ -13,6 +13,10 @@ pub enum SwarmAction {
     OpenWizard,
     /// User clicked a quick Orchestrator Mode override button inside the Core inspector.
     UpdateOrchMode(murmur_core::OrchestratorModeUpdateRequest),
+    /// User clicked Run Now / Pause / Resume / Kill on a Task Orb inside the inspector.
+    TaskAction { task_id: String, action: String },
+    /// User toggled global pause/resume for all scheduled tasks.
+    SetTasksGlobalPaused(bool),
 }
 
 /// Matches a Swarm Core's optional workspace name against live `orch_policies`
@@ -156,6 +160,7 @@ pub(super) enum SwarmSelection {
     Petal(String),
     Wire(String),
     Spark(String),
+    TaskOrb(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -212,6 +217,27 @@ pub(super) enum HitTarget {
     Petal(String),
     Wire(String),
     Spark(String),
+    TaskOrb(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TaskOrbAnchor {
+    Core(String),
+    Pod(String),
+    Petal(String),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TaskOrbNode {
+    pub(super) task: ScheduledTaskRecord,
+    pub(super) anchor: TaskOrbAnchor,
+    pub(super) pos: Vec2,
+    pub(super) target_pos: Vec2,
+    pub(super) spawn_t: f32,
+    pub(super) fade_t: f32,
+    pub(super) heartbeat_t: f32,
+    pub(super) cooldown_elapsed: f32,
+    pub(super) order_idx: u64,
 }
 
 // ---------------------------------------------------------------------------

@@ -50,6 +50,7 @@ pub(super) fn draw_right_inspector_panel(
                 SwarmSelection::Pod(_) => ("ENDPOINT NODE", DOT_OK),
                 SwarmSelection::Petal(_) => ("SUBAGENT WORKER", SEMANTIC_PURPLE),
                 SwarmSelection::Spark(_) => ("TOOL & VERIFY", SWARM_TOOL_INK),
+                SwarmSelection::TaskOrb(_) => ("TASK / WATCHDOG", SEMANTIC_AMBER),
             };
 
             let hdr_w = ui.available_width();
@@ -157,6 +158,16 @@ pub(super) fn draw_right_inspector_panel(
                             graph,
                             &mut next_selection,
                             &mut copy_payload,
+                        );
+                    }
+                    SwarmSelection::TaskOrb(task_id) => {
+                        draw_task_orb_inspector_body(
+                            ui,
+                            task_id,
+                            graph,
+                            live,
+                            &mut next_selection,
+                            &mut action,
                         );
                     }
                 });
@@ -3140,3 +3151,165 @@ pub(super) fn draw_tps_phase_arc(
 // Brand Inference, Telemetry, Replay Conversion & Geometry Helpers
 // ---------------------------------------------------------------------------
 
+
+fn draw_task_orb_inspector_body(
+    ui: &mut Ui,
+    task_id: &str,
+    graph: &SwarmGraph,
+    live: &LiveDataState,
+    next_selection: &mut Option<SwarmSelection>,
+    action: &mut SwarmAction,
+) {
+    let Some(orb) = graph.task_orbs.get(task_id) else {
+        ui.styled_text(
+            "Task orb dissolved or stopped.",
+            TextStyle::new(12.0),
+            TEXT_MUTED,
+        );
+        return;
+    };
+    let task = &orb.task;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let (state_label, state_col) = match task.state {
+        TaskOrbState::Armed => ("ARMED", TEXT_SECONDARY),
+        TaskOrbState::Waiting => ("WAITING", TEXT_SECONDARY),
+        TaskOrbState::Running => ("RUNNING", SEMANTIC_TEAL),
+        TaskOrbState::Paused => ("PAUSED", SEMANTIC_AMBER),
+        TaskOrbState::Done => ("DONE", DOT_OK),
+        TaskOrbState::Failed => ("FAILED", DOT_BAD),
+        TaskOrbState::Killed => ("KILLED", DOT_IDLE),
+    };
+
+    ui.styled_text(
+        &task.name,
+        TextStyle::new(16.0).weight(Weight::Semibold),
+        TEXT_PRIMARY,
+    );
+    ui.space(6.0);
+    draw_rfc_pill(ui, state_label, Some(state_col), true);
+    ui.space(10.0);
+
+    // Originating anchor link
+    let anchor_label = match &orb.anchor {
+        TaskOrbAnchor::Core(k) => format!("Core: {k}"),
+        TaskOrbAnchor::Pod(id) => format!("Pod: {id}"),
+        TaskOrbAnchor::Petal(id) => format!("Subagent: {id}"),
+    };
+    if swarm_hud_button(ui, &anchor_label, None, ui.available_width().min(220.0), false, false) {
+        *next_selection = Some(match &orb.anchor {
+            TaskOrbAnchor::Core(k) => SwarmSelection::Core(k.clone()),
+            TaskOrbAnchor::Pod(id) => SwarmSelection::Pod(id.clone()),
+            TaskOrbAnchor::Petal(id) => SwarmSelection::Petal(id.clone()),
+        });
+    }
+    ui.space(10.0);
+
+    let countdown = task
+        .next_run_at_ms
+        .map(|ms| format_countdown(ms, now_ms))
+        .unwrap_or_else(|| "—".to_string());
+    ui.styled_text(
+        &format!(
+            "Cadence: {}   ·   Next: {}   ·   Runs: {}",
+            task.cadence_label(),
+            countdown,
+            task.run_count
+        ),
+        TextStyle::new(11.5).mono(),
+        TEXT_SECONDARY,
+    );
+    ui.space(4.0);
+    ui.styled_text(
+        &format!(
+            "Trigger: {}   ·   Action: {}",
+            task.trigger_kind.as_str(),
+            task.action_kind.as_str()
+        ),
+        TextStyle::new(11.5).mono(),
+        TEXT_MUTED,
+    );
+    ui.space(10.0);
+
+    let preview = task
+        .command
+        .as_deref()
+        .or(task.check_cmd.as_deref())
+        .or(task.prompt.as_deref())
+        .or(task.target_file.as_deref())
+        .unwrap_or("");
+    if !preview.trim().is_empty() {
+        ui.styled_text(
+            "TASK PAYLOAD",
+            TextStyle::new(10.0).weight(Weight::Semibold).mono(),
+            TEXT_MUTED,
+        );
+        ui.space(4.0);
+        ui.styled_text(
+            &truncate_chars(preview.trim(), 280),
+            TextStyle::new(11.5).mono(),
+            TEXT_PRIMARY,
+        );
+        ui.space(10.0);
+    }
+
+    if !task.last_output.trim().is_empty() {
+        ui.styled_text(
+            "LAST OUTPUT",
+            TextStyle::new(10.0).weight(Weight::Semibold).mono(),
+            TEXT_MUTED,
+        );
+        ui.space(4.0);
+        ui.styled_text(
+            &truncate_chars(task.last_output.trim(), 400),
+            TextStyle::new(11.0).mono(),
+            TEXT_SECONDARY,
+        );
+        ui.space(10.0);
+    }
+
+    if task.is_external {
+        ui.styled_text(
+            "Managed by the originating model — stays tethered until stopped.",
+            TextStyle::new(11.5),
+            TEXT_SECONDARY,
+        );
+        ui.space(8.0);
+        if swarm_hud_button(ui, "Dismiss", Some(DOT_BAD), 110.0, false, false) {
+            *action = SwarmAction::TaskAction {
+                task_id: task.id.clone(),
+                action: "kill".to_string(),
+            };
+        }
+    } else {
+        if swarm_hud_button(ui, "Run Now", Some(SEMANTIC_TEAL), 92.0, true, false) {
+            *action = SwarmAction::TaskAction {
+                task_id: task.id.clone(),
+                action: "run_now".to_string(),
+            };
+        }
+        ui.space(6.0);
+        let is_paused = task.state == TaskOrbState::Paused;
+        let toggle_lbl = if is_paused { "Resume" } else { "Pause" };
+        let toggle_act = if is_paused { "resume" } else { "pause" };
+        if swarm_hud_button(ui, toggle_lbl, Some(SEMANTIC_AMBER), 92.0, false, false) {
+            *action = SwarmAction::TaskAction {
+                task_id: task.id.clone(),
+                action: toggle_act.to_string(),
+            };
+        }
+        ui.space(6.0);
+        if swarm_hud_button(ui, "Stop / Kill", Some(DOT_BAD), 100.0, false, false) {
+            *action = SwarmAction::TaskAction {
+                task_id: task.id.clone(),
+                action: "kill".to_string(),
+            };
+        }
+        if live.tasks_global_paused {
+            ui.space(10.0);
+            if swarm_hud_button(ui, "Resume All Tasks", Some(DOT_OK), 140.0, true, false) {
+                *action = SwarmAction::SetTasksGlobalPaused(false);
+            }
+        }
+    }
+}

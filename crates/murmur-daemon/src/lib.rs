@@ -14,6 +14,7 @@ pub mod otlp;
 pub mod router;
 pub mod sdk_bridge;
 pub mod state;
+pub mod task_runner;
 pub mod wakelock;
 
 use std::sync::Arc;

@@ -360,6 +360,12 @@ impl App for MurmurApp {
                 SwarmAction::UpdateOrchMode(req) => {
                     pending_cmds.push(ClientCommand::UpdateOrchMode(req));
                 }
+                SwarmAction::TaskAction { task_id, action } => {
+                    pending_cmds.push(ClientCommand::TaskAction { task_id, action });
+                }
+                SwarmAction::SetTasksGlobalPaused(paused) => {
+                    pending_cmds.push(ClientCommand::SetTasksGlobalPaused(paused));
+                }
             }
         } else {
             let scroll_id = match self.selected_tab {

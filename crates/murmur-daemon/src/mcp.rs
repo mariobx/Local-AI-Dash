@@ -13,7 +13,8 @@ use murmur_core::{
     BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON,
     MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, OrchestrateBatchRequest,
     OrchestrateFileRequest, OrchestratorMode, OrchestratorModeResponse,
-    OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope, SwarmEvent, TaskKind,
+    OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope, ScheduledTaskRecord,
+    SwarmEvent, TaskActionKind, TaskActionResponse, TaskKind, TaskOrbState, TaskTriggerKind,
     compose_orchestrator_id, normalize_harness_name, truncate_utf8,
 };
 use serde_json::{Value, json};
@@ -205,6 +206,46 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "schedule_task",
+            "description": "Create a persistent native Murmur scheduled Task Orb (cron, one-shot timer, file/command watcher, or daemon) attached to an Orchestrator Core.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short human-readable task name." },
+                    "orchestrator": { "type": "string", "description": "Target Orchestrator Core name." },
+                    "workspace": { "type": "string", "description": "Optional workspace folder or path." },
+                    "parent_request_id": { "type": "string" },
+                    "trigger_kind": { "type": "string", "enum": ["cron", "one_shot", "condition", "daemon", "external"], "default": "one_shot" },
+                    "action_kind": { "type": "string", "enum": ["shell", "prompt", "orchestrate_file", "notify", "external"], "default": "shell" },
+                    "cron_expr": { "type": "string", "description": "Optional 5-field cron expression." },
+                    "check_cmd": { "type": "string" },
+                    "check_match_pattern": { "type": "string" },
+                    "command": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "model": { "type": "string" },
+                    "target_file": { "type": "string" },
+                    "timeout_secs": { "type": "integer" },
+                    "delay_secs": { "type": "integer" },
+                    "ephemeral_oneshot": { "type": "boolean" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "manage_scheduled_task",
+            "description": "List, run now, pause, resume, kill, delete, or globally pause/resume Murmur scheduled Task Orbs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "run_now", "pause", "resume", "kill", "delete", "pause_all", "resume_all"] },
+                    "task_id": { "type": "string", "description": "Task ID (required for run_now/pause/resume/kill/delete)." }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -261,7 +302,9 @@ pub async fn mcp_get_handler(State(state): State<Arc<DaemonState>>) -> impl Into
             "orchestrate_file",
             "orchestrate_batch",
             "orchestrator_mode",
-            "profile_model"
+            "profile_model",
+            "schedule_task",
+            "manage_scheduled_task"
         ],
     });
     (StatusCode::OK, Json(body))
@@ -341,6 +384,10 @@ pub async fn mcp_post_handler(
                 }
                 "orchestrator_mode" => wrap_tool_json(handle_orchestrator_mode(&state, &args)),
                 "profile_model" => wrap_tool_json(handle_profile_model(&state, &args)),
+                "schedule_task" => wrap_tool_json(handle_schedule_task(&state, &args)),
+                "manage_scheduled_task" => {
+                    wrap_tool_json(handle_manage_scheduled_task(&state, &args).await)
+                }
                 _ => json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": format!("Unknown tool: {tool_name}") }]
@@ -359,7 +406,7 @@ pub async fn mcp_post_handler(
 }
 
 fn wrap_tool_json(val: Value) -> Value {
-    if val.get("content").is_some() {
+    if val.get("content").is_some_and(Value::is_array) {
         return val;
     }
     let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false)
@@ -964,6 +1011,204 @@ fn handle_profile_model(state: &Arc<DaemonState>, args: &Value) -> Value {
     }
 }
 
+fn parse_trigger_kind(raw: Option<&str>) -> TaskTriggerKind {
+    raw.and_then(TaskTriggerKind::parse)
+        .unwrap_or(TaskTriggerKind::OneShot)
+}
+
+fn parse_action_kind(raw: Option<&str>) -> TaskActionKind {
+    raw.and_then(TaskActionKind::parse)
+        .unwrap_or(TaskActionKind::Shell)
+}
+
+fn handle_schedule_task(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let name = args["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() {
+        return json!({ "ok": false, "error": "name is required" });
+    }
+    let now_ms = now_epoch_ms();
+    let seq = format!("task-{}", state.next_request_id());
+    let trigger_kind = parse_trigger_kind(args.get("trigger_kind").and_then(Value::as_str));
+    let action_kind = parse_action_kind(args.get("action_kind").and_then(Value::as_str));
+    let orchestrator = args
+        .get("orchestrator")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| state.recent_active_orchestrator(30 * 60 * 1_000))
+        .unwrap_or_else(|| "Murmur".to_string());
+    let delay_secs = args
+        .get("delay_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cron_expr = args
+        .get("cron_expr")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let next_run_at_ms = if let Some(ref expr) = cron_expr {
+        murmur_core::compute_next_run_ms(expr, now_ms).ok()
+    } else if delay_secs > 0 {
+        Some(now_ms + (delay_secs as i64) * 1_000)
+    } else {
+        Some(now_ms)
+    };
+    let ephemeral_oneshot = args
+        .get("ephemeral_oneshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(trigger_kind == TaskTriggerKind::OneShot);
+
+    let rec = ScheduledTaskRecord {
+        id: seq,
+        name: truncate_utf8(name, 120),
+        orchestrator,
+        workspace: args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        parent_request_id: args
+            .get("parent_request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        trigger_kind,
+        action_kind,
+        state: TaskOrbState::Armed,
+        is_external: false,
+        ephemeral_oneshot,
+        cron_expr,
+        check_cmd: args
+            .get("check_cmd")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        check_match_pattern: args
+            .get("check_match_pattern")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        command: args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        prompt: args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        model: args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        target_file: args
+            .get("target_file")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        timeout_secs: args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(60),
+        next_run_at_ms,
+        last_run_at_ms: None,
+        run_count: 0,
+        last_ok: None,
+        last_output: String::new(),
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    state.upsert_scheduled_task(&rec, true);
+    serde_json::to_value(TaskActionResponse {
+        ok: true,
+        task: Some(rec),
+        message: "scheduled task created".to_string(),
+    })
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+async fn handle_manage_scheduled_task(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let task_id = args
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match action.as_str() {
+        "list" => json!({
+            "ok": true,
+            "global_paused": state.tasks_global_paused(),
+            "tasks": state.list_all_tasks(),
+        }),
+        "pause_all" => {
+            state.set_tasks_global_paused(true);
+            json!({
+                "ok": true,
+                "global_paused": true,
+                "tasks": state.list_all_tasks(),
+            })
+        }
+        "resume_all" => {
+            state.set_tasks_global_paused(false);
+            json!({
+                "ok": true,
+                "global_paused": false,
+                "tasks": state.list_all_tasks(),
+            })
+        }
+        "run_now" => {
+            let Some(id) = task_id else {
+                return json!({ "ok": false, "error": "task_id is required for run_now" });
+            };
+            match crate::task_runner::execute_task_now(Arc::clone(state), id).await {
+                Ok(updated) => serde_json::to_value(TaskActionResponse {
+                    ok: updated.last_ok.unwrap_or(true),
+                    task: Some(updated),
+                    message: "executed".to_string(),
+                })
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() })),
+                Err(err) => json!({ "ok": false, "error": err }),
+            }
+        }
+        "pause" | "resume" | "kill" => {
+            let Some(id) = task_id else {
+                return json!({ "ok": false, "error": format!("task_id is required for {action}") });
+            };
+            let Some(mut task) = state.get_task(id) else {
+                return json!({ "ok": false, "error": format!("task not found: {id}") });
+            };
+            task.state = match action.as_str() {
+                "pause" => TaskOrbState::Paused,
+                "resume" => TaskOrbState::Armed,
+                _ => TaskOrbState::Killed,
+            };
+            task.updated_at_ms = now_epoch_ms();
+            state.upsert_scheduled_task(&task, action == "resume");
+            serde_json::to_value(TaskActionResponse {
+                ok: true,
+                task: Some(task),
+                message: format!("task {action}d"),
+            })
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+        }
+        "delete" => {
+            let Some(id) = task_id else {
+                return json!({ "ok": false, "error": "task_id is required for delete" });
+            };
+            let deleted = state.delete_task(id);
+            serde_json::to_value(TaskActionResponse {
+                ok: deleted,
+                task: None,
+                message: if deleted {
+                    "task deleted".to_string()
+                } else {
+                    format!("task not found: {id}")
+                },
+            })
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+        }
+        other => json!({ "ok": false, "error": format!("unsupported action: {other}") }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,7 +1286,7 @@ mod tests {
     #[test]
     fn mcp_tool_definitions_exposes_all_four_core_tools_with_valid_schemas() {
         let tools = mcp_tool_definitions();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 11);
 
         let names: Vec<&str> = tools
             .iter()
@@ -1059,6 +1304,8 @@ mod tests {
                 "orchestrate_batch",
                 "orchestrator_mode",
                 "profile_model",
+                "schedule_task",
+                "manage_scheduled_task",
             ]
         );
 

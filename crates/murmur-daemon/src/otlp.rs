@@ -1125,6 +1125,124 @@ fn extract_span_previews(input_messages_json: &str) -> (String, Option<String>) 
     (prompt_preview, system_preview)
 }
 
+/// Converts an externally ingested OTLP `LlmSpanRecord` into SDK-agnostic Swarm events
+/// so arbitrary multi-hop OpenTelemetry/OpenInference span trees (AGENT/CHAIN/WORKFLOW/
+/// RETRIEVER/GUARDRAIL -> TOOL sparks + LLM pods) attach under `resolved_orch`.
+pub fn swarm_events_from_span_with_orch(
+    span: &LlmSpanRecord,
+    resolved_orch: Option<&str>,
+) -> Vec<SwarmEvent> {
+    let orchestrator = resolved_orch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if span.project_name.trim().is_empty() {
+                "OTLP".to_string()
+            } else {
+                span.project_name.clone()
+            }
+        });
+    let node = if span.node.trim().is_empty() {
+        "local".to_string()
+    } else {
+        span.node.clone()
+    };
+    let kind_lower = span.span_kind.trim().to_ascii_lowercase();
+    let (prompt_preview, system_preview) = extract_span_previews(&span.input_messages_json);
+
+    // Tool spans with a parent emit live flint sparks directly off the parent pod.
+    if kind_lower == "tool"
+        && let Some(ref parent_id) = span.parent_span_id
+    {
+        let detail = if !prompt_preview.trim().is_empty() {
+            prompt_preview
+        } else {
+            span.output_content.clone()
+        };
+        let text = format!("{}({})", span.span_name, truncate_utf8(&detail, 120));
+        return vec![SwarmEvent::Token {
+            ts_ms: span.started_at_ms,
+            request_id: parent_id.clone(),
+            correlation_id: None,
+            node,
+            model: span.model.clone(),
+            token_kind: murmur_core::SwarmTokenKind::ToolCall,
+            text,
+            decode_tps: 0.0,
+        }];
+    }
+
+    let is_structural = matches!(
+        kind_lower.as_str(),
+        "agent" | "chain" | "workflow" | "retriever" | "guardrail"
+    );
+    let model = if is_structural && span.model.trim().is_empty() {
+        span.span_name.clone()
+    } else {
+        span.model.clone()
+    };
+    let asked_model = if span.asked_model.trim().is_empty() {
+        model.clone()
+    } else {
+        span.asked_model.clone()
+    };
+    let correlation_id = Some(format!("otlp-{}-{}", span.trace_id, span.span_id));
+    let route_reason = if is_structural {
+        Some(format!("otlp:{}", span.span_kind))
+    } else {
+        Some("otlp_ingest".to_string())
+    };
+    let task_type = if is_structural {
+        Some(kind_lower)
+    } else {
+        (!span.span_kind.trim().is_empty()).then(|| span.span_kind.clone())
+    };
+
+    let dispatch = SwarmEvent::Dispatch {
+        ts_ms: span.started_at_ms,
+        request_id: span.span_id.clone(),
+        correlation_id: correlation_id.clone(),
+        parent_request_id: span.parent_span_id.clone(),
+        orchestrator,
+        agent_name: (!span.span_name.trim().is_empty()).then(|| span.span_name.clone()),
+        node: node.clone(),
+        backend: backend_kind_from_provider(&span.provider),
+        model: model.clone(),
+        asked_model,
+        task_type,
+        route_reason,
+        attempt: None,
+        prompt_preview,
+        system_preview,
+        stream: false,
+        trace_id: Some(span.trace_id.clone()),
+        span_id: Some(span.span_id.clone()),
+    };
+
+    let complete = SwarmEvent::Complete {
+        ts_ms: span.ended_at_ms.max(span.started_at_ms),
+        request_id: span.span_id.clone(),
+        correlation_id,
+        node,
+        model,
+        ok: span.status_ok,
+        status_code: span
+            .status_code
+            .unwrap_or(if span.status_ok { 200 } else { 500 }),
+        latency_ms: span.latency_ms.max(0.0),
+        ttft_ms: span.ttft_ms,
+        decode_tps: span.decode_tps.unwrap_or(0.0).max(0.0),
+        prompt_tokens: span.prompt_tokens,
+        completion_tokens: span.completion_tokens,
+        reasoning_tokens: span.reasoning_tokens,
+        error: span.error_message.clone(),
+        trace_id: Some(span.trace_id.clone()),
+    };
+
+    vec![dispatch, complete]
+}
+
 /// Converts an externally ingested OTLP `LlmSpanRecord` into lightweight
 /// `SwarmEvent::Dispatch` + `SwarmEvent::Complete` events so parent->child agent
 /// trees appear in the live Swarm visualizer.
@@ -2395,6 +2513,111 @@ mod tests {
                 assert_eq!(error.as_deref(), Some("timeout"));
             }
             other => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn otlp_three_level_agent_tool_llm_tree_attaches_to_resolved_core() {
+        let base_span = LlmSpanRecord {
+            trace_id: "trace-tree".to_string(),
+            span_id: "agent-0".to_string(),
+            parent_span_id: None,
+            project_name: "FuzzerLLM".to_string(),
+            span_name: "ResearchAgent".to_string(),
+            span_kind: "AGENT".to_string(),
+            model: String::new(),
+            asked_model: String::new(),
+            node: "nyx".to_string(),
+            provider: "openai".to_string(),
+            started_at_ms: 1_000,
+            ended_at_ms: 2_000,
+            latency_ms: 1000.0,
+            ttft_ms: None,
+            decode_tps: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            status_ok: true,
+            status_code: Some(200),
+            error_message: None,
+            input_messages_json: "[]".to_string(),
+            output_content: String::new(),
+            reasoning_content: String::new(),
+            tool_calls_json: "[]".to_string(),
+            attributes_json: "{}".to_string(),
+            source: "otlp_ingest".to_string(),
+        };
+
+        let tool_span = LlmSpanRecord {
+            span_id: "tool-1".to_string(),
+            parent_span_id: Some("agent-0".to_string()),
+            span_name: "search_docs".to_string(),
+            span_kind: "TOOL".to_string(),
+            output_content: "found 3 hits".to_string(),
+            ..base_span.clone()
+        };
+
+        let llm_span = LlmSpanRecord {
+            span_id: "llm-2".to_string(),
+            parent_span_id: Some("agent-0".to_string()),
+            span_name: "ChatCompletion".to_string(),
+            span_kind: "LLM".to_string(),
+            model: "qwen3-coder".to_string(),
+            asked_model: "qwen3-coder".to_string(),
+            ..base_span.clone()
+        };
+
+        let resolved = "Antigravity · FuzzerLLM";
+
+        let agent_evs = swarm_events_from_span_with_orch(&base_span, Some(resolved));
+        assert_eq!(agent_evs.len(), 2);
+        match &agent_evs[0] {
+            SwarmEvent::Dispatch {
+                orchestrator,
+                task_type,
+                model,
+                route_reason,
+                ..
+            } => {
+                assert_eq!(orchestrator, resolved);
+                assert_eq!(task_type.as_deref(), Some("agent"));
+                assert_eq!(model, "ResearchAgent");
+                assert_eq!(route_reason.as_deref(), Some("otlp:AGENT"));
+            }
+            other => panic!("expected Dispatch, got {other:?}"),
+        }
+
+        let tool_evs = swarm_events_from_span_with_orch(&tool_span, Some(resolved));
+        assert_eq!(tool_evs.len(), 1);
+        match &tool_evs[0] {
+            SwarmEvent::Token {
+                request_id,
+                token_kind,
+                text,
+                ..
+            } => {
+                assert_eq!(request_id, "agent-0");
+                assert_eq!(*token_kind, murmur_core::SwarmTokenKind::ToolCall);
+                assert!(text.starts_with("search_docs("));
+            }
+            other => panic!("expected Token(ToolCall), got {other:?}"),
+        }
+
+        let llm_evs = swarm_events_from_span_with_orch(&llm_span, Some(resolved));
+        assert_eq!(llm_evs.len(), 2);
+        match &llm_evs[0] {
+            SwarmEvent::Dispatch {
+                orchestrator,
+                parent_request_id,
+                model,
+                ..
+            } => {
+                assert_eq!(orchestrator, resolved);
+                assert_eq!(parent_request_id.as_deref(), Some("agent-0"));
+                assert_eq!(model, "qwen3-coder");
+            }
+            other => panic!("expected Dispatch, got {other:?}"),
         }
     }
 }

@@ -14,9 +14,11 @@ use murmur_core::{
     LlmSpanSummary, LocalEngineStatus, ModelActionRequest, ModelActionResponse,
     OnboardingStatusResponse, OrchestratorModeResponse, OrchestratorModeUpdateRequest,
     ProviderTestRequest, ProviderTestResponse, ProvidersResponse, RemoteNode, RemoteNodeStatus,
-    SecretSaveRequest, StreamEvent, SubscriptionBridgeStatus, SwarmEvent,
-    SwarmOrchestratorState, SwarmRunSummary, SwarmSnapshotResponse, TraceAnalyticsResponse,
-    TraceDetailResponse, TraceFilter, TracePruneResponse, TracesListResponse, WorkspacePolicy,
+    ScheduleTaskRequest, ScheduledTaskRecord, SecretSaveRequest, StreamEvent,
+    SubscriptionBridgeStatus, SwarmEvent, SwarmOrchestratorState, SwarmRunSummary,
+    SwarmSnapshotResponse, TaskActionRequest, TaskActionResponse, TasksListResponse,
+    TraceAnalyticsResponse, TraceDetailResponse, TraceFilter, TracePruneResponse,
+    TracesListResponse, WorkspacePolicy,
 };
 use rust_glass::Waker;
 use tokio::sync::mpsc;
@@ -120,6 +122,12 @@ pub struct LiveDataState {
     pub orch_policies: Vec<WorkspacePolicy>,
     /// Latest message returned by `POST /api/v1/harnesses/connect`.
     pub harness_connect_msg: Option<String>,
+    /// Live scheduled / continuous tasks from `GET /api/v1/tasks`.
+    pub scheduled_tasks: Vec<ScheduledTaskRecord>,
+    /// Global kill-switch state from `GET /api/v1/tasks`.
+    pub tasks_global_paused: bool,
+    /// Latest message returned by a task mutation action.
+    pub task_action_msg: Option<String>,
 }
 
 impl Default for LiveDataState {
@@ -172,6 +180,9 @@ impl Default for LiveDataState {
             subscriptions: Vec::new(),
             orch_policies: Vec::new(),
             harness_connect_msg: None,
+            scheduled_tasks: Vec::new(),
+            tasks_global_paused: false,
+            task_action_msg: None,
         }
     }
 }
@@ -242,6 +253,13 @@ pub enum ClientCommand {
     FetchSubscriptions,
     FetchOrchPolicies,
     UpdateOrchMode(OrchestratorModeUpdateRequest),
+    FetchTasks,
+    TaskAction {
+        task_id: String,
+        action: String,
+    },
+    CreateTask(ScheduleTaskRequest),
+    SetTasksGlobalPaused(bool),
     RefreshNow,
     Shutdown,
 }
@@ -536,6 +554,9 @@ async fn fetch_initial_data(
         if fetch_orch_policies_inner(http, base_url, state).await {
             changed = true;
         }
+        if fetch_tasks_inner(http, base_url, state).await {
+            changed = true;
+        }
         // Auto-load detail for the newest trace if none is loaded yet.
         let first_tid = state.lock().ok().and_then(|g| {
             if g.selected_trace_detail.is_some() {
@@ -822,6 +843,118 @@ struct HarnessesListWrapper {
 struct SubscriptionsListWrapper {
     #[serde(default)]
     subscriptions: Vec<SubscriptionBridgeStatus>,
+}
+
+async fn fetch_tasks_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    if let Ok(resp) = http.get(format!("{base_url}/api/v1/tasks")).send().await
+        && resp.status().is_success()
+        && let Ok(list) = resp.json::<TasksListResponse>().await
+        && let Ok(mut g) = state.lock()
+        && (g.scheduled_tasks != list.tasks || g.tasks_global_paused != list.global_paused)
+    {
+        g.scheduled_tasks = list.tasks;
+        g.tasks_global_paused = list.global_paused;
+        return true;
+    }
+    false
+}
+
+async fn task_action_task(
+    http: reqwest::Client,
+    base_url: String,
+    task_id: String,
+    action: String,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let url = format!("{base_url}/api/v1/tasks/{task_id}/action");
+    let msg = match http
+        .post(&url)
+        .json(&TaskActionRequest {
+            action: action.clone(),
+        })
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<TaskActionResponse>().await {
+            Ok(r) => r.message,
+            Err(_) => format!("Task action '{action}' sent"),
+        },
+        Ok(resp) => format!("Task action HTTP {}", resp.status().as_u16()),
+        Err(_) => "Daemon offline while running task action".to_string(),
+    };
+    let _ = fetch_tasks_inner(&http, &base_url, &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.task_action_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
+}
+
+async fn create_task_task(
+    http: reqwest::Client,
+    base_url: String,
+    req: ScheduleTaskRequest,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let msg = match http
+        .post(format!("{base_url}/api/v1/tasks"))
+        .json(&req)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<TaskActionResponse>().await {
+            Ok(r) => r.message,
+            Err(_) => format!("Scheduled task '{}'", req.name),
+        },
+        Ok(resp) => format!("Create task HTTP {}", resp.status().as_u16()),
+        Err(_) => "Daemon offline while scheduling task".to_string(),
+    };
+    let _ = fetch_tasks_inner(&http, &base_url, &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.task_action_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
+}
+
+async fn set_tasks_global_paused_task(
+    http: reqwest::Client,
+    base_url: String,
+    paused: bool,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let msg = match http
+        .post(format!("{base_url}/api/v1/tasks/pause-all"))
+        .json(&serde_json::json!({ "paused": paused }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<TaskActionResponse>().await {
+            Ok(r) => r.message,
+            Err(_) => {
+                if paused {
+                    "Paused all scheduled tasks".to_string()
+                } else {
+                    "Resumed all scheduled tasks".to_string()
+                }
+            }
+        },
+        Ok(resp) => format!("Pause-all HTTP {}", resp.status().as_u16()),
+        Err(_) => "Daemon offline while toggling tasks".to_string(),
+    };
+    let _ = fetch_tasks_inner(&http, &base_url, &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.task_action_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
 }
 
 async fn fetch_harnesses_inner(
@@ -1570,7 +1703,7 @@ fn prefix_peer_request_id(id: &str, peer_name: &str) -> String {
 fn rewrite_peer_event(event: SwarmEvent, peer_name: &str) -> SwarmEvent {
     let mut rewritten = event.with_peer_node(peer_name);
     match &mut rewritten {
-        SwarmEvent::OrchestratorPulse { .. } => {}
+        SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } => {}
         SwarmEvent::Dispatch {
             request_id,
             parent_request_id,
@@ -2588,6 +2721,45 @@ async fn worker_loop(
                                         }
                                     });
                                 }
+                                Some(ClientCommand::FetchTasks) => {
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_tasks_inner(&h, &b, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::TaskAction { task_id, action }) => {
+                                    tokio::spawn(task_action_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        task_id,
+                                        action,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
+                                Some(ClientCommand::CreateTask(req)) => {
+                                    tokio::spawn(create_task_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        req,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
+                                Some(ClientCommand::SetTasksGlobalPaused(paused)) => {
+                                    tokio::spawn(set_tasks_global_paused_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        paused,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
                                 Some(ClientCommand::ConnectHarness(req)) => {
                                     tokio::spawn(connect_harness_task(
                                         http.clone(),
@@ -2751,7 +2923,11 @@ async fn worker_loop(
                     | Some(ClientCommand::ConnectHarness(_))
                     | Some(ClientCommand::FetchSubscriptions)
                     | Some(ClientCommand::FetchOrchPolicies)
-                    | Some(ClientCommand::UpdateOrchMode(_)) => {}
+                    | Some(ClientCommand::UpdateOrchMode(_))
+                    | Some(ClientCommand::FetchTasks)
+                    | Some(ClientCommand::TaskAction { .. })
+                    | Some(ClientCommand::CreateTask(_))
+                    | Some(ClientCommand::SetTasksGlobalPaused(_)) => {}
                 }
             }
         }
@@ -3413,6 +3589,7 @@ mod tests {
                 murmur_core::SwarmPhase::Streaming,
                 1000,
             )],
+            tasks: Vec::new(),
         };
         let peer_snap = SwarmSnapshotResponse {
             orchestrator: SwarmOrchestratorState {
@@ -3438,6 +3615,7 @@ mod tests {
                     1002,
                 ),
             ],
+            tasks: Vec::new(),
         };
 
         // Order A: primary hydrates first, then peer hydrates.
@@ -3620,6 +3798,7 @@ mod tests {
                     murmur_core::SwarmPhase::Done,
                     5000,
                 )],
+                tasks: Vec::new(),
             })
             .expect("primary hive state");
 
@@ -3647,6 +3826,7 @@ mod tests {
                         5002,
                     ),
                 ],
+                tasks: Vec::new(),
             })
             .expect("peer hive state");
 
@@ -3663,6 +3843,7 @@ mod tests {
                 },
                 orchestrators: Vec::new(),
                 runs: vec![],
+                tasks: Vec::new(),
             })
             .expect("second hive state");
 

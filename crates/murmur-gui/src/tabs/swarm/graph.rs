@@ -21,6 +21,7 @@ pub(super) struct SwarmGraph {
     pub(super) pods: BTreeMap<String, EndpointPod>,
     pub(super) petals: BTreeMap<String, SubagentPetal>,
     pub(super) sparks: BTreeMap<String, ToolSpark>,
+    pub(super) task_orbs: BTreeMap<String, TaskOrbNode>,
     pub(super) flint_particles: Vec<FlintParticle>,
     pub(super) flint_flashes: Vec<FlintStrikeFlash>,
     pub(super) wire_anims: HashMap<String, WireAnimState>,
@@ -49,6 +50,7 @@ impl Default for SwarmGraph {
             pods: BTreeMap::new(),
             petals: BTreeMap::new(),
             sparks: BTreeMap::new(),
+            task_orbs: BTreeMap::new(),
             flint_particles: Vec::new(),
             flint_flashes: Vec::new(),
             wire_anims: HashMap::new(),
@@ -75,6 +77,7 @@ impl SwarmGraph {
         self.pods.clear();
         self.petals.clear();
         self.sparks.clear();
+        self.task_orbs.clear();
         self.flint_particles.clear();
         self.flint_flashes.clear();
         self.wire_anims.clear();
@@ -457,6 +460,165 @@ impl SwarmGraph {
         let mut list: Vec<&ToolSpark> = self.sparks.values().collect();
         list.sort_by_key(|s| s.order_idx);
         list
+    }
+
+    pub(super) fn ordered_task_orbs(&self) -> Vec<&TaskOrbNode> {
+        let mut list: Vec<&TaskOrbNode> = self.task_orbs.values().collect();
+        list.sort_by_key(|t| t.order_idx);
+        list
+    }
+
+    pub(super) fn resolve_task_orb_anchor(&self, task: &ScheduledTaskRecord) -> TaskOrbAnchor {
+        if let Some(parent_id) = task
+            .parent_request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.petals.contains_key(parent_id) {
+                return TaskOrbAnchor::Petal(parent_id.to_string());
+            }
+            if let Some(run) = self.runs.get(parent_id)
+                && self.pods.contains_key(&run.endpoint_id)
+            {
+                return TaskOrbAnchor::Pod(run.endpoint_id.clone());
+            }
+            if self.pods.contains_key(parent_id) {
+                return TaskOrbAnchor::Pod(parent_id.to_string());
+            }
+        }
+        let core_key = Self::normalize_orch_key(&task.orchestrator);
+        if self.orchestrators.contains_key(&core_key) {
+            TaskOrbAnchor::Core(core_key)
+        } else {
+            let fallback = self
+                .orchestrators
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or(core_key);
+            TaskOrbAnchor::Core(fallback)
+        }
+    }
+
+    pub(super) fn task_orb_anchor_pos(&self, anchor: &TaskOrbAnchor) -> Vec2 {
+        match anchor {
+            TaskOrbAnchor::Core(k) => self.core_pos_for_key(k),
+            TaskOrbAnchor::Pod(id) => self.pods.get(id).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+            TaskOrbAnchor::Petal(id) => self.petals.get(id).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+        }
+    }
+
+    pub(super) fn upsert_task_orb(&mut self, task: ScheduledTaskRecord, heartbeat: bool) {
+        if task.id.trim().is_empty() {
+            return;
+        }
+        let anchor = self.resolve_task_orb_anchor(&task);
+        let is_pulse = heartbeat || task.state == TaskOrbState::Running;
+        let is_killed = task.state == TaskOrbState::Killed;
+        if let Some(existing) = self.task_orbs.get_mut(&task.id) {
+            existing.task = task;
+            existing.anchor = anchor;
+            if is_pulse {
+                existing.heartbeat_t = 1.0;
+                existing.cooldown_elapsed = 0.0;
+                existing.fade_t = 1.0;
+            } else if !is_killed && !existing.task.state.is_terminal() {
+                existing.cooldown_elapsed = 0.0;
+                existing.fade_t = 1.0;
+            }
+            return;
+        }
+        if is_killed {
+            return;
+        }
+        let order_idx = self.next_order_idx;
+        self.next_order_idx += 1;
+        let anchor_pos = self.task_orb_anchor_pos(&anchor);
+        let initial_pos = anchor_pos + vec2(-120.0, 128.0);
+        let id = task.id.clone();
+        self.task_orbs.insert(
+            id,
+            TaskOrbNode {
+                task,
+                anchor,
+                pos: initial_pos,
+                target_pos: initial_pos,
+                spawn_t: 0.0,
+                fade_t: 1.0,
+                heartbeat_t: if is_pulse { 1.0 } else { 0.0 },
+                cooldown_elapsed: 0.0,
+                order_idx,
+            },
+        );
+    }
+
+    pub(super) fn sync_tasks(&mut self, tasks: &[ScheduledTaskRecord]) {
+        for task in tasks {
+            let pulse = task.state == TaskOrbState::Running;
+            self.upsert_task_orb(task.clone(), pulse);
+        }
+        self.layout_task_orbs(true);
+    }
+
+    pub(super) fn layout_task_orbs(&mut self, immediate: bool) {
+        let mut by_anchor: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for orb in self.ordered_task_orbs() {
+            let key = match &orb.anchor {
+                TaskOrbAnchor::Core(k) => format!("core:{k}"),
+                TaskOrbAnchor::Pod(id) => format!("pod:{id}"),
+                TaskOrbAnchor::Petal(id) => format!("petal:{id}"),
+            };
+            by_anchor.entry(key).or_default().push(orb.task.id.clone());
+        }
+        for (anchor_key, ids) in by_anchor {
+            let count = ids.len();
+            let (base_pos, radius_y, start_angle, span) = if let Some(k) =
+                anchor_key.strip_prefix("core:")
+            {
+                (
+                    self.core_pos_for_key(k),
+                    CORE_SIZE.y * 0.5 + 58.0,
+                    PI * 0.68,
+                    PI * 0.64,
+                )
+            } else if let Some(id) = anchor_key.strip_prefix("pod:") {
+                (
+                    self.pods.get(id).map(|p| p.target_pos).unwrap_or(Vec2::ZERO),
+                    POD_SIZE.y * 0.5 + 44.0,
+                    PI * 0.5,
+                    PI * 0.55,
+                )
+            } else if let Some(id) = anchor_key.strip_prefix("petal:") {
+                (
+                    self.petals
+                        .get(id)
+                        .map(|p| p.target_pos)
+                        .unwrap_or(Vec2::ZERO),
+                    PETAL_SIZE.y * 0.5 + 40.0,
+                    PI * 0.5,
+                    PI * 0.5,
+                )
+            } else {
+                continue;
+            };
+            for (idx, tid) in ids.into_iter().enumerate() {
+                let frac = if count <= 1 {
+                    0.5
+                } else {
+                    idx as f32 / (count - 1) as f32
+                };
+                let angle = start_angle + (frac - 0.5) * span;
+                let rx = radius_y.max(150.0);
+                let target = base_pos + vec2(angle.cos() * rx, angle.sin() * radius_y);
+                if let Some(orb) = self.task_orbs.get_mut(&tid) {
+                    orb.target_pos = target;
+                    if immediate {
+                        orb.pos = target;
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn resolve_canonical_req_id(&self, request_id: &str, correlation_id: Option<&str>) -> String {
@@ -1507,6 +1669,14 @@ impl SwarmGraph {
                     self.emit_flint_burst(&anchor, tpos, burst_kind, (*ts_ms as u64) ^ 0x5A5A);
                 }
             }
+            SwarmEvent::TaskOrb {
+                ts_ms: _,
+                task,
+                heartbeat,
+            } => {
+                self.upsert_task_orb(task.as_ref().clone(), *heartbeat);
+                self.layout_task_orbs(false);
+            }
         }
     }
 
@@ -2091,6 +2261,7 @@ impl SwarmGraph {
         for spark in self.sparks.values_mut() {
             spark.pos = spark.target_pos;
         }
+        self.layout_task_orbs(true);
     }
 
     pub(super) fn seed_initial_particles_for_all_wires(&mut self) {
@@ -2591,6 +2762,67 @@ impl SwarmGraph {
             }
         }
 
+        // 3A. Glassed-out Task Orbs: smooth heartbeat decay, persistent recurring tethers,
+        // 8s flash-and-dissolve for completed one-shots, 0.6s dissolve for killed tasks.
+        self.layout_task_orbs(false);
+        let mut expired_tasks: Vec<String> = Vec::new();
+        let task_ids: Vec<String> = self.task_orbs.keys().cloned().collect();
+        for tid in task_ids {
+            let is_held = matches!(hovered, HitTarget::TaskOrb(id) if id == &tid)
+                || matches!(selection.as_ref(), Some(SwarmSelection::TaskOrb(id)) if id == &tid);
+            if let Some(orb) = self.task_orbs.get_mut(&tid) {
+                orb.spawn_t = (orb.spawn_t + dt * 4.5).min(1.0);
+                if orb.spawn_t < 0.999 {
+                    needs_fast_repaint = true;
+                }
+                let pos_alpha = 1.0 - (-dt * 11.0).exp();
+                orb.pos = orb.pos.lerp(orb.target_pos, pos_alpha);
+                if (orb.pos - orb.target_pos).length() > 0.6 {
+                    needs_fast_repaint = true;
+                }
+                if orb.heartbeat_t > 0.0 {
+                    orb.heartbeat_t = (orb.heartbeat_t - dt * 0.85).max(0.0);
+                    needs_fast_repaint = true;
+                }
+                if orb.task.state == TaskOrbState::Running {
+                    orb.heartbeat_t = orb.heartbeat_t.max(0.35);
+                    orb.fade_t = 1.0;
+                    orb.cooldown_elapsed = 0.0;
+                    needs_fast_repaint = true;
+                } else if orb.task.state == TaskOrbState::Killed {
+                    orb.fade_t = (orb.fade_t - dt / TASK_KILLED_FADE_SECS).max(0.0);
+                    needs_fast_repaint = true;
+                    if orb.fade_t <= 0.01 {
+                        expired_tasks.push(tid);
+                    }
+                } else if orb.task.ephemeral_oneshot && orb.task.state.is_terminal() {
+                    if !is_held {
+                        orb.cooldown_elapsed += dt;
+                    }
+                    let fade_start = LIVE_ONESHOT_TASK_EXIT_SECS - 1.5;
+                    if orb.cooldown_elapsed >= LIVE_ONESHOT_TASK_EXIT_SECS {
+                        expired_tasks.push(tid);
+                    } else if orb.cooldown_elapsed >= fade_start {
+                        let rem = (LIVE_ONESHOT_TASK_EXIT_SECS - orb.cooldown_elapsed)
+                            .clamp(0.0, 1.5);
+                        orb.fade_t = (rem / 1.5).clamp(0.0, 1.0);
+                        needs_fast_repaint = true;
+                    } else {
+                        orb.fade_t = 1.0;
+                    }
+                } else {
+                    orb.fade_t = 1.0;
+                    orb.cooldown_elapsed = 0.0;
+                }
+            }
+        }
+        for tid in expired_tasks {
+            self.task_orbs.remove(&tid);
+            if matches!(selection.as_ref(), Some(SwarmSelection::TaskOrb(id)) if id == &tid) {
+                *selection = None;
+            }
+        }
+
         // 3B. True-to-life smooth exit for idle secondary Project Cores (keeps at least 1 Core alive)
         let orch_keys: Vec<String> = self.orchestrators.keys().cloned().collect();
         let most_recent_key = self
@@ -2909,6 +3141,16 @@ impl SwarmGraph {
                 );
             }
         }
+        for orb in self.task_orbs.values() {
+            if orb.fade_t > 0.05 {
+                let sc = ease_out_cubic(orb.spawn_t).max(0.2);
+                obstacles.push(
+                    camera
+                        .world_rect_to_screen(orb.pos, TASK_ORB_SIZE * sc, viewport_center)
+                        .expand(2.0),
+                );
+            }
+        }
 
         let mut placed_pills: Vec<Rect> = Vec::new();
         let find_clear_pill = |p0: Vec2,
@@ -3128,6 +3370,17 @@ impl SwarmGraph {
             let r = camera.world_rect_to_screen(sp.pos, SPARK_SIZE * sc, viewport_center);
             if r.expand(2.0).contains(pointer_screen) {
                 return HitTarget::Spark(sp.id.clone());
+            }
+        }
+        // 1B. Glassed-out Task Orbs
+        for orb in self.ordered_task_orbs().into_iter().rev() {
+            if orb.fade_t <= 0.08 {
+                continue;
+            }
+            let sc = ease_out_cubic(orb.spawn_t).max(0.25);
+            let r = camera.world_rect_to_screen(orb.pos, TASK_ORB_SIZE * sc, viewport_center);
+            if r.expand(3.0).contains(pointer_screen) {
+                return HitTarget::TaskOrb(orb.task.id.clone());
             }
         }
         // 2. Mid-wire pills

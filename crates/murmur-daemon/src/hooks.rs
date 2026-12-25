@@ -600,6 +600,20 @@ pub async fn antigravity_hook(
         return (StatusCode::OK, Json(json!({})));
     }
 
+    // 2.5 Capture external schedules, timers, daemons, kills, and cron heartbeats as Task Orbs.
+    capture_antigravity_external_task_orb(
+        &state,
+        hook_event,
+        &tool_name,
+        tool_id.as_deref(),
+        args,
+        &payload,
+        &orchestrator,
+        ws_path.as_deref(),
+        None,
+        now_ms,
+    );
+
     // 3. Emit standard telemetry events.
     for ev in normalize_antigravity_hook(&payload, now_ms) {
         state.record_swarm_event(ev);
@@ -731,7 +745,7 @@ fn record_events_and_sync_external_subagents(
             SwarmEvent::Complete { request_id, .. } => {
                 let _ = state.complete_external_subagent(&format!("{vendor_prefix}:{request_id}"));
             }
-            SwarmEvent::OrchestratorPulse { .. } => {}
+            SwarmEvent::OrchestratorPulse { .. } | SwarmEvent::TaskOrb { .. } => {}
         }
         state.record_swarm_event(ev);
     }
@@ -2018,6 +2032,177 @@ pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn capture_antigravity_external_task_orb(
+    state: &Arc<DaemonState>,
+    hook_event: &str,
+    tool_name: &str,
+    tool_id: Option<&str>,
+    args: Option<&Value>,
+    payload: &Value,
+    orchestrator: &str,
+    workspace: Option<&str>,
+    parent_request_id: Option<&str>,
+    now_ms: i64,
+) {
+    use murmur_core::{ScheduledTaskRecord, TaskActionKind, TaskOrbState, TaskTriggerKind};
+
+    let suffix = tool_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| now_ms.to_string());
+
+    if hook_event == "PreToolUse" {
+        if tool_name == "schedule" {
+            let cron_expr = non_empty_str(args.and_then(|a| a.get("CronExpression")));
+            let duration_secs = args
+                .and_then(|a| a.get("DurationSeconds"))
+                .and_then(Value::as_u64);
+            let prompt = non_empty_str(args.and_then(|a| a.get("Prompt")));
+            let is_cron = cron_expr.is_some();
+            let name = prompt
+                .as_deref()
+                .map(|p| {
+                    let first_line = p.lines().next().unwrap_or(p).trim();
+                    truncate_utf8(first_line, 48)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if is_cron {
+                        "External Cron".to_string()
+                    } else {
+                        "External Timer".to_string()
+                    }
+                });
+            let next_run_at_ms = if let Some(ref expr) = cron_expr {
+                murmur_core::compute_next_run_ms(expr, now_ms).ok()
+            } else {
+                duration_secs.map(|s| now_ms + (s as i64) * 1_000)
+            };
+            let task = ScheduledTaskRecord {
+                id: format!("ext-sched-{suffix}"),
+                name,
+                orchestrator: orchestrator.to_string(),
+                workspace: workspace.map(ToString::to_string),
+                parent_request_id: parent_request_id.map(ToString::to_string),
+                trigger_kind: if is_cron {
+                    TaskTriggerKind::Cron
+                } else {
+                    TaskTriggerKind::OneShot
+                },
+                action_kind: TaskActionKind::External,
+                state: TaskOrbState::Armed,
+                is_external: true,
+                ephemeral_oneshot: !is_cron,
+                cron_expr,
+                check_cmd: None,
+                check_match_pattern: None,
+                command: None,
+                prompt,
+                model: None,
+                target_file: None,
+                timeout_secs: duration_secs.unwrap_or(60),
+                next_run_at_ms,
+                last_run_at_ms: None,
+                run_count: 0,
+                last_ok: None,
+                last_output: String::new(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            state.upsert_scheduled_task(&task, true);
+        } else if tool_name == "run_command"
+            && args
+                .and_then(|a| a.get("IsDaemon"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            let name = non_empty_str(args.and_then(|a| a.get("toolSummary")))
+                .or_else(|| {
+                    non_empty_str(args.and_then(|a| a.get("CommandLine")))
+                        .map(|c| truncate_utf8(&c, 48))
+                })
+                .unwrap_or_else(|| "Background Daemon".to_string());
+            let command = non_empty_str(args.and_then(|a| a.get("CommandLine")));
+            let task = ScheduledTaskRecord {
+                id: format!("ext-daemon-{suffix}"),
+                name,
+                orchestrator: orchestrator.to_string(),
+                workspace: workspace.map(ToString::to_string),
+                parent_request_id: parent_request_id.map(ToString::to_string),
+                trigger_kind: TaskTriggerKind::Daemon,
+                action_kind: TaskActionKind::External,
+                state: TaskOrbState::Running,
+                is_external: true,
+                ephemeral_oneshot: false,
+                cron_expr: None,
+                check_cmd: None,
+                check_match_pattern: None,
+                command,
+                prompt: None,
+                model: None,
+                target_file: None,
+                timeout_secs: 0,
+                next_run_at_ms: None,
+                last_run_at_ms: Some(now_ms),
+                run_count: 1,
+                last_ok: None,
+                last_output: String::new(),
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            state.upsert_scheduled_task(&task, true);
+        } else if tool_name == "manage_task"
+            && non_empty_str(args.and_then(|a| a.get("Action")))
+                .is_some_and(|a| a.eq_ignore_ascii_case("kill"))
+        {
+            let task_id_arg = non_empty_str(args.and_then(|a| a.get("TaskId")));
+            let all = state.list_all_tasks();
+            let matched = all.into_iter().find(|t| {
+                if !t.is_external || t.state == TaskOrbState::Killed {
+                    return false;
+                }
+                if let Some(ref tid) = task_id_arg
+                    && (t.id == *tid || t.id.ends_with(tid))
+                {
+                    return true;
+                }
+                t.orchestrator.eq_ignore_ascii_case(orchestrator)
+                    && matches!(t.state, TaskOrbState::Running | TaskOrbState::Armed)
+            });
+            if let Some(mut task) = matched {
+                task.state = TaskOrbState::Killed;
+                task.updated_at_ms = now_ms;
+                state.upsert_scheduled_task(&task, false);
+            }
+        }
+    } else if matches!(hook_event, "PreInvocation" | "SessionStart")
+        && let Some(input) = non_empty_str(payload.get("lastUserInput"))
+    {
+        let input_lower = input.to_ascii_lowercase();
+        let has_tag = input_lower.contains("[5-min") || input_lower.contains("[20-min");
+        for mut task in state.list_all_tasks() {
+            if !task.is_external || task.state != TaskOrbState::Armed {
+                continue;
+            }
+            let prompt_matches = task.prompt.as_deref().is_some_and(|p| {
+                let prefix: String = p.trim().chars().take(24).collect();
+                !prefix.is_empty() && input_lower.contains(&prefix.to_ascii_lowercase())
+            });
+            if prompt_matches || (has_tag && task.orchestrator.eq_ignore_ascii_case(orchestrator)) {
+                task.run_count = task.run_count.saturating_add(1);
+                task.last_run_at_ms = Some(now_ms);
+                task.updated_at_ms = now_ms;
+                if let Some(ref expr) = task.cron_expr {
+                    task.next_run_at_ms = murmur_core::compute_next_run_ms(expr, now_ms).ok();
+                }
+                state.upsert_scheduled_task(&task, true);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2487,5 +2672,74 @@ mod tests {
             SwarmEvent::Token { request_id, decode_tps, .. }
                 if request_id == "kimi-sub-1" && *decode_tps > 88.0
         ));
+    }
+
+    #[tokio::test]
+    async fn antigravity_external_schedule_heartbeat_and_kill_lifecycle() {
+        let state = test_state();
+
+        // 1. PreToolUse(schedule) -> Armed external Task Orb
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "sched-parent-1",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": {
+                    "id": "sched-42",
+                    "name": "schedule",
+                    "args": {
+                        "CronExpression": "*/5 * * * *",
+                        "Prompt": "[5-min watchdog] check build status"
+                    }
+                }
+            })),
+        )
+        .await;
+
+        let task = state
+            .get_task("ext-sched-sched-42")
+            .expect("external schedule task orb created");
+        assert!(task.is_external);
+        assert_eq!(task.state, murmur_core::TaskOrbState::Armed);
+        assert_eq!(task.run_count, 0);
+
+        // 2. PreInvocation heartbeat matching prompt prefix -> bumps run_count
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "sched-parent-1",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "lastUserInput": "[5-min watchdog] check build status"
+            })),
+        )
+        .await;
+
+        let pulsed = state.get_task("ext-sched-sched-42").expect("task still exists");
+        assert_eq!(pulsed.run_count, 1);
+        assert!(pulsed.last_run_at_ms.is_some());
+
+        // 3. PreToolUse(manage_task kill) -> Killed
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "sched-parent-1",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": {
+                    "id": "kill-1",
+                    "name": "manage_task",
+                    "args": {
+                        "Action": "kill",
+                        "TaskId": "sched-42"
+                    }
+                }
+            })),
+        )
+        .await;
+
+        let killed = state.get_task("ext-sched-sched-42").expect("task updated to killed");
+        assert_eq!(killed.state, murmur_core::TaskOrbState::Killed);
     }
 }

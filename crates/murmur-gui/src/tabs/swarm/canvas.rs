@@ -698,6 +698,7 @@ impl SwarmCanvasState {
                 }
                 self.live_graph
                     .hydrate_from_summaries(&live.swarm_hydrated_runs, snap);
+                self.live_graph.sync_tasks(&live.scheduled_tasks);
             }
         } else {
             for orch in &live.swarm_orchestrators {
@@ -1404,7 +1405,10 @@ impl SwarmCanvasState {
             d.moved
                 && matches!(
                     d.target,
-                    HitTarget::Background | HitTarget::Wire(_) | HitTarget::Spark(_)
+                    HitTarget::Background
+                    | HitTarget::Wire(_)
+                    | HitTarget::Spark(_)
+                    | HitTarget::TaskOrb(_)
                 )
         });
         if !is_panning && self.camera.pan_vel.length() > 1.5 {
@@ -1854,6 +1858,12 @@ impl SwarmCanvasState {
                     self.camera.target_zoom = 1.35;
                 }
             }
+            SwarmSelection::TaskOrb(tid) => {
+                if let Some(orb) = g.task_orbs.get(tid) {
+                    self.camera.target_pan = orb.pos;
+                    self.camera.target_zoom = 1.28;
+                }
+            }
         }
         self.camera.pan_vel = Vec2::ZERO;
     }
@@ -2091,7 +2101,7 @@ pub fn show_swarm_fullscreen(
                         Cursor::Pointer
                     }
                 }
-                HitTarget::Wire(_) | HitTarget::Spark(_) => Cursor::Pointer,
+                HitTarget::Wire(_) | HitTarget::Spark(_) | HitTarget::TaskOrb(_) => Cursor::Pointer,
             };
         } else if !canvas_resp.held {
             state.hovered = HitTarget::Background;
@@ -2132,6 +2142,12 @@ pub fn show_swarm_fullscreen(
                     HitTarget::Spark(id) => {
                         state.auto_fit = false;
                         let sel = SwarmSelection::Spark(id.clone());
+                        state.selection = Some(sel.clone());
+                        state.focus_entity(&sel);
+                    }
+                    HitTarget::TaskOrb(id) => {
+                        state.auto_fit = false;
+                        let sel = SwarmSelection::TaskOrb(id.clone());
                         state.selection = Some(sel.clone());
                         state.focus_entity(&sel);
                     }
@@ -2187,7 +2203,10 @@ pub fn show_swarm_fullscreen(
                         }
                         ui.ctx.cursor = Cursor::Grab;
                     }
-                    HitTarget::Background | HitTarget::Wire(_) | HitTarget::Spark(_) => {
+                    HitTarget::Background
+                    | HitTarget::Wire(_)
+                    | HitTarget::Spark(_)
+                    | HitTarget::TaskOrb(_) => {
                         state.auto_fit = false;
                         state.camera.target_pan -= delta_world;
                         state.camera.pan = state.camera.target_pan;
@@ -2209,6 +2228,7 @@ pub fn show_swarm_fullscreen(
                 HitTarget::Petal(id) => Some(SwarmSelection::Petal(id)),
                 HitTarget::Wire(id) => Some(SwarmSelection::Wire(id)),
                 HitTarget::Spark(id) => Some(SwarmSelection::Spark(id)),
+                HitTarget::TaskOrb(id) => Some(SwarmSelection::TaskOrb(id)),
                 HitTarget::Background => None,
             };
             state.selection = new_sel.clone();

@@ -33,6 +33,33 @@ pub enum CliCommand {
     Batch(BatchArgs),
     Profile(ProfileCommand),
     Connect(ConnectArgs),
+    Task(TaskCommand),
+}
+
+/// Subcommands under `murmur task`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskCommand {
+    List { json: bool },
+    Add(Box<TaskAddArgs>),
+    Action { id: String, action: String, json: bool },
+    Remove { id: String, json: bool },
+    PauseAll { paused: bool, json: bool },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskAddArgs {
+    pub name: String,
+    pub cron_expr: Option<String>,
+    pub check_cmd: Option<String>,
+    pub command: Option<String>,
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    pub workspace: Option<String>,
+    pub trigger_kind: Option<String>,
+    pub action_kind: Option<String>,
+    pub target_file: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,7 +159,7 @@ pub enum ConnectAction {
 fn is_subcommand(s: &str) -> bool {
     matches!(
         s,
-        "discover" | "route" | "mode" | "run" | "batch" | "profile" | "connect"
+        "discover" | "route" | "mode" | "run" | "batch" | "profile" | "connect" | "task"
     )
 }
 
@@ -212,10 +239,127 @@ pub fn parse_cli(raw_args: &[String]) -> Option<Result<CliArgs, String>> {
         "batch" => parse_batch(rest, &mut base_url).map(CliCommand::Batch),
         "profile" => parse_profile(rest, &mut base_url).map(CliCommand::Profile),
         "connect" => parse_connect(rest, &mut base_url).map(CliCommand::Connect),
+        "task" => parse_task(rest, &mut base_url).map(CliCommand::Task),
         _ => return None,
     };
 
     Some(parsed.map(|command| CliArgs { base_url, command }))
+}
+
+fn parse_task(args: &[String], base_url: &mut Option<String>) -> Result<TaskCommand, String> {
+    if args.is_empty() {
+        return Ok(TaskCommand::List { json: false });
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" | "ls" => {
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if try_parse_url(rest, &mut i, base_url)? {
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'task list': {other}")),
+                }
+                i += 1;
+            }
+            Ok(TaskCommand::List { json })
+        }
+        "add" | "schedule" => {
+            let mut out = TaskAddArgs::default();
+            let mut i = 0;
+            while i < rest.len() {
+                if try_parse_url(rest, &mut i, base_url)? {
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--name" => out.name = take_value(rest, &mut i, "--name")?.to_string(),
+                    "--cron" => out.cron_expr = Some(take_value(rest, &mut i, "--cron")?.to_string()),
+                    "--check" => out.check_cmd = Some(take_value(rest, &mut i, "--check")?.to_string()),
+                    "--cmd" => out.command = Some(take_value(rest, &mut i, "--cmd")?.to_string()),
+                    "--prompt" => out.prompt = Some(take_value(rest, &mut i, "--prompt")?.to_string()),
+                    "--model" => out.model = Some(take_value(rest, &mut i, "--model")?.to_string()),
+                    "--workspace" => out.workspace = Some(take_value(rest, &mut i, "--workspace")?.to_string()),
+                    "--trigger" => out.trigger_kind = Some(take_value(rest, &mut i, "--trigger")?.to_string()),
+                    "--action" => out.action_kind = Some(take_value(rest, &mut i, "--action")?.to_string()),
+                    "--target" => out.target_file = Some(take_value(rest, &mut i, "--target")?.to_string()),
+                    "--timeout" => {
+                        let raw = take_value(rest, &mut i, "--timeout")?;
+                        out.timeout_secs = Some(
+                            raw.parse::<u64>()
+                                .map_err(|_| format!("invalid --timeout value: {raw}"))?,
+                        );
+                    }
+                    "--json" => out.json = true,
+                    other => return Err(format!("unknown flag for 'task add': {other}")),
+                }
+                i += 1;
+            }
+            if out.name.trim().is_empty() {
+                return Err("'task add' requires --name <name>".to_string());
+            }
+            Ok(TaskCommand::Add(Box::new(out)))
+        }
+        "run" | "pause" | "resume" | "kill" => {
+            let mut id: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if try_parse_url(rest, &mut i, base_url)? {
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--json" => json = true,
+                    other if !other.starts_with('-') && id.is_none() => id = Some(other.to_string()),
+                    other => return Err(format!("unknown argument for 'task {sub}': {other}")),
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| format!("'task {sub}' requires a task id"))?;
+            let action = if sub == "run" { "run_now" } else { sub }.to_string();
+            Ok(TaskCommand::Action { id, action, json })
+        }
+        "rm" | "remove" | "delete" => {
+            let mut id: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if try_parse_url(rest, &mut i, base_url)? {
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--json" => json = true,
+                    other if !other.starts_with('-') && id.is_none() => id = Some(other.to_string()),
+                    other => return Err(format!("unknown argument for 'task rm': {other}")),
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "'task rm' requires a task id".to_string())?;
+            Ok(TaskCommand::Remove { id, json })
+        }
+        "pause-all" | "resume-all" => {
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                if try_parse_url(rest, &mut i, base_url)? {
+                    continue;
+                }
+                match rest[i].as_str() {
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'task {sub}': {other}")),
+                }
+                i += 1;
+            }
+            Ok(TaskCommand::PauseAll {
+                paused: sub == "pause-all",
+                json,
+            })
+        }
+        other => Err(format!("unknown 'task' subcommand: {other}")),
+    }
 }
 
 fn try_parse_url(args: &[String], i: &mut usize, base_url: &mut Option<String>) -> Result<bool, String> {
@@ -731,6 +875,168 @@ async fn run_cli_async(base: String, cmd: CliCommand) -> Result<(), String> {
         .map_err(|err| format!("failed to build http client: {err}"))?;
 
     match cmd {
+        CliCommand::Task(task_cmd) => {
+            match task_cmd {
+                TaskCommand::List { json } => {
+                    let url = format!("{base}/api/v1/tasks");
+                    let resp = client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(|err| format!("request to {url} failed: {err}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("GET {url} returned HTTP {}", resp.status()));
+                    }
+                    let body: murmur_core::TasksListResponse = resp
+                        .json()
+                        .await
+                        .map_err(|err| format!("invalid response from {url}: {err}"))?;
+                    if json {
+                        print_json(&body)?;
+                    } else if body.tasks.is_empty() {
+                        println!("No scheduled tasks.");
+                    } else {
+                        if body.global_paused {
+                            println!("Global pause: ON");
+                        }
+                        for t in &body.tasks {
+                            println!(
+                                "{}\t{}\t{}\t{}\t{}",
+                                t.id,
+                                t.state.as_str(),
+                                t.cadence_label(),
+                                t.orchestrator,
+                                t.name
+                            );
+                        }
+                    }
+                }
+                TaskCommand::Add(args) => {
+                    let trigger_kind = args
+                        .trigger_kind
+                        .as_deref()
+                        .and_then(murmur_core::TaskTriggerKind::parse)
+                        .unwrap_or_else(|| {
+                            if args.check_cmd.is_some() {
+                                murmur_core::TaskTriggerKind::ConditionCheck
+                            } else if args.cron_expr.is_some() {
+                                murmur_core::TaskTriggerKind::Cron
+                            } else {
+                                murmur_core::TaskTriggerKind::OneShot
+                            }
+                        });
+                    let action_kind = args
+                        .action_kind
+                        .as_deref()
+                        .and_then(murmur_core::TaskActionKind::parse)
+                        .unwrap_or_else(|| {
+                            if args.target_file.is_some() {
+                                murmur_core::TaskActionKind::OrchestrateFile
+                            } else if args.prompt.is_some() {
+                                murmur_core::TaskActionKind::ModelPrompt
+                            } else {
+                                murmur_core::TaskActionKind::Shell
+                            }
+                        });
+                    let req = murmur_core::ScheduleTaskRequest {
+                        name: args.name,
+                        workspace: args.workspace,
+                        trigger_kind,
+                        action_kind,
+                        cron_expr: args.cron_expr,
+                        check_cmd: args.check_cmd,
+                        command: args.command,
+                        prompt: args.prompt,
+                        model: args.model,
+                        target_file: args.target_file,
+                        timeout_secs: args.timeout_secs,
+                        ..Default::default()
+                    };
+                    let url = format!("{base}/api/v1/tasks");
+                    let resp = client
+                        .post(&url)
+                        .json(&req)
+                        .send()
+                        .await
+                        .map_err(|err| format!("request to {url} failed: {err}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("POST {url} returned HTTP {}", resp.status()));
+                    }
+                    let body: murmur_core::TaskActionResponse = resp
+                        .json()
+                        .await
+                        .map_err(|err| format!("invalid response from {url}: {err}"))?;
+                    if args.json {
+                        print_json(&body)?;
+                    } else {
+                        println!("{}", body.message);
+                    }
+                }
+                TaskCommand::Action { id, action, json } => {
+                    let url = format!("{base}/api/v1/tasks/{id}/action");
+                    let resp = client
+                        .post(&url)
+                        .json(&murmur_core::TaskActionRequest { action })
+                        .send()
+                        .await
+                        .map_err(|err| format!("request to {url} failed: {err}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("POST {url} returned HTTP {}", resp.status()));
+                    }
+                    let body: murmur_core::TaskActionResponse = resp
+                        .json()
+                        .await
+                        .map_err(|err| format!("invalid response from {url}: {err}"))?;
+                    if json {
+                        print_json(&body)?;
+                    } else {
+                        println!("{}", body.message);
+                    }
+                }
+                TaskCommand::Remove { id, json } => {
+                    let url = format!("{base}/api/v1/tasks/{id}");
+                    let resp = client
+                        .delete(&url)
+                        .send()
+                        .await
+                        .map_err(|err| format!("request to {url} failed: {err}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("DELETE {url} returned HTTP {}", resp.status()));
+                    }
+                    let body: murmur_core::TaskActionResponse = resp
+                        .json()
+                        .await
+                        .map_err(|err| format!("invalid response from {url}: {err}"))?;
+                    if json {
+                        print_json(&body)?;
+                    } else {
+                        println!("{}", body.message);
+                    }
+                }
+                TaskCommand::PauseAll { paused, json } => {
+                    let url = format!("{base}/api/v1/tasks/pause-all");
+                    let resp = client
+                        .post(&url)
+                        .json(&serde_json::json!({ "paused": paused }))
+                        .send()
+                        .await
+                        .map_err(|err| format!("request to {url} failed: {err}"))?;
+                    if !resp.status().is_success() {
+                        return Err(format!("POST {url} returned HTTP {}", resp.status()));
+                    }
+                    let body: murmur_core::TaskActionResponse = resp
+                        .json()
+                        .await
+                        .map_err(|err| format!("invalid response from {url}: {err}"))?;
+                    if json {
+                        print_json(&body)?;
+                    } else {
+                        println!("{}", body.message);
+                    }
+                }
+            }
+            Ok(())
+        }
         CliCommand::Discover(args) => {
             let mut url = format!("{base}/api/v1/orchestrator/route");
             let mut params = Vec::new();
@@ -1393,6 +1699,49 @@ mod tests {
                 action: ConnectAction::Harness(HarnessKind::KimiCli),
                 enable_hooks: true,
                 retire_legacy: false,
+                json: false,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_task_subcommands() {
+        let s = |xs: &[&str]| xs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+
+        let list = parse_cli(&s(&["task", "list", "--json"]))
+            .expect("should parse task list")
+            .expect("valid task list");
+        assert_eq!(list.command, CliCommand::Task(TaskCommand::List { json: true }));
+
+        let add = parse_cli(&s(&[
+            "task",
+            "add",
+            "--name",
+            "Nightly tests",
+            "--cron",
+            "0 3 * * *",
+            "--cmd",
+            "cargo test",
+        ]))
+        .expect("should parse task add")
+        .expect("valid task add");
+        match add.command {
+            CliCommand::Task(TaskCommand::Add(a)) => {
+                assert_eq!(a.name, "Nightly tests");
+                assert_eq!(a.cron_expr.as_deref(), Some("0 3 * * *"));
+                assert_eq!(a.command.as_deref(), Some("cargo test"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let kill = parse_cli(&s(&["task", "kill", "task-123"]))
+            .expect("should parse task kill")
+            .expect("valid task kill");
+        assert_eq!(
+            kill.command,
+            CliCommand::Task(TaskCommand::Action {
+                id: "task-123".to_string(),
+                action: "kill".to_string(),
                 json: false,
             })
         );

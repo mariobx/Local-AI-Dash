@@ -378,7 +378,27 @@ pub async fn run_orchestrate_file(
                 total_prompt_tokens += response.prompt_tokens;
                 total_completion_tokens += response.completion_tokens;
 
-                let code = extract_code_from_response(&response.content, req.markdown);
+                let code = match extract_non_empty_code(&response.content, req.markdown) {
+                    Ok(c) => c,
+                    Err(err_msg) => {
+                        history.push(OrchestrateAttemptSummary {
+                            attempt: attempt + 1,
+                            node: node.clone(),
+                            model: model.clone(),
+                            ok: false,
+                            verify_passed: false,
+                            elapsed_ms: attempt_elapsed,
+                            prompt_tokens: response.prompt_tokens,
+                            completion_tokens: response.completion_tokens,
+                            effective_tok_s: tok_s(response.completion_tokens, attempt_elapsed),
+                            error: Some(err_msg.clone()),
+                        });
+                        final_error = Some(err_msg);
+                        final_node = node.clone();
+                        final_model = model.clone();
+                        continue;
+                    }
+                };
                 if let Err(e) = write_atomic(&target_path, &code) {
                     let err_msg = format!("atomic write failed: {e}");
                     history.push(OrchestrateAttemptSummary {
@@ -681,6 +701,60 @@ struct ModelCallResult {
     completion_tokens: u64,
 }
 
+/// Prefix `model` with `"{node}/"` when routing to a non-local node so Murmur's
+/// gateway dispatches to that remote/cloud node instead of returning 404.
+fn resolve_gateway_model(node: &str, model: &str) -> String {
+    let trimmed_node = node.trim();
+    if trimmed_node.is_empty() || trimmed_node.eq_ignore_ascii_case("local") {
+        return model.to_string();
+    }
+    let prefix = format!("{trimmed_node}/");
+    if model.len() >= prefix.len() && model[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+        model.to_string()
+    } else {
+        format!("{trimmed_node}/{model}")
+    }
+}
+
+/// Build the JSON request body for Murmur's loopback `/v1/chat/completions`.
+fn build_loopback_body(
+    node: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u64,
+    no_think: bool,
+) -> serde_json::Value {
+    let gateway_model = resolve_gateway_model(node, model);
+    let mut body = serde_json::json!({
+        "model": gateway_model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ],
+        "max_tokens": max_tokens,
+        "stream": false,
+        "no_think": no_think,
+    });
+    if no_think && let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "chat_template_kwargs".to_string(),
+            serde_json::json!({ "enable_thinking": false }),
+        );
+    }
+    body
+}
+
+/// Strip fences/`<think>` blocks and reject empty output so the retry/failover loop continues.
+fn extract_non_empty_code(raw_content: &str, markdown: bool) -> Result<String, String> {
+    let cleaned = extract_code_from_response(raw_content, markdown);
+    if cleaned.trim().is_empty() {
+        Err("model returned empty code output".to_string())
+    } else {
+        Ok(cleaned)
+    }
+}
+
 /// Call Murmur's loopback `/v1/chat/completions` endpoint.
 #[allow(clippy::too_many_arguments)]
 async fn call_loopback(
@@ -693,16 +767,14 @@ async fn call_loopback(
     attempt: u32,
     max_tokens: u64,
 ) -> Result<ModelCallResult, String> {
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user}
-        ],
-        "max_tokens": max_tokens,
-        "stream": false,
-        "no_think": req.no_think.unwrap_or(false),
-    });
+    let body = build_loopback_body(
+        node,
+        model,
+        system,
+        user,
+        max_tokens,
+        req.no_think.unwrap_or(false),
+    );
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", state.config.port);
     let client = reqwest::Client::new();
@@ -973,5 +1045,62 @@ mod tests {
             .clone();
         assert!(Arc::ptr_eq(&a1, &a2));
         assert!(!Arc::ptr_eq(&a1, &b1));
+    }
+
+    #[test]
+    fn test_resolve_gateway_model_prefixing() {
+        assert_eq!(
+            resolve_gateway_model("nous", "deepseek/deepseek-v4-flash"),
+            "nous/deepseek/deepseek-v4-flash"
+        );
+        assert_eq!(
+            resolve_gateway_model("nous", "nous/deepseek/deepseek-v4-flash"),
+            "nous/deepseek/deepseek-v4-flash"
+        );
+        assert_eq!(
+            resolve_gateway_model("NOUS", "nous/deepseek/deepseek-v4-flash"),
+            "nous/deepseek/deepseek-v4-flash"
+        );
+        assert_eq!(
+            resolve_gateway_model("local", "qwen3-coder"),
+            "qwen3-coder"
+        );
+        assert_eq!(
+            resolve_gateway_model("LOCAL", "ollama/qwen3-coder"),
+            "ollama/qwen3-coder"
+        );
+    }
+
+    #[test]
+    fn test_build_loopback_body_no_think_kwargs() {
+        let with_no_think =
+            build_loopback_body("nous", "deepseek/deepseek-v4-flash", "sys", "usr", 512, true);
+        assert_eq!(with_no_think["model"], "nous/deepseek/deepseek-v4-flash");
+        assert_eq!(
+            with_no_think["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+
+        let with_think = build_loopback_body("local", "qwen3-coder", "sys", "usr", 512, false);
+        assert_eq!(with_think["model"], "qwen3-coder");
+        assert!(with_think.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn test_extract_non_empty_code_empty_fails() {
+        assert_eq!(
+            extract_non_empty_code("", false),
+            Err("model returned empty code output".to_string())
+        );
+        assert_eq!(
+            extract_non_empty_code("   \n\t  ", false),
+            Err("model returned empty code output".to_string())
+        );
+        assert_eq!(
+            extract_non_empty_code("<think>still thinking...</think>\n", false),
+            Err("model returned empty code output".to_string())
+        );
+        let ok = extract_non_empty_code("```rust\npub fn hi() {}\n```", false).unwrap();
+        assert_eq!(ok.trim(), "pub fn hi() {}");
     }
 }

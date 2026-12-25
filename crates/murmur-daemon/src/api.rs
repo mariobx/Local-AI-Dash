@@ -35,7 +35,7 @@ use crate::backends::{
     ModelActionErrorKind, backend_base_url, load_model, unload_model,
 };
 use crate::benchmark::{BenchmarkConfig, run_streaming_benchmark};
-use crate::otlp::{swarm_events_from_span, parse_otlp_traces_http};
+use crate::otlp::parse_otlp_traces_http;
 use crate::state::{DaemonState, now_epoch, now_epoch_ms};
 
 const DEFAULT_HISTORY_WINDOW: &str = "15m";
@@ -98,6 +98,10 @@ pub fn router() -> Router<Arc<DaemonState>> {
             "/api/v1/orchestrator/profiles/{model_key}",
             delete(delete_orch_profile_handler),
         )
+        .route("/api/v1/tasks", get(list_tasks_handler).post(create_task_handler))
+        .route("/api/v1/tasks/pause-all", post(pause_all_tasks_handler))
+        .route("/api/v1/tasks/{id}/action", post(task_action_handler))
+        .route("/api/v1/tasks/{id}", delete(delete_task_handler))
         .route("/api/v1/harnesses", get(list_harnesses_handler))
         .route("/api/v1/harnesses/connect", post(connect_harness_handler))
         .route("/api/v1/subscriptions", get(list_subscriptions_handler))
@@ -1377,8 +1381,13 @@ async fn ingest_otlp_traces_handler(
 
     let accepted = spans.len();
     if !spans.is_empty() {
-        let swarm_pairs: Vec<(SwarmEvent, SwarmEvent)> =
-            spans.iter().map(swarm_events_from_span).collect();
+        let swarm_events: Vec<SwarmEvent> = spans
+            .iter()
+            .flat_map(|span| {
+                let orch = state.resolve_otlp_orchestrator(&span.project_name);
+                crate::otlp::swarm_events_from_span_with_orch(span, Some(&orch))
+            })
+            .collect();
         let store = Arc::clone(&state.store);
         let res = tokio::task::spawn_blocking(move || {
             let mut guard = store
@@ -1389,9 +1398,8 @@ async fn ingest_otlp_traces_handler(
         .await;
         match res {
             Ok(Ok(())) => {
-                for (dispatch, complete) in swarm_pairs {
-                    state.record_swarm_event(dispatch);
-                    state.record_swarm_event(complete);
+                for ev in swarm_events {
+                    state.record_swarm_event(ev);
                 }
             }
             Ok(Err(err)) => {
@@ -1811,4 +1819,210 @@ async fn connect_harness_handler(
 async fn list_subscriptions_handler() -> Response {
     let bridges = crate::cli_bridge::probe_subscription_bridges();
     Json(serde_json::json!({ "subscriptions": bridges })).into_response()
+}
+
+async fn list_tasks_handler(State(state): State<Arc<DaemonState>>) -> Response {
+    let resp = murmur_core::TasksListResponse {
+        global_paused: state.tasks_global_paused(),
+        tasks: state.list_all_tasks(),
+    };
+    Json(resp).into_response()
+}
+
+async fn create_task_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(req): Json<murmur_core::ScheduleTaskRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let name = req.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(murmur_core::TaskActionResponse {
+                ok: false,
+                task: None,
+                message: "name is required".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    let now_ms = crate::state::now_epoch_ms();
+    let orchestrator = req
+        .orchestrator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| state.recent_active_orchestrator(30 * 60 * 1_000))
+        .unwrap_or_else(|| "Murmur".to_string());
+    let next_run_at_ms = if let Some(ref expr) = req.cron_expr {
+        murmur_core::compute_next_run_ms(expr, now_ms).ok()
+    } else if let Some(delay) = req.delay_secs {
+        Some(now_ms + (delay as i64) * 1_000)
+    } else {
+        Some(now_ms)
+    };
+    let rec = murmur_core::ScheduledTaskRecord {
+        id: format!("task-{}", state.next_request_id()),
+        name: murmur_core::truncate_utf8(name, 120),
+        orchestrator,
+        workspace: req.workspace,
+        parent_request_id: req.parent_request_id,
+        trigger_kind: req.trigger_kind,
+        action_kind: req.action_kind,
+        state: murmur_core::TaskOrbState::Armed,
+        is_external: false,
+        ephemeral_oneshot: req
+            .ephemeral_oneshot
+            .unwrap_or(req.trigger_kind == murmur_core::TaskTriggerKind::OneShot),
+        cron_expr: req.cron_expr,
+        check_cmd: req.check_cmd,
+        check_match_pattern: req.check_match_pattern,
+        command: req.command,
+        prompt: req.prompt,
+        model: req.model,
+        target_file: req.target_file,
+        timeout_secs: req.timeout_secs.unwrap_or(60),
+        next_run_at_ms,
+        last_run_at_ms: None,
+        run_count: 0,
+        last_ok: None,
+        last_output: String::new(),
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    state.upsert_scheduled_task(&rec, true);
+    Json(murmur_core::TaskActionResponse {
+        ok: true,
+        task: Some(rec),
+        message: "scheduled task created".to_string(),
+    })
+    .into_response()
+}
+
+async fn pause_all_tasks_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let paused = body
+        .get("paused")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    state.set_tasks_global_paused(paused);
+    Json(murmur_core::TasksListResponse {
+        global_paused: state.tasks_global_paused(),
+        tasks: state.list_all_tasks(),
+    })
+    .into_response()
+}
+
+async fn task_action_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<murmur_core::TaskActionRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let action = req.action.trim().to_ascii_lowercase();
+    if action == "delete" {
+        let deleted = state.delete_task(&id);
+        return Json(murmur_core::TaskActionResponse {
+            ok: deleted,
+            task: None,
+            message: if deleted {
+                "task deleted".to_string()
+            } else {
+                format!("task not found: {id}")
+            },
+        })
+        .into_response();
+    }
+    let Some(mut task) = state.get_task(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(murmur_core::TaskActionResponse {
+                ok: false,
+                task: None,
+                message: format!("task not found: {id}"),
+            }),
+        )
+            .into_response();
+    };
+    match action.as_str() {
+        "run_now" => match crate::task_runner::execute_task_now(Arc::clone(&state), &id).await {
+            Ok(updated) => Json(murmur_core::TaskActionResponse {
+                ok: updated.last_ok.unwrap_or(true),
+                task: Some(updated),
+                message: "executed".to_string(),
+            })
+            .into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(murmur_core::TaskActionResponse {
+                    ok: false,
+                    task: None,
+                    message: err,
+                }),
+            )
+                .into_response(),
+        },
+        "pause" | "resume" | "kill" => {
+            task.state = match action.as_str() {
+                "pause" => murmur_core::TaskOrbState::Paused,
+                "resume" => murmur_core::TaskOrbState::Armed,
+                _ => murmur_core::TaskOrbState::Killed,
+            };
+            task.updated_at_ms = crate::state::now_epoch_ms();
+            state.upsert_scheduled_task(&task, action == "resume");
+            Json(murmur_core::TaskActionResponse {
+                ok: true,
+                task: Some(task),
+                message: format!("task {action}d"),
+            })
+            .into_response()
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(murmur_core::TaskActionResponse {
+                ok: false,
+                task: None,
+                message: format!("unsupported action: {other}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_task_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let deleted = state.delete_task(&id);
+    Json(murmur_core::TaskActionResponse {
+        ok: deleted,
+        task: None,
+        message: if deleted {
+            "task deleted".to_string()
+        } else {
+            format!("task not found: {id}")
+        },
+    })
+    .into_response()
 }

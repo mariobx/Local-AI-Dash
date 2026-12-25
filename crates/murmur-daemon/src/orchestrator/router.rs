@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 const DEFAULT_PRIOR_SCORE: f64 = 0.48;
-const LOADED_LOCAL_BONUS: f64 = 0.025;
+const LOADED_LOCAL_BONUS: f64 = 0.08;
 const EMPIRICAL_CEILING: f64 = 0.85;
 const BAYES_PRIOR_RUNS: f64 = 3.0;
 
@@ -104,13 +104,19 @@ fn model_matches(offer: &LiveModelOffer, model_filter: &str, exact: bool) -> boo
     let needle = model_filter.to_ascii_lowercase();
     let asked = offer.asked_model.to_ascii_lowercase();
     let model = offer.model.to_ascii_lowercase();
+    let node_model = format!("{}/{}", offer.node, offer.model).to_ascii_lowercase();
     let asked_key = canonical_model_key(&offer.asked_model).to_ascii_lowercase();
     let model_key = canonical_model_key(&offer.model).to_ascii_lowercase();
     if exact {
-        asked == needle || model == needle || asked_key == needle || model_key == needle
+        asked == needle
+            || model == needle
+            || node_model == needle
+            || asked_key == needle
+            || model_key == needle
     } else {
         asked.contains(&needle)
             || model.contains(&needle)
+            || (needle.contains('/') && node_model.contains(&needle))
             || asked_key.contains(&needle)
             || model_key.contains(&needle)
     }
@@ -198,8 +204,9 @@ pub fn recommend_routes(
             Some(emp) if runs > 0 => (1.0 - w_emp) * prior_score + w_emp * emp,
             _ => prior_score,
         };
+        let is_local_loaded = offer.node.eq_ignore_ascii_case("local") && offer.loaded;
         let blended = (base
-            + if offer.loaded && !offer.is_cloud {
+            + if is_local_loaded {
                 LOADED_LOCAL_BONUS
             } else {
                 0.0
@@ -208,7 +215,7 @@ pub fn recommend_routes(
 
         // Route reason
         let mut route_reason = String::new();
-        if offer.loaded && !offer.is_cloud {
+        if is_local_loaded {
             route_reason.push_str("local loaded · ");
         }
         route_reason.push_str(&format!("prior {:.2}", prior_score));
@@ -608,5 +615,80 @@ mod tests {
         );
         assert_eq!(resp.candidates.len(), 1);
         assert!(resp.candidates[0].model.contains("c"));
+    }
+
+    #[test]
+    fn test_model_matches_node_prefix() {
+        let offers = vec![LiveModelOffer {
+            node: "nous".to_string(),
+            model: "deepseek/deepseek-v4-flash".to_string(),
+            asked_model: "deepseek/deepseek-v4-flash".to_string(),
+            is_cloud: true,
+            ephemeral: false,
+            loaded: true,
+            bench_tok_s: None,
+        }];
+
+        let by_prefixed = recommend_routes(
+            &offers,
+            &[],
+            &[],
+            TaskKind::Code,
+            RoutingScope::All,
+            None,
+            Some("nous/deepseek/deepseek-v4-flash"),
+        );
+        assert_eq!(by_prefixed.candidates.len(), 1);
+        assert_eq!(by_prefixed.candidates[0].node, "nous");
+
+        let by_raw = recommend_routes(
+            &offers,
+            &[],
+            &[],
+            TaskKind::Code,
+            RoutingScope::All,
+            None,
+            Some("deepseek/deepseek-v4-flash"),
+        );
+        assert_eq!(by_raw.candidates.len(), 1);
+        assert_eq!(by_raw.candidates[0].node, "nous");
+    }
+
+    #[test]
+    fn test_local_loaded_priority_bonus() {
+        let offers = vec![
+            LiveModelOffer {
+                node: "NYX".to_string(),
+                model: "same-model".to_string(),
+                asked_model: "same-model".to_string(),
+                is_cloud: false,
+                ephemeral: false,
+                loaded: true,
+                bench_tok_s: None,
+            },
+            LiveModelOffer {
+                node: "local".to_string(),
+                model: "same-model".to_string(),
+                asked_model: "same-model".to_string(),
+                is_cloud: false,
+                ephemeral: false,
+                loaded: true,
+                bench_tok_s: None,
+            },
+        ];
+
+        let resp = recommend_routes(
+            &offers,
+            &[],
+            &[],
+            TaskKind::Code,
+            RoutingScope::All,
+            None,
+            None,
+        );
+        assert_eq!(resp.candidates.len(), 2);
+        assert_eq!(resp.candidates[0].node, "local");
+        let diff = resp.candidates[0].blended_score - resp.candidates[1].blended_score;
+        assert!((diff - LOADED_LOCAL_BONUS).abs() < 1e-6);
     }
 }

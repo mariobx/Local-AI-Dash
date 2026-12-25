@@ -6,10 +6,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use murmur_core::{
-    BackendKind, BenchmarkRecord, CodingEvalSummary, DashboardSnapshot, LlmSpanSummary, SwarmEvent,
-    SwarmOrchestratorState, SwarmPhase, SwarmRunSummary, SwarmTokenKind, TraceAnalyticsResponse,
-    split_orchestrator_id, truncate_utf8,
+    BackendKind, BenchmarkRecord, CodingEvalSummary, DashboardSnapshot, LlmSpanSummary,
+    ScheduledTaskRecord, SwarmEvent, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary,
+    SwarmTokenKind, TaskOrbState, TaskTriggerKind, TraceAnalyticsResponse,
+    format_countdown, split_orchestrator_id, truncate_utf8,
 };
+#[cfg(test)]
+use murmur_core::TaskActionKind;
 use rust_glass::Painter;
 use rust_glass::context::Cursor;
 use rust_glass::geometry::lerp;
@@ -35,6 +38,9 @@ const CORE_SIZE: Vec2 = vec2(176.0, 176.0);
 const POD_SIZE: Vec2 = vec2(216.0, 140.0);
 const PETAL_SIZE: Vec2 = vec2(172.0, 94.0);
 const SPARK_SIZE: Vec2 = vec2(142.0, 24.0);
+pub(super) const TASK_ORB_SIZE: Vec2 = vec2(138.0, 34.0);
+pub(super) const LIVE_ONESHOT_TASK_EXIT_SECS: f32 = 8.0;
+pub(super) const TASK_KILLED_FADE_SECS: f32 = 0.6;
 
 const RING1_BASE_RADIUS: f32 = 292.0;
 const RING2_OFFSET_RADIUS: f32 = 204.0;

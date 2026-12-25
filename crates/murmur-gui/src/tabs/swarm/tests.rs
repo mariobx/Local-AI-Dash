@@ -1683,3 +1683,88 @@ use super::*;
             "lookup_node_color must return DeepSeek brand color, not generic Nous color"
         );
     }
+
+#[test]
+fn task_orb_lifecycle_and_heartbeat() {
+    let mut graph = SwarmGraph::default();
+    let mut sel: Option<SwarmSelection> = None;
+    let mut focused: Option<String> = None;
+    let hovered = HitTarget::Background;
+
+    let recurring = ScheduledTaskRecord {
+        id: "t-cron".to_string(),
+        name: "Health Check".to_string(),
+        orchestrator: "antigravity".to_string(),
+        trigger_kind: TaskTriggerKind::Cron,
+        action_kind: TaskActionKind::Shell,
+        cron_expr: Some("*/5 * * * *".to_string()),
+        state: TaskOrbState::Armed,
+        ephemeral_oneshot: false,
+        ..Default::default()
+    };
+    graph.ingest_event(
+        &SwarmEvent::TaskOrb {
+            ts_ms: 1000,
+            task: Box::new(recurring.clone()),
+            heartbeat: true,
+        },
+        None,
+    );
+    assert!(graph.task_orbs.contains_key("t-cron"));
+    let orb = graph.task_orbs.get("t-cron").expect("task orb present");
+    assert_eq!(orb.heartbeat_t, 1.0);
+    assert!(matches!(orb.anchor, TaskOrbAnchor::Core(_)));
+
+    // Step 12s: recurring task stays tethered at fade_t == 1.0 while heartbeat decays to 0
+    for _ in 0..24 {
+        let _ = graph.tick(0.5, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+    let orb = graph.task_orbs.get("t-cron").expect("recurring stays tethered");
+    assert_eq!(orb.fade_t, 1.0);
+    assert_eq!(orb.heartbeat_t, 0.0);
+
+    // Kill recurring task: fades out and prunes cleanly within 1s
+    let mut killed = recurring;
+    killed.state = TaskOrbState::Killed;
+    graph.ingest_event(
+        &SwarmEvent::TaskOrb {
+            ts_ms: 2000,
+            task: Box::new(killed),
+            heartbeat: false,
+        },
+        None,
+    );
+    for _ in 0..10 {
+        let _ = graph.tick(0.1, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+    assert!(!graph.task_orbs.contains_key("t-cron"));
+
+    // One-shot terminal task fades out after ~8s
+    let oneshot = ScheduledTaskRecord {
+        id: "t-once".to_string(),
+        name: "One-shot Build".to_string(),
+        orchestrator: "antigravity".to_string(),
+        trigger_kind: TaskTriggerKind::OneShot,
+        action_kind: TaskActionKind::Shell,
+        state: TaskOrbState::Done,
+        ephemeral_oneshot: true,
+        ..Default::default()
+    };
+    graph.ingest_event(
+        &SwarmEvent::TaskOrb {
+            ts_ms: 3000,
+            task: Box::new(oneshot),
+            heartbeat: false,
+        },
+        None,
+    );
+    assert!(graph.task_orbs.contains_key("t-once"));
+    for _ in 0..10 {
+        let _ = graph.tick(0.5, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+    assert!(graph.task_orbs.contains_key("t-once"));
+    for _ in 0..10 {
+        let _ = graph.tick(0.5, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+    assert!(!graph.task_orbs.contains_key("t-once"));
+}

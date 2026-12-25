@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::models::BackendKind;
+use crate::tasks::ScheduledTaskRecord;
 
 /// Open HTTP headers any orchestrator (Antigravity, Claude Code, DSPy, local boss LLM,
 /// custom scripts) can optionally attach to `/v1/chat/completions` or `/v1/completions`
@@ -291,6 +292,14 @@ pub enum SwarmEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace_id: Option<String>,
     },
+    /// Lifecycle or heartbeat update for a glassed-out Task Orb (cron, daemon, watchdog, or build)
+    /// tethered to its originating Orchestrator Core or Subagent.
+    TaskOrb {
+        ts_ms: i64,
+        task: Box<ScheduledTaskRecord>,
+        #[serde(default)]
+        heartbeat: bool,
+    },
 }
 
 fn default_orchestrator_status() -> String {
@@ -304,12 +313,13 @@ impl SwarmEvent {
             Self::Dispatch { .. } => "dispatch",
             Self::Token { .. } => "token",
             Self::Complete { .. } => "complete",
+            Self::TaskOrb { .. } => "task_orb",
         }
     }
 
     pub fn correlation_id(&self) -> Option<&str> {
         match self {
-            Self::OrchestratorPulse { .. } => None,
+            Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } => None,
             Self::Dispatch { correlation_id, .. }
             | Self::Token { correlation_id, .. }
             | Self::Complete { correlation_id, .. } => correlation_id.as_deref(),
@@ -318,7 +328,7 @@ impl SwarmEvent {
 
     pub fn request_id(&self) -> Option<&str> {
         match self {
-            Self::OrchestratorPulse { .. } => None,
+            Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } => None,
             Self::Dispatch { request_id, .. }
             | Self::Token { request_id, .. }
             | Self::Complete { request_id, .. } => Some(request_id.as_str()),
@@ -329,7 +339,7 @@ impl SwarmEvent {
     /// Murmur peer WebSocket (e.g. direct traffic on NYX).
     pub fn with_peer_node(mut self, peer_name: &str) -> Self {
         match &mut self {
-            Self::OrchestratorPulse { .. } => {}
+            Self::OrchestratorPulse { .. } | Self::TaskOrb { .. } => {}
             Self::Dispatch { node, .. }
             | Self::Token { node, .. }
             | Self::Complete { node, .. } => {
@@ -441,6 +451,9 @@ pub struct SwarmSnapshotResponse {
     #[serde(default)]
     pub orchestrators: Vec<SwarmOrchestratorState>,
     pub runs: Vec<SwarmRunSummary>,
+    /// Active/armed Task Orbs (crons, watchdogs, background daemons, and pending timers).
+    #[serde(default)]
+    pub tasks: Vec<ScheduledTaskRecord>,
 }
 
 /// Flexible JSON ingest request accepted by `POST /api/v1/swarm/events`.
