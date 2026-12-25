@@ -812,7 +812,9 @@ mod tests {
     use std::path::PathBuf;
 
     fn create_temp_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("murmur_test_{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("murmur_test_{}_{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

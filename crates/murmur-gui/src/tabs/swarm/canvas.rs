@@ -647,6 +647,7 @@ impl SwarmCanvasState {
         match &d.target {
             HitTarget::Pod(id) => Some(format!("pod:{id}")),
             HitTarget::Petal(id) => Some(format!("petal:{id}")),
+            HitTarget::TaskOrb(id) => Some(format!("task:{id}")),
             _ => None,
         }
     }
@@ -1464,6 +1465,9 @@ impl SwarmCanvasState {
         for petal in g.petals.values_mut() {
             petal.user_offset = Vec2::ZERO;
         }
+        for orb in g.task_orbs.values_mut() {
+            orb.user_offset = Vec2::ZERO;
+        }
         g.compute_desired_targets();
         g.resolve_layout_overlaps(true, None);
     }
@@ -1734,6 +1738,51 @@ impl SwarmCanvasState {
             None,
         );
 
+        self.live_graph.ingest_event(
+            &SwarmEvent::TaskOrb {
+                ts_ms: ts + 200,
+                task: Box::new(ScheduledTaskRecord {
+                    id: "mc-task-scan".to_string(),
+                    name: "Log Scanner (5m)".to_string(),
+                    orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                    workspace: Some("Local-AI-Dash".to_string()),
+                    trigger_kind: TaskTriggerKind::Cron,
+                    action_kind: murmur_core::TaskActionKind::External,
+                    cron_expr: Some("*/5 * * * *".to_string()),
+                    state: TaskOrbState::Armed,
+                    is_external: true,
+                    next_run_at_ms: Some(ts + 215_000),
+                    last_run_at_ms: Some(ts - 85_000),
+                    run_count: 4,
+                    ..Default::default()
+                }),
+                heartbeat: false,
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &SwarmEvent::TaskOrb {
+                ts_ms: ts + 205,
+                task: Box::new(ScheduledTaskRecord {
+                    id: "mc-task-fix".to_string(),
+                    name: "Issue Fixer (20m)".to_string(),
+                    orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                    workspace: Some("Local-AI-Dash".to_string()),
+                    trigger_kind: TaskTriggerKind::ConditionCheck,
+                    action_kind: murmur_core::TaskActionKind::External,
+                    cron_expr: Some("*/20 * * * *".to_string()),
+                    state: TaskOrbState::Armed,
+                    is_external: true,
+                    next_run_at_ms: Some(ts + 940_000),
+                    last_run_at_ms: Some(ts - 260_000),
+                    run_count: 1,
+                    ..Default::default()
+                }),
+                heartbeat: false,
+            },
+            None,
+        );
+
         self.live_graph.solve_layout_immediate(None);
         for pod in self.live_graph.pods.values_mut() {
             pod.spawn_t = 1.0;
@@ -1746,6 +1795,10 @@ impl SwarmCanvasState {
         for sp in self.live_graph.sparks.values_mut() {
             sp.spawn_t = 1.0;
             sp.fade_t = 1.0;
+        }
+        for orb in self.live_graph.task_orbs.values_mut() {
+            orb.spawn_t = 1.0;
+            orb.fade_t = 1.0;
         }
         for wire in self.live_graph.wire_anims.values_mut() {
             wire.travel_t = 1.0;
@@ -2094,14 +2147,17 @@ pub fn show_swarm_fullscreen(
                         Cursor::Default
                     }
                 }
-                HitTarget::Core(_) | HitTarget::Pod(_) | HitTarget::Petal(_) => {
+                HitTarget::Core(_)
+                | HitTarget::Pod(_)
+                | HitTarget::Petal(_)
+                | HitTarget::TaskOrb(_) => {
                     if canvas_resp.held {
                         Cursor::Grab
                     } else {
                         Cursor::Pointer
                     }
                 }
-                HitTarget::Wire(_) | HitTarget::Spark(_) | HitTarget::TaskOrb(_) => Cursor::Pointer,
+                HitTarget::Wire(_) | HitTarget::Spark(_) => Cursor::Pointer,
             };
         } else if !canvas_resp.held {
             state.hovered = HitTarget::Background;
@@ -2203,10 +2259,15 @@ pub fn show_swarm_fullscreen(
                         }
                         ui.ctx.cursor = Cursor::Grab;
                     }
-                    HitTarget::Background
-                    | HitTarget::Wire(_)
-                    | HitTarget::Spark(_)
-                    | HitTarget::TaskOrb(_) => {
+                    HitTarget::TaskOrb(task_id) => {
+                        if let Some(orb) = state.active_graph_mut().task_orbs.get_mut(&task_id) {
+                            orb.user_offset += delta_world;
+                            orb.pos += delta_world;
+                            orb.target_pos += delta_world;
+                        }
+                        ui.ctx.cursor = Cursor::Grab;
+                    }
+                    HitTarget::Background | HitTarget::Wire(_) | HitTarget::Spark(_) => {
                         state.auto_fit = false;
                         state.camera.target_pan -= delta_world;
                         state.camera.pan = state.camera.target_pan;
@@ -2269,6 +2330,13 @@ pub fn show_swarm_fullscreen(
                 state.anim_time,
             );
             draw_spark_tethers(&mut p, graph, state.camera, viewport_center);
+            draw_task_orb_conduits(
+                &mut p,
+                graph,
+                state,
+                viewport_center,
+                state.anim_time,
+            );
         }
 
         // Pass 3 + 4: Refracting Liquid Glass Core, Endpoint Pods (with full-color brand logos & GPU micro-footer),
@@ -2320,6 +2388,15 @@ pub fn show_swarm_fullscreen(
             glass_mat,
             state,
             graph,
+        );
+
+        draw_task_orbs(
+            ui,
+            graph,
+            state,
+            card_mat,
+            viewport_center,
+            clip,
         );
 
         // Pass 4E: Real Flint-and-Steel Ballistic Spark Bursts & Hot Impact Flashes on Core/Pod rims!

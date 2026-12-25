@@ -185,6 +185,22 @@ impl SwarmGraph {
         if incoming.detail.is_some() {
             entry.detail = incoming.detail.clone();
         }
+        if incoming.status_report.is_some()
+            && incoming.status_report_ts_ms >= entry.status_report_ts_ms
+        {
+            entry.status_report = incoming.status_report.clone();
+            entry.status_report_ts_ms = incoming.status_report_ts_ms;
+        }
+        if incoming.last_prompt.is_some() && incoming.last_prompt_ts_ms >= entry.last_prompt_ts_ms {
+            entry.last_prompt = incoming.last_prompt.clone();
+            entry.last_prompt_ts_ms = incoming.last_prompt_ts_ms;
+        }
+        entry.record_pulse_subtitle(
+            incoming.updated_at_ms,
+            incoming.goal.as_deref(),
+            incoming.active_task.as_deref(),
+            incoming.detail.as_deref(),
+        );
         if let Some(ref sid) = incoming.session_id
             && !sid.trim().is_empty()
         {
@@ -544,6 +560,7 @@ impl SwarmGraph {
                 anchor,
                 pos: initial_pos,
                 target_pos: initial_pos,
+                user_offset: Vec2::ZERO,
                 spawn_t: 0.0,
                 fade_t: 1.0,
                 heartbeat_t: if is_pulse { 1.0 } else { 0.0 },
@@ -561,6 +578,14 @@ impl SwarmGraph {
         self.layout_task_orbs(true);
     }
 
+    pub(super) fn task_orb_anchor_size(&self, anchor: &TaskOrbAnchor) -> Vec2 {
+        match anchor {
+            TaskOrbAnchor::Core(_) => CORE_SIZE,
+            TaskOrbAnchor::Pod(_) => POD_SIZE,
+            TaskOrbAnchor::Petal(_) => PETAL_SIZE,
+        }
+    }
+
     pub(super) fn layout_task_orbs(&mut self, immediate: bool) {
         let mut by_anchor: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for orb in self.ordered_task_orbs() {
@@ -571,23 +596,33 @@ impl SwarmGraph {
             };
             by_anchor.entry(key).or_default().push(orb.task.id.clone());
         }
+
+        // Gather static canvas obstacles (Cores, Pods, Petals) so Task Cards NEVER overlap any node.
+        let mut obstacles: Vec<(Vec2, Vec2)> = Vec::new();
+        for (ck, _, _) in self.active_cores() {
+            obstacles.push((self.core_pos_for_key(&ck), CORE_SIZE + vec2(32.0, 32.0)));
+        }
+        for pod in self.pods.values() {
+            if pod.fade_t > 0.05 {
+                obstacles.push((pod.target_pos, POD_SIZE + vec2(26.0, 26.0)));
+            }
+        }
+        for petal in self.petals.values() {
+            if petal.fade_t > 0.05 {
+                obstacles.push((petal.target_pos, PETAL_SIZE + vec2(22.0, 22.0)));
+            }
+        }
+
+        // 1. Place Task Cards along a clean lower satellite arc beneath their owning Core/Pod/Petal.
+        let mut placed: Vec<(String, Vec2, Vec2, bool)> = Vec::new();
         for (anchor_key, ids) in by_anchor {
             let count = ids.len();
-            let (base_pos, radius_y, start_angle, span) = if let Some(k) =
-                anchor_key.strip_prefix("core:")
-            {
-                (
-                    self.core_pos_for_key(k),
-                    CORE_SIZE.y * 0.5 + 58.0,
-                    PI * 0.68,
-                    PI * 0.64,
-                )
+            let (base_pos, drop_y) = if let Some(k) = anchor_key.strip_prefix("core:") {
+                (self.core_pos_for_key(k), CORE_SIZE.y * 0.5 + 132.0)
             } else if let Some(id) = anchor_key.strip_prefix("pod:") {
                 (
                     self.pods.get(id).map(|p| p.target_pos).unwrap_or(Vec2::ZERO),
-                    POD_SIZE.y * 0.5 + 44.0,
-                    PI * 0.5,
-                    PI * 0.55,
+                    POD_SIZE.y * 0.5 + 88.0,
                 )
             } else if let Some(id) = anchor_key.strip_prefix("petal:") {
                 (
@@ -595,27 +630,97 @@ impl SwarmGraph {
                         .get(id)
                         .map(|p| p.target_pos)
                         .unwrap_or(Vec2::ZERO),
-                    PETAL_SIZE.y * 0.5 + 40.0,
-                    PI * 0.5,
-                    PI * 0.5,
+                    PETAL_SIZE.y * 0.5 + 76.0,
                 )
             } else {
                 continue;
             };
+
+            let step_x = TASK_ORB_SIZE.x + 22.0;
             for (idx, tid) in ids.into_iter().enumerate() {
-                let frac = if count <= 1 {
-                    0.5
-                } else {
-                    idx as f32 / (count - 1) as f32
-                };
-                let angle = start_angle + (frac - 0.5) * span;
-                let rx = radius_y.max(150.0);
-                let target = base_pos + vec2(angle.cos() * rx, angle.sin() * radius_y);
-                if let Some(orb) = self.task_orbs.get_mut(&tid) {
-                    orb.target_pos = target;
-                    if immediate {
-                        orb.pos = target;
+                let offset_i = idx as f32 - (count.saturating_sub(1) as f32) * 0.5;
+                let x = base_pos.x + offset_i * step_x;
+                let arch_drop = (offset_i.abs() * 14.0).min(36.0);
+                let y = base_pos.y + drop_y + arch_drop;
+                let pinned_by_user = self
+                    .task_orbs
+                    .get(&tid)
+                    .is_some_and(|o| o.user_offset.length() > 1.0);
+                placed.push((tid, vec2(x, y), base_pos, pinned_by_user));
+            }
+        }
+
+        // 2. Iterative AABB clearance solver against Cores/Pods/Petals and sibling Task Cards
+        //    so Task Cards always stay cleanly separated with lush Bezier conduit room.
+        let orb_half = TASK_ORB_SIZE * 0.5;
+        let sibling_pad = vec2(18.0, 16.0);
+        for _ in 0..16 {
+            let mut moved = false;
+            for item in &mut placed {
+                if item.3 {
+                    continue;
+                }
+                let mut pos = item.1;
+                let anchor = item.2;
+                for &(obs_c, obs_s) in &obstacles {
+                    let req_x = orb_half.x + obs_s.x * 0.5;
+                    let req_y = orb_half.y + obs_s.y * 0.5;
+                    let dx = pos.x - obs_c.x;
+                    let dy = pos.y - obs_c.y;
+                    let ox = req_x - dx.abs();
+                    let oy = req_y - dy.abs();
+                    if ox > 0.0 && oy > 0.0 {
+                        // Prefer pushing downward or horizontally away from the obstacle while
+                        // staying beneath the owning Core.
+                        if oy <= ox * 1.15 && (pos.y >= anchor.y || dy >= 0.0) {
+                            let dir_y = if dy >= -6.0 { 1.0 } else { -1.0 };
+                            pos.y += dir_y * (oy + 2.0);
+                        } else {
+                            let dir_x = if dx >= 0.0 { 1.0 } else { -1.0 };
+                            pos.x += dir_x * (ox + 2.0);
+                        }
+                        moved = true;
                     }
+                }
+                item.1 = pos;
+            }
+            for i in 0..placed.len() {
+                for j in (i + 1)..placed.len() {
+                    let req_x = TASK_ORB_SIZE.x + sibling_pad.x;
+                    let req_y = TASK_ORB_SIZE.y + sibling_pad.y;
+                    let dx = placed[j].1.x - placed[i].1.x;
+                    let dy = placed[j].1.y - placed[i].1.y;
+                    let ox = req_x - dx.abs();
+                    let oy = req_y - dy.abs();
+                    if ox > 0.0 && oy > 0.0 {
+                        let sep = if ox <= oy {
+                            let s = if dx >= 0.0 { 1.0 } else { -1.0 };
+                            vec2(s * (ox * 0.5 + 1.0), 0.0)
+                        } else {
+                            let s = if dy >= 0.0 { 1.0 } else { -1.0 };
+                            vec2(0.0, s * (oy * 0.5 + 1.0))
+                        };
+                        if !placed[i].3 {
+                            placed[i].1 -= sep;
+                        }
+                        if !placed[j].3 {
+                            placed[j].1 += sep;
+                        }
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+
+        for (tid, base_target, _, _) in placed {
+            if let Some(orb) = self.task_orbs.get_mut(&tid) {
+                let target = base_target + orb.user_offset;
+                orb.target_pos = target;
+                if immediate {
+                    orb.pos = target;
                 }
             }
         }
@@ -1083,6 +1188,7 @@ impl SwarmGraph {
                     session_id: session_id.clone(),
                     active_sessions: session_id.clone().into_iter().collect(),
                     updated_at_ms: *ts_ms,
+                    ..Default::default()
                 };
                 let pulse_core_key = Self::normalize_orch_key(&pulse_orch_name);
                 self.upsert_orchestrator(&pulse_state);

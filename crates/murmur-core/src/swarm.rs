@@ -370,6 +370,16 @@ pub struct SwarmOrchestratorState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub updated_at_ms: i64,
+    /// Explicit status summary emitted via `report_status` (shown on Core when newer than `last_prompt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_report: Option<String>,
+    #[serde(default)]
+    pub status_report_ts_ms: i64,
+    /// Latest distinct user prompt received via harness hooks (only advances when text changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt: Option<String>,
+    #[serde(default)]
+    pub last_prompt_ts_ms: i64,
 }
 
 impl Default for SwarmOrchestratorState {
@@ -384,6 +394,138 @@ impl Default for SwarmOrchestratorState {
             detail: None,
             session_id: None,
             updated_at_ms: 0,
+            status_report: None,
+            status_report_ts_ms: 0,
+            last_prompt: None,
+            last_prompt_ts_ms: 0,
+        }
+    }
+}
+
+fn is_hook_tool_or_passive_task(task: &str) -> bool {
+    let t = task.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "active"
+            | "idle"
+            | "planning"
+            | "thinking"
+            | "done"
+            | "error"
+            | "waiting"
+            | "reasoning next step"
+            | "turn complete"
+            | "session started"
+            | "verify pass"
+            | "verify fail"
+            | "bash"
+            | "read"
+            | "edit"
+            | "write"
+            | "grep"
+            | "glob"
+            | "shell"
+            | "task"
+            | "agent"
+            | "webfetch"
+            | "websearch"
+            | "todowrite"
+            | "schedule"
+            | "swarm"
+            | "taskcreated"
+    ) || lower.starts_with("mcp:")
+        || lower.starts_with("mcp__")
+        || lower.starts_with("spawned ")
+        || lower.starts_with("verify:")
+    {
+        return true;
+    }
+    // Single snake_case / tool-like identifier without spaces (e.g. `read_file`, `run_command`).
+    !t.contains(' ') && (t.contains('_') || t.contains(':'))
+}
+
+impl SwarmOrchestratorState {
+    /// Chronologically tracks `report_status` messages vs distinct user prompts (`lastUserInput`)
+    /// so the Orchestrator Core shows `report_status` when newer, and falls back to the latest
+    /// user prompt whenever a new prompt was the most recent thing done.
+    pub fn record_pulse_subtitle(
+        &mut self,
+        ts_ms: i64,
+        goal: Option<&str>,
+        active_task: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let clean_goal = goal.map(str::trim).filter(|s| !s.is_empty());
+        let clean_task = active_task.map(str::trim).filter(|s| !s.is_empty());
+        let clean_detail = detail.map(str::trim).filter(|s| !s.is_empty());
+
+        let is_report_task = clean_task.is_some_and(|t| !is_hook_tool_or_passive_task(t));
+        let is_hook_passive_detail = clean_detail.is_some_and(|d| {
+            matches!(
+                d.to_ascii_lowercase().as_str(),
+                "session started" | "turn complete" | "prompt submitted" | "mcp client connected"
+            )
+        });
+        let is_explicit_report = is_report_task
+            || (clean_task.is_none()
+                && clean_goal.is_some()
+                && !is_hook_passive_detail
+                && self.last_prompt.as_deref() != clean_goal);
+
+        if is_report_task {
+            if let Some(t) = clean_task {
+                self.status_report = Some(truncate_utf8(t, 256));
+                self.status_report_ts_ms = self.status_report_ts_ms.max(ts_ms);
+            }
+            if let Some(g) = clean_goal
+                && self.last_prompt.is_none()
+            {
+                self.last_prompt = Some(truncate_utf8(g, 512));
+                self.last_prompt_ts_ms = ts_ms.saturating_sub(1);
+            }
+            return;
+        }
+
+        if let Some(g) = clean_goal {
+            let truncated = truncate_utf8(g, 512);
+            let prompt_changed = self.last_prompt.as_deref() != Some(truncated.as_str());
+            if is_explicit_report && clean_detail.is_some() {
+                if let Some(d) = clean_detail {
+                    self.status_report = Some(truncate_utf8(d, 256));
+                    self.status_report_ts_ms = self.status_report_ts_ms.max(ts_ms);
+                }
+            } else if prompt_changed {
+                self.last_prompt = Some(truncated);
+                self.last_prompt_ts_ms = self.last_prompt_ts_ms.max(ts_ms);
+            }
+        }
+    }
+
+    /// Returns whichever subtitle happened most recently: explicit `report_status` (preferred on
+    /// tie) or the last distinct user prompt sent.
+    pub fn hero_subtitle(&self) -> Option<&str> {
+        let rep = self.status_report.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let prm = self
+            .last_prompt
+            .as_deref()
+            .or(self.goal.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (rep, prm) {
+            (Some(r), Some(p)) => {
+                if self.status_report_ts_ms >= self.last_prompt_ts_ms {
+                    Some(r)
+                } else {
+                    Some(p)
+                }
+            }
+            (Some(r), None) => Some(r),
+            (None, Some(p)) => Some(p),
+            (None, None) => None,
         }
     }
 }
@@ -737,5 +879,30 @@ mod tests {
         let t = truncate_utf8(s, 7);
         assert!(t.is_ascii() || t.len() <= 7);
         assert_eq!(t, "hello ");
+    }
+
+    #[test]
+    fn hero_subtitle_prefers_report_status_until_new_user_prompt_arrives() {
+        let mut st = SwarmOrchestratorState::default();
+        // 1. User sends initial prompt via PreInvocation hook -> shown on Core.
+        st.record_pulse_subtitle(100, Some("Build Task Orbs"), Some("Reasoning next step"), None);
+        assert_eq!(st.hero_subtitle(), Some("Build Task Orbs"));
+
+        // 2. Orchestrator emits explicit report_status -> overrides Core subtitle.
+        st.record_pulse_subtitle(
+            200,
+            Some("Build Task Orbs"),
+            Some("Wiring curved Bezier Task Cards"),
+            Some("Adding drag support"),
+        );
+        assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
+
+        // 3. Subsequent tool hook carries same old lastUserInput -> MUST NOT clobber report_status!
+        st.record_pulse_subtitle(300, Some("Build Task Orbs"), Some("read_file"), Some("render.rs"));
+        assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
+
+        // 4. User sends a BRAND NEW prompt -> takes over until next report_status!
+        st.record_pulse_subtitle(400, Some("Now push to GitHub"), Some("Reasoning next step"), None);
+        assert_eq!(st.hero_subtitle(), Some("Now push to GitHub"));
     }
 }

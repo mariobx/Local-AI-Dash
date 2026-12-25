@@ -38,7 +38,7 @@ const CORE_SIZE: Vec2 = vec2(176.0, 176.0);
 const POD_SIZE: Vec2 = vec2(216.0, 140.0);
 const PETAL_SIZE: Vec2 = vec2(172.0, 94.0);
 const SPARK_SIZE: Vec2 = vec2(142.0, 24.0);
-pub(super) const TASK_ORB_SIZE: Vec2 = vec2(138.0, 34.0);
+pub(super) const TASK_ORB_SIZE: Vec2 = vec2(194.0, 64.0);
 pub(super) const LIVE_ONESHOT_TASK_EXIT_SECS: f32 = 8.0;
 pub(super) const TASK_KILLED_FADE_SECS: f32 = 0.6;
 

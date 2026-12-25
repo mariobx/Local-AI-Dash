@@ -813,6 +813,12 @@ impl SwarmTracker {
                         }
                     }
                 }
+                entry.record_pulse_subtitle(
+                    effective_ts,
+                    goal.as_deref(),
+                    active_task.as_deref(),
+                    detail.as_deref(),
+                );
                 entry.updated_at_ms = entry.updated_at_ms.max(effective_ts);
                 // Mirror the exact canonical Core cleanly so legacy `self.orchestrator` NEVER mixes
                 // `active_sessions` across different projects!

@@ -233,6 +233,7 @@ pub(super) struct TaskOrbNode {
     pub(super) anchor: TaskOrbAnchor,
     pub(super) pos: Vec2,
     pub(super) target_pos: Vec2,
+    pub(super) user_offset: Vec2,
     pub(super) spawn_t: f32,
     pub(super) fade_t: f32,
     pub(super) heartbeat_t: f32,

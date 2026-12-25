@@ -360,6 +360,195 @@ pub(super) fn draw_spark_tethers(
     }
 }
 
+/// Pass 2: Curved Bezier conduits with living heartbeat motion for glassed-out Task Orbs.
+/// Drawn STRICTLY underneath Cores, Pods, and Task Orbs using exact rim ports (`rect_rim_port`)
+/// so wires never cross through any card and match the organic life of the main Swarm conduits.
+pub(super) fn draw_task_orb_conduits(
+    p: &mut Painter<'_>,
+    graph: &SwarmGraph,
+    state: &SwarmCanvasState,
+    viewport_center: Vec2,
+    anim_time: f32,
+) {
+    let z = state.camera.zoom;
+    let cores = graph.active_cores();
+
+    for orb in graph.ordered_task_orbs() {
+        let fade = orb.fade_t.clamp(0.0, 1.0);
+        if fade <= 0.02 {
+            continue;
+        }
+        let sc = ease_out_cubic(orb.spawn_t).max(0.25);
+        let anchor_c = graph.task_orb_anchor_pos(&orb.anchor);
+        let anchor_s = graph.task_orb_anchor_size(&orb.anchor);
+        let orb_size = TASK_ORB_SIZE * sc;
+        let (a_port_w, n0) = rect_rim_port(anchor_c, anchor_s, orb.pos);
+        let (o_port_w, n1) = rect_rim_port(orb.pos, orb_size, anchor_c);
+
+        let p0 = state.camera.world_to_screen(a_port_w, viewport_center);
+        let p3 = state.camera.world_to_screen(o_port_w, viewport_center);
+        let span = (p3 - p0).length();
+        if span < 2.0 {
+            continue;
+        }
+        let ctrl_len = (span * 0.46).clamp(24.0, 96.0 * z.clamp(0.6, 1.4));
+        // Subtle organic S-sway even when directly vertical so every task tether curves cleanly
+        let dir = (p3 - p0) / span.max(1.0);
+        let perp = vec2(-dir.y, dir.x);
+        let sway_sign = if orb.order_idx % 2 == 0 { 1.0 } else { -1.0 };
+        let sway_mag = (span * 0.08).clamp(4.0, 18.0 * z.clamp(0.6, 1.3)) * sway_sign;
+        let p1 = p0 + n0 * ctrl_len + perp * sway_mag;
+        let p2 = p3 + n1 * ctrl_len - perp * (sway_mag * 0.65);
+
+        let is_selected =
+            matches!(&state.selection, Some(SwarmSelection::TaskOrb(id)) if id == &orb.task.id);
+        let is_hovered = matches!(&state.hovered, HitTarget::TaskOrb(id) if id == &orb.task.id);
+        let is_running = orb.task.state == TaskOrbState::Running;
+        let is_pulsing = is_running || orb.heartbeat_t > 0.05;
+
+        let core_tint = match &orb.anchor {
+            TaskOrbAnchor::Core(ck) => graph.core_rim_color(ck, &cores),
+            TaskOrbAnchor::Pod(pid) => graph
+                .pods
+                .get(pid)
+                .map(|pd| pd.color)
+                .unwrap_or(SEMANTIC_TEAL),
+            TaskOrbAnchor::Petal(rid) => graph
+                .runs
+                .get(rid)
+                .map(|r| graph.lookup_node_color(&r.node, &r.model, r.backend))
+                .unwrap_or(SEMANTIC_TEAL),
+        };
+        let base_col = match orb.task.state {
+            TaskOrbState::Running => SEMANTIC_TEAL,
+            TaskOrbState::Done => DOT_OK,
+            TaskOrbState::Failed => DOT_BAD,
+            TaskOrbState::Paused => SEMANTIC_AMBER,
+            TaskOrbState::Killed => DOT_IDLE,
+            TaskOrbState::Armed | TaskOrbState::Waiting => {
+                if orb.heartbeat_t > 0.05 {
+                    SEMANTIC_TEAL.lerp(core_tint, 0.25)
+                } else {
+                    // Greyed-out frosted titanium-silver while sleeping, kissed with subtle Core tint
+                    Color::hex(0xA4B5C8).lerp(core_tint, 0.26)
+                }
+            }
+        };
+
+        let wire_alpha = if is_selected || is_hovered {
+            0.92
+        } else if is_pulsing {
+            0.78 + 0.22 * orb.heartbeat_t
+        } else {
+            0.54
+        } * fade;
+
+        // Dual-layer curved Bezier conduit (soft ambient glass halo + crisp core filament)
+        const SEGS: usize = 20;
+        let bloom_w = ((if is_pulsing { 6.2 } else { 4.6 }) * z).clamp(2.2, 8.6);
+        let core_w = ((if is_pulsing || is_selected { 2.0 } else { 1.45 }) * z).clamp(1.0, 2.8);
+        let mut prev = p0;
+        for i in 1..=SEGS {
+            let t = i as f32 / SEGS as f32;
+            let next = cubic_bezier(p0, p1, p2, p3, t);
+            p.line(prev, next, bloom_w, base_col.alpha(0.24 * wire_alpha));
+            p.line(
+                prev,
+                next,
+                core_w,
+                base_col
+                    .lerp(Color::WHITE, if is_pulsing { 0.45 } else { 0.22 })
+                    .alpha(wire_alpha),
+            );
+            prev = next;
+        }
+
+        // Living heartbeat beads traveling smoothly along the curved Bezier conduit!
+        let beat_phase = (anim_time * 0.28 + (orb.order_idx as f32) * 0.37) % 1.0;
+        if is_pulsing {
+            // Active heartbeat / running: bright comet pulses gliding Core -> Orb & return wave
+            let active_ts: [f32; 2] = if is_running {
+                [
+                    (anim_time * 0.85 + (orb.order_idx as f32) * 0.23) % 1.0,
+                    1.0 - ((anim_time * 0.65 + (orb.order_idx as f32) * 0.41) % 1.0),
+                ]
+            } else {
+                [(1.0 - orb.heartbeat_t).clamp(0.0, 1.0), beat_phase]
+            };
+            for bt in active_ts {
+                let edge_fade = (bt * 7.0).min(1.0) * ((1.0 - bt) * 7.0).min(1.0);
+                if edge_fade <= 0.02 {
+                    continue;
+                }
+                let pt = cubic_bezier(p0, p1, p2, p3, bt);
+                let pr = (4.0 * z).clamp(2.2, 5.8);
+                p.shadow(
+                    Rect::from_center_size(pt, Vec2::splat(pr * 2.5)),
+                    Corner::Capsule,
+                    pr * 3.2,
+                    base_col.alpha(0.80 * edge_fade * fade),
+                );
+                p.fill(
+                    Rect::from_center_size(pt, Vec2::splat(pr * 1.6)),
+                    Corner::Capsule,
+                    base_col.lerp(Color::WHITE, 0.80).alpha(0.96 * edge_fade * fade),
+                );
+            }
+        } else if orb.task.state != TaskOrbState::Paused && orb.task.state != TaskOrbState::Killed {
+            // Standby frosted watchdog: continuous slow glass heartbeat pearl with a soft wake
+            let t = 0.12 + beat_phase * 0.76;
+            let edge_fade = (beat_phase * 5.0).min(1.0) * ((1.0 - beat_phase) * 5.0).min(1.0);
+            let ef = edge_fade.max(0.45);
+            let mut prev_w = cubic_bezier(p0, p1, p2, p3, t);
+            for wi in 1..=3 {
+                let wt = (t - wi as f32 * 0.045).max(0.02);
+                let next_w = cubic_bezier(p0, p1, p2, p3, wt);
+                let wf = (1.0 - wi as f32 / 4.0) * ef;
+                p.line(
+                    prev_w,
+                    next_w,
+                    (2.8 * z).clamp(1.4, 4.0) * wf,
+                    base_col.lerp(Color::WHITE, 0.45).alpha(0.55 * wf * fade),
+                );
+                prev_w = next_w;
+            }
+            let pt = cubic_bezier(p0, p1, p2, p3, t);
+            let pr = (2.8 * z).clamp(1.8, 4.2);
+            p.shadow(
+                Rect::from_center_size(pt, Vec2::splat(pr * 2.4)),
+                Corner::Capsule,
+                pr * 3.0,
+                base_col.alpha(0.58 * ef * fade),
+            );
+            p.fill(
+                Rect::from_center_size(pt, Vec2::splat(pr * 1.5)),
+                Corner::Capsule,
+                base_col.lerp(Color::WHITE, 0.72).alpha(0.88 * ef * fade),
+            );
+        }
+
+        // Glowing rim port pins on both Core rim and Task Card rim
+        let pin_r = (3.0 * z).clamp(1.8, 4.4);
+        let pin_halo = base_col.alpha((if is_pulsing { 0.52 } else { 0.30 }) * fade);
+        let pin_col = base_col
+            .lerp(Color::WHITE, if is_pulsing { 0.62 } else { 0.36 })
+            .alpha((if is_pulsing { 0.96 } else { 0.72 }) * fade);
+        for &pin_pt in &[p0, p3] {
+            p.shadow(
+                Rect::from_center_size(pin_pt, Vec2::splat(pin_r * 2.2)),
+                Corner::Capsule,
+                pin_r * 2.4,
+                pin_halo,
+            );
+            p.fill(
+                Rect::from_center_size(pin_pt, Vec2::splat(pin_r * 1.85)),
+                Corner::Capsule,
+                pin_col,
+            );
+        }
+    }
+}
+
 /// Renders ballistic flint-and-steel ember streaks + incandescent impact flashes at exact Core/Pod rims.
 pub(super) fn draw_flint_particles(
     p: &mut Painter<'_>,
@@ -838,11 +1027,10 @@ pub(super) fn draw_center_core(
         };
 
         let peer_count = live.swarm_connected_peers.len();
-        let sub_line = if let Some(ref goal) = core_orch.goal
-            && !goal.trim().is_empty()
-            && (is_active || state.mode == SwarmMode::Replay)
+        let sub_line = if let Some(hero) = core_orch.hero_subtitle()
+            && (is_active || state.mode == SwarmMode::Replay || core_orch.status_report.is_some())
         {
-            truncate_chars(goal.trim(), 34)
+            truncate_chars(hero, 34)
         } else if peer_count > 0 && !multi_core {
             format!(
                 "{online_nodes} nodes online · {peer_count} peer{}",
@@ -2077,28 +2265,83 @@ pub(super) fn draw_tool_sparks(
             );
         }
     }
-    draw_task_orbs(ui, graph, state, viewport_center, clip);
 }
 
+/// Estimates elapsed cycle progress `[0.0, 1.0]` toward `next_run_at_ms` for the circular
+/// Task Orb cadence ring so every cron/timer visibly fills up toward its next heartbeat!
+fn task_orb_cycle_progress(task: &ScheduledTaskRecord, now_ms: i64) -> f32 {
+    if task.state == TaskOrbState::Running {
+        return 1.0;
+    }
+    let Some(next_ms) = task.next_run_at_ms else {
+        return 0.35;
+    };
+    let remaining = (next_ms - now_ms).max(0) as f64;
+    let period_ms = task
+        .last_run_at_ms
+        .map(|last| (next_ms - last).max(5_000) as f64)
+        .or_else(|| {
+            task.cron_expr
+                .as_deref()
+                .and_then(|e| murmur_core::compute_next_run_ms(e, next_ms).ok())
+                .map(|following| (following - next_ms).max(5_000) as f64)
+        })
+        .unwrap_or(((task.timeout_secs.max(60)) * 1_000) as f64);
+    (1.0 - (remaining / period_ms)).clamp(0.06, 1.0) as f32
+}
+
+fn compact_ring_countdown(task: &ScheduledTaskRecord, now_ms: i64) -> String {
+    match task.state {
+        TaskOrbState::Running => "RUN".to_string(),
+        TaskOrbState::Paused => "II".to_string(),
+        TaskOrbState::Done => "OK".to_string(),
+        TaskOrbState::Failed => "ERR".to_string(),
+        TaskOrbState::Killed => "END".to_string(),
+        TaskOrbState::Armed | TaskOrbState::Waiting => {
+            if let Some(next_ms) = task.next_run_at_ms {
+                let diff_s = ((next_ms - now_ms).max(0) + 999) / 1_000;
+                if diff_s <= 0 {
+                    "NOW".to_string()
+                } else if diff_s < 60 {
+                    format!("{diff_s}s")
+                } else if diff_s < 3_600 {
+                    format!("{}m", (diff_s + 59) / 60)
+                } else {
+                    format!("{}h", (diff_s + 3_599) / 3_600)
+                }
+            } else if task.trigger_kind == TaskTriggerKind::Daemon {
+                "ON".to_string()
+            } else {
+                "ARM".to_string()
+            }
+        }
+    }
+}
+
+/// Pass 4E: Bespoke Liquid Glass Task Satellite Cards (matching Pods & Petals in quality,
+/// greyed-out translucent glass in standby, bursting alive on heartbeat, fully draggable).
 pub(super) fn draw_task_orbs(
     ui: &mut Ui,
     graph: &SwarmGraph,
     state: &SwarmCanvasState,
+    card_mat: Material,
     vp_center: Vec2,
     clip: Rect,
 ) {
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let zoom = state.camera.zoom;
+    let z = state.camera.zoom;
     let orbs = graph.ordered_task_orbs();
     if orbs.is_empty() {
         return;
     }
+    let cores = graph.active_cores();
+
     for orb in orbs {
         let fade = orb.fade_t.clamp(0.0, 1.0);
         if fade <= 0.02 {
             continue;
         }
-        let sc = ease_out_cubic(orb.spawn_t).max(0.25);
+        let sc = lerp(0.84, 1.0, ease_out_cubic(orb.spawn_t));
         let orb_rect = state
             .camera
             .world_rect_to_screen(orb.pos, TASK_ORB_SIZE * sc, vp_center);
@@ -2112,14 +2355,29 @@ pub(super) fn draw_task_orbs(
         let is_pulsing = is_running || orb.heartbeat_t > 0.05;
         let is_sleeping = orb.task.state.is_sleeping() && !is_pulsing;
 
-        let base_alpha = if is_selected || is_hovered {
-            0.94
+        let core_tint = match &orb.anchor {
+            TaskOrbAnchor::Core(ck) => graph.core_rim_color(ck, &cores),
+            TaskOrbAnchor::Pod(pid) => graph
+                .pods
+                .get(pid)
+                .map(|pd| pd.color)
+                .unwrap_or(SEMANTIC_TEAL),
+            TaskOrbAnchor::Petal(rid) => graph
+                .runs
+                .get(rid)
+                .map(|r| graph.lookup_node_color(&r.node, &r.model, r.backend))
+                .unwrap_or(SEMANTIC_TEAL),
+        };
+
+        // Greyed-out frosted glass presence while sleeping; full crisp refraction on heartbeat/hover/select!
+        let presence = if is_selected || is_hovered {
+            0.96
         } else if is_pulsing {
-            0.92 + 0.06 * orb.heartbeat_t
+            0.92 + 0.08 * orb.heartbeat_t
         } else if is_sleeping {
-            0.40
+            0.66
         } else {
-            0.88
+            0.90
         } * fade;
 
         let accent_col = match orb.task.state {
@@ -2131,128 +2389,361 @@ pub(super) fn draw_task_orbs(
             TaskOrbState::Armed | TaskOrbState::Waiting => {
                 if orb.heartbeat_t > 0.05 {
                     SEMANTIC_TEAL
+                } else if is_selected || is_hovered {
+                    core_tint.lerp(SEMANTIC_TEAL, 0.45)
                 } else {
-                    TEXT_SECONDARY
+                    TEXT_SECONDARY.lerp(core_tint, 0.18)
                 }
             }
         };
+        let hi_col = accent_col.lerp(Color::WHITE, if is_pulsing { 0.42 } else { 0.22 });
 
-        // 4. Glyph + truncated name + live countdown (lay out before borrowing ui.painter())
-        let glyph = match orb.task.state {
-            TaskOrbState::Done => "✓",
-            TaskOrbState::Failed => "✗",
-            TaskOrbState::Paused => "⏸",
-            _ => match orb.task.trigger_kind {
-                TaskTriggerKind::Daemon | TaskTriggerKind::ConditionCheck => "⚙",
-                _ => "⏱",
-            },
+        let kind_tag = match orb.task.trigger_kind {
+            TaskTriggerKind::Cron => "CRON",
+            TaskTriggerKind::ConditionCheck => "WATCH",
+            TaskTriggerKind::Daemon => "DAEMON",
+            TaskTriggerKind::OneShot => "ONCE",
+            TaskTriggerKind::ExternalHook => "HOOK",
         };
-        let countdown = if orb.task.state == TaskOrbState::Paused {
-            "paused".to_string()
-        } else if orb.task.state == TaskOrbState::Running {
-            "running".to_string()
-        } else if orb.task.state == TaskOrbState::Done {
-            "done".to_string()
-        } else if orb.task.state == TaskOrbState::Failed {
-            "failed".to_string()
+        let status_word = match orb.task.state {
+            TaskOrbState::Running => "FIRING",
+            TaskOrbState::Paused => "PAUSED",
+            TaskOrbState::Done => "DONE",
+            TaskOrbState::Failed => "FAILED",
+            TaskOrbState::Killed => "STOPPED",
+            TaskOrbState::Armed | TaskOrbState::Waiting => {
+                if orb.heartbeat_t > 0.05 {
+                    "PULSE"
+                } else {
+                    "STANDBY"
+                }
+            }
+        };
+        let detail_sub = if orb.task.run_count > 0 {
+            format!("{} · {}x", orb.task.cadence_label(), orb.task.run_count)
         } else if let Some(next_ms) = orb.task.next_run_at_ms {
-            format_countdown(next_ms, now_ms)
+            format!("{} · {}", orb.task.cadence_label(), format_countdown(next_ms, now_ms))
         } else {
             orb.task.cadence_label()
         };
+        let ring_txt = compact_ring_countdown(&orb.task, now_ms);
+        let cycle_frac = task_orb_cycle_progress(&orb.task, now_ms);
 
-        let glyph_st = TextStyle::new((10.5 * zoom).clamp(8.0, 12.5)).weight(Weight::Semibold);
-        let name_st = TextStyle::new((9.5 * zoom).clamp(7.5, 11.5)).weight(Weight::Medium);
-        let sub_st = TextStyle::new((8.5 * zoom).clamp(7.0, 10.0)).mono();
+        let badge_st = TextStyle::new((7.6 * z).clamp(6.4, 10.0))
+            .weight(Weight::Semibold)
+            .mono();
+        let name_st = TextStyle::new((10.0 * z).clamp(7.8, 13.5)).weight(Weight::Semibold);
+        let status_st = TextStyle::new((7.8 * z).clamp(6.4, 10.2))
+            .weight(Weight::Semibold)
+            .mono();
+        let sub_st = TextStyle::new((8.0 * z).clamp(6.5, 10.4)).mono();
+        let ring_st = TextStyle::new((6.8 * z).clamp(5.6, 9.2))
+            .weight(Weight::Bold)
+            .mono();
 
-        let glyph_lay = ui.layout_text(glyph, &glyph_st);
-        let name_txt = truncate_chars(&orb.task.name, 14);
+        let badge_lay = ui.layout_text(kind_tag, &badge_st);
+        let name_txt = truncate_chars(&orb.task.name, 19);
         let name_lay = ui.layout_text(&name_txt, &name_st);
-        let sub_lay = ui.layout_text(&countdown, &sub_st);
+        let status_lay = ui.layout_text(status_word, &status_st);
+        let sub_lay = ui.layout_text(&truncate_chars(&detail_sub, 20), &sub_st);
+        let ring_lay = ui.layout_text(&ring_txt, &ring_st);
 
-        // 1. Tether wire from anchor rim to Task Orb
-        let anchor_world = graph.task_orb_anchor_pos(&orb.anchor);
-        let anchor_screen = state.camera.world_to_screen(anchor_world, vp_center);
-        let wire_alpha = if is_selected || is_hovered {
-            0.82
+        let anchor_c = graph.task_orb_anchor_pos(&orb.anchor);
+        let (o_port_w, _) = rect_rim_port(orb.pos, TASK_ORB_SIZE * sc, anchor_c);
+        let entry_port = state.camera.world_to_screen(o_port_w, vp_center);
+
+        let corner = Corner::Radius((13.0 * z).clamp(7.5, 17.5));
+        let mut orb_mat = card_mat;
+        if !ui.ctx.theme.reduce_transparency {
+            let tint_col = if is_sleeping && !is_selected && !is_hovered {
+                BG_SURFACE.lerp(TEXT_MUTED, 0.08)
+            } else {
+                BG_SURFACE.lerp(accent_col, if is_pulsing { 0.14 } else { 0.07 })
+            };
+            orb_mat.tint = Some(tint_col.alpha(if is_sleeping { 0.72 } else { 0.84 }));
+        }
+        let gid = ui.make_id(("swarm_task_orb_glass", &orb.task.id));
+        let glow_strength = if is_selected {
+            0.74
         } else if is_pulsing {
-            0.55 + 0.37 * orb.heartbeat_t
+            0.55 + 0.32 * orb.heartbeat_t
+        } else if is_hovered {
+            0.48
         } else {
-            0.26
-        } * fade;
-        let mut wp = ui.painter();
-        wp.clip = clip;
-        let wire_col = if is_pulsing {
-            accent_col.alpha(wire_alpha)
-        } else {
-            BORDER_STRONG.alpha(wire_alpha)
+            0.12
         };
-        wp.line(
-            anchor_screen,
-            orb_rect.center(),
-            if is_pulsing { 1.6 } else { 1.0 },
-            wire_col,
-        );
+        let mut g = Glass::new(orb_rect, corner, orb_mat)
+            .presence(presence)
+            .glow(entry_port, glow_strength);
+        ui.ctx.prepare_glass(gid, &mut g, false);
 
-        // 2. Soft expanding heartbeat glow ring when waking up / running
-        if is_pulsing {
-            let expand = (1.0 - orb.heartbeat_t) * 10.0 * zoom.clamp(0.6, 1.4);
-            let ring_rect = orb_rect.expand(3.0 + expand);
-            let ring_alpha = (0.28 + 0.35 * orb.heartbeat_t) * fade;
-            wp.stroke(
-                ring_rect,
-                Corner::Capsule,
-                1.6,
-                accent_col.alpha(ring_alpha),
+        {
+            let mut p = ui.ctx.painter(ui.layer, clip);
+            p.opacity = presence;
+            p.glass(&g);
+
+            if is_pulsing {
+                let expand = (1.0 - orb.heartbeat_t) * 14.0 * z.clamp(0.6, 1.4);
+                let ring_rect = orb_rect.expand(2.5 + expand);
+                let ring_alpha = (0.26 + 0.44 * orb.heartbeat_t) * fade;
+                p.stroke(
+                    ring_rect,
+                    Corner::Radius((15.0 * z).clamp(8.5, 20.0)),
+                    (1.7 * z).clamp(1.0, 2.4),
+                    accent_col.lerp(Color::WHITE, 0.30).alpha(ring_alpha),
+                );
+            } else if is_selected || is_hovered {
+                p.stroke(
+                    orb_rect.expand((1.1 * z).clamp(0.7, 1.8)),
+                    corner,
+                    (2.2 * z).clamp(1.2, 2.8),
+                    accent_col.alpha(0.24),
+                );
+            }
+
+            // Signature 2-tone Liquid Glass top specular bar (matching Pods & Petals!)
+            let bar_inset = (12.0 * z).clamp(5.0, 16.0);
+            if orb_rect.width() > bar_inset * 2.0 + 12.0 {
+                let top_y = orb_rect.min.y + 1.2;
+                let bar_w = (1.7 * z).clamp(1.0, 2.4);
+                let bar_a = if is_pulsing || is_selected { 0.88 } else { 0.42 };
+                let x0 = orb_rect.min.x + bar_inset;
+                let x1 = orb_rect.max.x - bar_inset;
+                let xm = (x0 + x1) * 0.5;
+                p.line(vec2(x0, top_y), vec2(xm, top_y), bar_w, accent_col.alpha(bar_a));
+                p.line(vec2(xm, top_y), vec2(x1, top_y), bar_w, hi_col.alpha(bar_a));
+            }
+
+            let stroke_col = if is_selected {
+                hi_col.lerp(TEXT_PRIMARY, 0.25).alpha(0.96)
+            } else if is_hovered {
+                hi_col.alpha(0.84)
+            } else if is_pulsing {
+                accent_col.lerp(hi_col, 0.22).alpha(0.82)
+            } else {
+                accent_col.alpha(0.42)
+            };
+            p.stroke(
+                orb_rect,
+                corner,
+                if is_selected {
+                    1.7
+                } else if is_pulsing {
+                    1.4
+                } else {
+                    1.1
+                },
+                stroke_col,
             );
         }
 
-        // 3. Glassed-out capsule surface
-        let bg_fill = BG_ELEVATED.lerp(accent_col, if is_pulsing { 0.16 } else { 0.05 });
-        wp.fill(
-            orb_rect,
+        let pad = (8.0 * z).clamp(4.0, 11.0);
+        let inner = orb_rect.shrink(pad);
+        let inner_clip = inner.intersect(clip);
+        if !inner_clip.is_positive() || inner.width() < 56.0 {
+            continue;
+        }
+
+        let mut p = ui.ctx.painter(ui.layer, inner_clip);
+        p.opacity = presence;
+
+        // Right-aligned bespoke circular Cadence / Countdown Progress Ring (unique to Tasks!)
+        let ring_r = (13.0 * z).clamp(8.5, 17.5);
+        let ring_c = vec2(inner.max.x - ring_r - 0.5, inner.center().y);
+        let ring_w = (2.3 * z).clamp(1.4, 3.1);
+        p.fill(
+            Rect::from_center_size(ring_c, Vec2::splat(ring_r * 1.92)),
             Corner::Capsule,
-            bg_fill.alpha(base_alpha * 0.88),
+            BG_BLACK.alpha(0.54),
         );
-        let rim_w = if is_selected || is_hovered || is_pulsing {
-            1.4
+        p.arc(
+            ring_c,
+            ring_r,
+            ring_w,
+            0.0,
+            TAU,
+            BG_BLACK.lerp(accent_col, 0.24).alpha(0.76),
+            BG_BLACK.lerp(accent_col, 0.24).alpha(0.76),
+        );
+        let sweep = if is_running {
+            TAU * 0.72
+        } else if orb.task.trigger_kind == TaskTriggerKind::Daemon {
+            let breath = 0.35 + 0.35 * ((state.anim_time * 1.4).sin() * 0.5 + 0.5);
+            TAU * breath
         } else {
-            1.0
+            (TAU * cycle_frac).max(0.32)
         };
-        wp.stroke(
-            orb_rect,
+        let start_ang = if is_running {
+            -FRAC_PI_2 + state.anim_time * 2.4
+        } else {
+            -FRAC_PI_2
+        };
+        let arc_head_col = accent_col.lerp(Color::WHITE, if is_pulsing { 0.45 } else { 0.26 });
+        p.arc(
+            ring_c,
+            ring_r,
+            ring_w,
+            start_ang,
+            sweep,
+            arc_head_col,
+            accent_col.alpha(0.92),
+        );
+        // Leading-edge glowing tick dot at the head of the countdown progress arc
+        let tip_ang = start_ang + sweep;
+        let tip_pt = ring_c + vec2(tip_ang.cos(), tip_ang.sin()) * ring_r;
+        let tip_r = (2.0 * z).clamp(1.3, 2.8);
+        p.fill(
+            Rect::from_center_size(tip_pt, Vec2::splat(tip_r * 2.0)),
             Corner::Capsule,
-            rim_w,
-            accent_col.alpha(
-                (if is_sleeping && !is_selected && !is_hovered {
-                    0.32
-                } else {
-                    0.78
-                }) * fade,
-            ),
+            arc_head_col.lerp(Color::WHITE, 0.45).alpha(0.95),
+        );
+        p.text_centered(
+            Rect::from_center_size(ring_c, Vec2::splat(ring_r * 1.9)),
+            &ring_lay,
+            if is_pulsing {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY.lerp(TEXT_PRIMARY, 0.30)
+            },
+            1.0,
         );
 
-        let inner_clip = orb_rect.shrink(4.0).intersect(clip);
-        if inner_clip.is_positive() {
-            wp.clip = inner_clip;
-            let cy = orb_rect.center().y;
-            let gx = orb_rect.min.x + 9.0;
-            wp.text(
-                vec2(gx, cy - glyph_lay.size.y * 0.5),
-                &glyph_lay,
-                accent_col.alpha(base_alpha),
+        // Left-aligned vector Task Medallion (clock hands / radar / daemon orbit)
+        let med_r = (7.4 * z).clamp(5.0, 10.0);
+        let med_c = vec2(inner.min.x + med_r, inner.min.y + med_r + 1.0);
+        p.fill(
+            Rect::from_center_size(med_c, Vec2::splat(med_r * 2.0)),
+            Corner::Capsule,
+            BG_BLACK.lerp(accent_col, 0.16).alpha(0.84),
+        );
+        p.stroke(
+            Rect::from_center_size(med_c, Vec2::splat(med_r * 2.0)),
+            Corner::Capsule,
+            1.0,
+            accent_col.alpha(if is_pulsing { 0.88 } else { 0.52 }),
+        );
+        let icon_col = accent_col.lerp(Color::WHITE, if is_pulsing { 0.45 } else { 0.25 });
+        match orb.task.trigger_kind {
+            TaskTriggerKind::ConditionCheck => {
+                p.fill(
+                    Rect::from_center_size(med_c, Vec2::splat((2.8 * z).clamp(1.8, 3.8))),
+                    Corner::Capsule,
+                    icon_col,
+                );
+                p.arc(
+                    med_c,
+                    med_r * 0.58,
+                    (1.1 * z).clamp(0.8, 1.6),
+                    -0.9,
+                    1.8,
+                    icon_col,
+                    icon_col.alpha(0.4),
+                );
+            }
+            TaskTriggerKind::Daemon => {
+                p.arc(
+                    med_c,
+                    med_r * 0.52,
+                    (1.2 * z).clamp(0.8, 1.7),
+                    -0.4,
+                    2.2,
+                    icon_col,
+                    icon_col,
+                );
+                p.arc(
+                    med_c,
+                    med_r * 0.52,
+                    (1.2 * z).clamp(0.8, 1.7),
+                    PI - 0.4,
+                    2.2,
+                    icon_col.alpha(0.65),
+                    icon_col.alpha(0.65),
+                );
+            }
+            _ => {
+                let h_len = med_r * 0.48;
+                let m_len = med_r * 0.62;
+                p.line(
+                    med_c,
+                    med_c + vec2(0.0, -m_len),
+                    (1.2 * z).clamp(0.9, 1.8),
+                    icon_col,
+                );
+                p.line(
+                    med_c,
+                    med_c + vec2(h_len * 0.85, h_len * 0.45),
+                    (1.2 * z).clamp(0.9, 1.8),
+                    icon_col,
+                );
+            }
+        }
+
+        // Row 1: [CRON] pill + bold Task Name
+        let text_max_x = (ring_c.x - ring_r - 5.0 * z).max(med_c.x + med_r + 12.0);
+        let nb_w = badge_lay.size.x + 6.5 * z;
+        let nb_h = (13.0 * z).clamp(9.5, 17.0);
+        let nb_rect = Rect::from_min_size(
+            vec2(med_c.x + med_r + 4.5 * z, med_c.y - nb_h * 0.5),
+            vec2(nb_w, nb_h),
+        );
+        if nb_rect.max.x < text_max_x {
+            p.fill(
+                nb_rect,
+                Corner::Radius(4.0 * z),
+                BG_BLACK.lerp(accent_col, 0.14).alpha(0.82),
             );
-            let tx = gx + glyph_lay.size.x + 5.0;
-            let total_text_h = name_lay.size.y + sub_lay.size.y - 1.0;
-            let ty = cy - total_text_h * 0.5;
-            wp.text(vec2(tx, ty), &name_lay, TEXT_PRIMARY.alpha(base_alpha));
-            wp.text(
-                vec2(tx, ty + name_lay.size.y - 1.0),
+            p.stroke(nb_rect, Corner::Radius(4.0 * z), 0.9, accent_col.alpha(0.62));
+            p.text_centered(nb_rect, &badge_lay, accent_col.lerp(TEXT_PRIMARY, 0.42), 1.0);
+        }
+        let name_x = (nb_rect.max.x + 4.5 * z).min(text_max_x);
+        if text_max_x > name_x + 8.0 {
+            let old_clip = p.clip;
+            p.clip = Rect {
+                min: vec2(name_x, inner.min.y),
+                max: vec2(text_max_x, inner.min.y + 20.0 * z),
+            }
+            .intersect(inner_clip);
+            p.text(
+                vec2(name_x, med_c.y - name_lay.size.y * 0.5),
+                &name_lay,
+                TEXT_PRIMARY,
+            );
+            p.clip = old_clip;
+        }
+
+        // Row 2: Live status pill (`STANDBY` / `FIRING`) + cadence/run count
+        let row2_y = inner.max.y - (15.0 * z).clamp(11.0, 19.0);
+        let st_h = (14.0 * z).clamp(10.0, 18.0);
+        let st_w = status_lay.size.x + 13.0 * z;
+        let st_rect = Rect::from_min_size(vec2(inner.min.x, row2_y), vec2(st_w, st_h));
+        p.fill(st_rect, Corner::Capsule, BG_BLACK.alpha(0.72));
+        p.stroke(st_rect, Corner::Capsule, 0.9, accent_col.alpha(0.48));
+        let dot_c = vec2(st_rect.min.x + 5.5 * z, st_rect.center().y);
+        p.fill(
+            Rect::from_center_size(dot_c, Vec2::splat((4.0 * z).clamp(2.6, 5.4))),
+            Corner::Capsule,
+            accent_col,
+        );
+        p.text(
+            vec2(dot_c.x + 4.0 * z, st_rect.center().y - status_lay.size.y * 0.5),
+            &status_lay,
+            if is_pulsing { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        );
+
+        let sub_x = st_rect.max.x + 5.0 * z;
+        if text_max_x > sub_x + 8.0 {
+            let old_clip = p.clip;
+            p.clip = Rect {
+                min: vec2(sub_x, row2_y - 1.0),
+                max: vec2(text_max_x, inner.max.y + 1.0),
+            }
+            .intersect(inner_clip);
+            p.text(
+                vec2(sub_x, st_rect.center().y - sub_lay.size.y * 0.5),
                 &sub_lay,
-                accent_col
-                    .lerp(TEXT_SECONDARY, 0.55)
-                    .alpha(base_alpha * 0.9),
+                TEXT_MUTED,
             );
+            p.clip = old_clip;
         }
     }
 }
@@ -3379,9 +3870,8 @@ pub(super) fn build_swarm_hover_tooltip(
                 )
             };
             let detail = orch
-                .active_task
-                .as_deref()
-                .or(orch.goal.as_deref())
+                .hero_subtitle()
+                .or(orch.active_task.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && (is_active || mode == SwarmMode::Replay))
                 .map(|s| truncate_chars(s, 96));
