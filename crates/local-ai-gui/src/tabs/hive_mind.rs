@@ -4352,14 +4352,77 @@ pub fn show_hive_mind_fullscreen(
         canvas_top_clear + usable_h * 0.5,
     );
 
+    let mut action = HiveAction::None;
+    let no_mods = !ctx.input.modifiers.ctrl && !ctx.input.modifiers.alt && !ctx.input.modifiers.command;
+
     if ctx.input.take_key(Key::Escape) && state.selection.is_some() {
         state.selection = None;
         ctx.request_repaint();
     }
-    if ctx.input.take_key(Key::Char('0')) {
+    if no_mods && ctx.input.take_key(Key::Char('0')) {
         state.auto_fit = true;
         state.fit_all(state.last_viewport_size);
         ctx.request_repaint();
+    }
+    if no_mods && ctx.input.take_key(Key::Char('f')) {
+        state.auto_fit = !state.auto_fit;
+        if state.auto_fit {
+            state.fit_all(state.last_viewport_size);
+        }
+        ctx.request_repaint();
+    }
+    if no_mods && ctx.input.take_key(Key::Char('r')) {
+        state.selection = None;
+        state.mode = match state.mode {
+            HiveMode::Live => HiveMode::Replay,
+            HiveMode::Replay => HiveMode::Live,
+        };
+        if state.mode == HiveMode::Replay {
+            let since_ms = compute_replay_since_ms(state.replay.window_idx);
+            action = HiveAction::FetchReplayTraces { since_ms };
+            if !live.hive_replay_spans.is_empty() && state.replay.schedule.items.is_empty() {
+                state.replay.schedule = ReplaySchedule::build(&live.hive_replay_spans);
+                state.seek_replay(0.0, live.snapshot.as_ref());
+            }
+        }
+        state.pending_fit_all = true;
+        ctx.request_repaint();
+    }
+    if no_mods && state.mode == HiveMode::Replay {
+        if ctx.input.take_key(Key::Space) {
+            if state.replay.playhead_s >= state.replay.schedule.total_compressed_s - 0.01 {
+                state.seek_replay(0.0, live.snapshot.as_ref());
+                state.replay.playing = true;
+            } else {
+                state.replay.playing = !state.replay.playing;
+            }
+            ctx.request_repaint();
+        }
+        if ctx.input.take_key(Key::Left) {
+            let target = (state.replay.playhead_s - 2.0).max(0.0);
+            state.seek_replay(target, live.snapshot.as_ref());
+            ctx.request_repaint();
+        }
+        if ctx.input.take_key(Key::Right) {
+            let target = (state.replay.playhead_s + 2.0)
+                .min(state.replay.schedule.total_compressed_s);
+            state.seek_replay(target, live.snapshot.as_ref());
+            ctx.request_repaint();
+        }
+    }
+    if no_mods && ctx.input.take_key(Key::Tab) {
+        let reverse = ctx.input.modifiers.shift;
+        if let Some(next_sel) = cycle_hive_selection(
+            state.active_graph(),
+            state.selection.as_ref(),
+            reverse,
+        ) {
+            state.selection = Some(next_sel.clone());
+            if state.auto_focus {
+                state.focus_entity(&next_sel);
+            }
+            ctx.request_repaint();
+        }
     }
 
     let wires = state.active_graph().build_wire_geometries(
@@ -4369,7 +4432,6 @@ pub fn show_hive_mind_fullscreen(
         &state.hovered,
     );
     let agg = state.active_graph().aggregate_metrics();
-    let mut action = HiveAction::None;
 
     // 5. Full-screen OLED Interactive Canvas (Order::Content)
     region(ctx, "hive_mind_canvas", area, |ui| {
@@ -7776,6 +7838,7 @@ fn draw_right_inspector_panel(
                             &mut next_selection,
                             &mut pod_run_override,
                             &mut next_stream_filter,
+                            &mut copy_payload,
                             &mut focus_clicked,
                         );
                     }
@@ -7797,6 +7860,7 @@ fn draw_right_inspector_panel(
                             &mut next_selection,
                             &mut pod_run_override,
                             &mut next_stream_filter,
+                            &mut copy_payload,
                             &mut focus_clicked,
                         );
                     }
@@ -7816,7 +7880,7 @@ fn draw_right_inspector_panel(
     }
     if let Some(text) = copy_payload {
         ctx.copy_text(text);
-        ctx.toast(Some(Icon::Copy), "Copied dispatched prompt");
+        ctx.toast(Some(Icon::Copy), "Copied to clipboard");
     }
     if let Some(sel) = next_selection {
         state.selection = Some(sel.clone());
@@ -8624,6 +8688,48 @@ fn draw_wire_inspector_body(
     });
 }
 
+fn cycle_hive_selection(
+    graph: &HiveGraph,
+    current: Option<&HiveSelection>,
+    reverse: bool,
+) -> Option<HiveSelection> {
+    let mut order: Vec<HiveSelection> = Vec::with_capacity(1 + graph.pods.len());
+    order.push(HiveSelection::Core);
+    for pod in graph.ordered_pods() {
+        order.push(HiveSelection::Pod(pod.id.clone()));
+    }
+    if order.len() <= 1 && current == Some(&HiveSelection::Core) {
+        return None;
+    }
+    let idx = current
+        .and_then(|c| order.iter().position(|o| o == c))
+        .unwrap_or(if reverse { 0 } else { order.len() - 1 });
+    let next = if reverse {
+        (idx + order.len() - 1) % order.len()
+    } else {
+        (idx + 1) % order.len()
+    };
+    Some(order[next].clone())
+}
+
+fn endpoint_inspector_copy_text(run: &HiveRun, filter: InspectorStreamFilter) -> Option<String> {
+    let text = match filter {
+        InspectorStreamFilter::Thinking => run.thinking_buf.trim().to_string(),
+        InspectorStreamFilter::Output => run.output_buf.trim().to_string(),
+        InspectorStreamFilter::Split => {
+            let th = run.thinking_buf.trim();
+            let out = run.output_buf.trim();
+            match (th.is_empty(), out.is_empty()) {
+                (false, false) => format!("<think>\n{th}\n</think>\n\n{out}"),
+                (false, true) => th.to_string(),
+                (true, false) => out.to_string(),
+                (true, true) => String::new(),
+            }
+        }
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_endpoint_inspector_body(
     ui: &mut Ui,
@@ -8636,6 +8742,7 @@ fn draw_endpoint_inspector_body(
     next_selection: &mut Option<HiveSelection>,
     pod_run_override: &mut Option<(String, String)>,
     next_stream_filter: &mut Option<InspectorStreamFilter>,
+    copy_payload: &mut Option<String>,
     focus_clicked: &mut bool,
 ) {
     let pod = graph.pods.get(ep_id);
@@ -8773,29 +8880,73 @@ fn draw_endpoint_inspector_body(
         });
     }
 
-    // Combined Endpoint Speed Banner & 2-Column Numbered Concurrent Thread Selector
+    // Combined Endpoint Speed Banner, Live Waveform & 2-Column Concurrent Thread Selector
     if let Some(p) = pod {
         let (active_threads, combined_tps, _) = graph.pod_endpoint_stats(p);
-        if p.run_ids.len() > 1 || active_threads > 1 {
+        let has_wave = p.tps_history.len() >= 2 && p.tps_history.iter().any(|&v| v > 0.5);
+        if p.run_ids.len() > 1 || active_threads > 1 || has_wave {
             ui.space(8.0);
-            let banner_txt = format!(
-                "{} active thread{} · {} combined",
-                active_threads,
-                if active_threads == 1 { "" } else { "s" },
-                format_compact_tps(combined_tps)
-            );
+            let banner_txt = if p.run_ids.len() > 1 || active_threads > 1 {
+                format!(
+                    "{} active thread{} · {} combined",
+                    active_threads,
+                    if active_threads == 1 { "" } else { "s" },
+                    format_compact_tps(combined_tps)
+                )
+            } else {
+                format_compact_tps(combined_tps.max(run.effective_tps()))
+            };
+            let title_lbl = if p.run_ids.len() > 1 || active_threads > 1 {
+                "COMBINED ENDPOINT THROUGHPUT"
+            } else {
+                "ENDPOINT THROUGHPUT"
+            };
+            let peak_tps = p.tps_history.iter().copied().fold(0.0_f32, f32::max);
             draw_tinted_card(ui, node_col, |ui| {
-                ui.styled_text(
-                    "COMBINED ENDPOINT THROUGHPUT",
-                    TextStyle::new(9.0).weight(Weight::Semibold).mono(),
-                    TEXT_MUTED,
+                let hdr_w = ui.available_width();
+                let hdr_r = ui.allocate(vec2(hdr_w, 13.0));
+                let t_lay = ui.layout_text(
+                    title_lbl,
+                    &TextStyle::new(9.0).weight(Weight::Semibold).mono(),
                 );
+                let pk_lay = (peak_tps > 1.0).then(|| {
+                    ui.layout_text(
+                        &format!("Peak {}", format_compact_tps(peak_tps as f64)),
+                        &TextStyle::new(9.0).weight(Weight::Semibold).mono(),
+                    )
+                });
+                {
+                    let mut painter = ui.painter();
+                    painter.text(hdr_r.min, &t_lay, TEXT_MUTED);
+                    if let Some(ref pl) = pk_lay {
+                        painter.text(
+                            vec2(hdr_r.max.x - pl.size.x, hdr_r.min.y),
+                            pl,
+                            node_col.lerp(TEXT_PRIMARY, 0.35),
+                        );
+                    }
+                }
                 ui.space(3.0);
                 ui.styled_text(
                     &banner_txt,
                     TextStyle::new(12.5).weight(Weight::Bold).mono(),
                     node_col.lerp(TEXT_PRIMARY, 0.30),
                 );
+                if has_wave {
+                    ui.space(6.0);
+                    let w = ui.available_width();
+                    let wr = ui.allocate(vec2(w, 28.0));
+                    let mut painter = ui.painter();
+                    painter.fill(wr, 5.5, BG_BLACK.alpha(0.56));
+                    painter.stroke(wr, 5.5, 1.0, node_col.alpha(0.24));
+                    draw_tps_sparkline(
+                        &mut painter,
+                        wr.shrink2(vec2(5.0, 3.5)),
+                        &p.tps_history,
+                        node_col,
+                        active_threads > 0,
+                    );
+                }
             });
         }
 
@@ -8866,14 +9017,17 @@ fn draw_endpoint_inspector_body(
     });
 
     // Generous Scannable <think> & Live Output Reader (replaces retired standalone Reader tab!)
+    let copyable_output = endpoint_inspector_copy_text(run, stream_filter);
     ui.space(10.0);
-    ui.horizontal(|ui| {
+    let filt_w = ui.available_width();
+    let filt_rect = ui.allocate(vec2(filt_w, 28.0));
+    ui.row_in_rect("pod_stream_filter_row", filt_rect, |ui| {
         ui.spacing = 6.0;
         if hive_hud_button(
             ui,
             "Split",
             None,
-            62.0,
+            58.0,
             true,
             stream_filter == InspectorStreamFilter::Split,
         ) {
@@ -8883,7 +9037,7 @@ fn draw_endpoint_inspector_body(
             ui,
             "<think>",
             Some(SEMANTIC_PURPLE),
-            78.0,
+            74.0,
             true,
             stream_filter == InspectorStreamFilter::Thinking,
         ) {
@@ -8893,11 +9047,27 @@ fn draw_endpoint_inspector_body(
             ui,
             "Output",
             Some(DOT_OK),
-            74.0,
+            70.0,
             true,
             stream_filter == InspectorStreamFilter::Output,
         ) {
             *next_stream_filter = Some(InspectorStreamFilter::Output);
+        }
+        let copy_w = 50.0;
+        let spacer = (ui.available_width() - copy_w).max(0.0);
+        if spacer > 0.0 {
+            ui.space(spacer);
+        }
+        if hive_hud_button(
+            ui,
+            "Copy",
+            None,
+            copy_w,
+            copyable_output.is_some(),
+            false,
+        ) && let Some(ref txt) = copyable_output
+        {
+            *copy_payload = Some(txt.clone());
         }
     });
 
@@ -11402,5 +11572,31 @@ mod tests {
             state.live_graph.core_pulse.is_none(),
             "core pulse shockwave should decay cleanly after 0.68s"
         );
+    }
+
+    #[test]
+    fn keyboard_cycle_selection_and_copy_payload_cover_all_inspector_views() {
+        let mut state = HiveMindState::default();
+        state.seed_demo_burst();
+
+        // Tab cycles Core -> Pod 0 -> Pod 1 -> ... -> wraps cleanly
+        let first = cycle_hive_selection(&state.live_graph, None, false);
+        assert_eq!(first, Some(HiveSelection::Core));
+        let second = cycle_hive_selection(&state.live_graph, first.as_ref(), false);
+        assert!(matches!(second, Some(HiveSelection::Pod(_))));
+        let back = cycle_hive_selection(&state.live_graph, second.as_ref(), true);
+        assert_eq!(back, Some(HiveSelection::Core));
+
+        // Copy helper respects Split / <think> / Output filters
+        let run = state
+            .live_graph
+            .runs
+            .values()
+            .find(|r| !r.thinking_buf.is_empty() && !r.output_buf.is_empty())
+            .expect("demo burst has a run with both thinking and output");
+        let th = endpoint_inspector_copy_text(run, InspectorStreamFilter::Thinking).unwrap();
+        let out = endpoint_inspector_copy_text(run, InspectorStreamFilter::Output).unwrap();
+        let split = endpoint_inspector_copy_text(run, InspectorStreamFilter::Split).unwrap();
+        assert!(split.contains("<think>") && split.contains(&th) && split.contains(&out));
     }
 }
