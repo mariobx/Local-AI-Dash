@@ -320,7 +320,13 @@ pub(super) fn draw_spark_tethers(
     viewport_center: Vec2,
 ) {
     let z = camera.zoom;
+    if z < 0.36 {
+        return;
+    }
     for sp in graph.ordered_sparks() {
+        if !graph.spark_anchor_alive(&sp.anchor) {
+            continue;
+        }
         let alpha = (ease_out_cubic(sp.spawn_t) * sp.fade_t).clamp(0.0, 1.0);
         if alpha <= 0.04 {
             continue;
@@ -2239,7 +2245,7 @@ pub(super) fn draw_tool_sparks(
     graph: &SwarmGraph,
 ) {
     let z = state.camera.zoom;
-    if z < 0.44 {
+    if z < 0.36 {
         return;
     }
     let pill_mat = swarm_pill_glass_material(glass_mat, ui.ctx.theme.reduce_transparency);
@@ -2248,6 +2254,9 @@ pub(super) fn draw_tool_sparks(
 
     let cores = graph.active_cores();
     for sp in graph.ordered_sparks() {
+        if !graph.spark_anchor_alive(&sp.anchor) {
+            continue;
+        }
         let focus_dim = state
             .focused_core_key
             .as_deref()
@@ -2356,22 +2365,36 @@ pub(super) fn draw_tool_sparks(
 
 /// Estimates elapsed cycle progress `[0.0, 1.0]` toward `next_run_at_ms` for the circular
 /// Task Orb cadence ring so every cron/timer visibly fills up toward its next heartbeat!
+fn effective_next_run_ms(task: &ScheduledTaskRecord, now_ms: i64) -> Option<i64> {
+    if let Some(next_ms) = task.next_run_at_ms
+        && next_ms > now_ms
+    {
+        return Some(next_ms);
+    }
+    if let Some(ref expr) = task.cron_expr
+        && let Ok(rolled) = murmur_core::compute_next_run_ms(expr, now_ms)
+    {
+        return Some(rolled);
+    }
+    task.next_run_at_ms
+}
+
 fn task_orb_cycle_progress(task: &ScheduledTaskRecord, now_ms: i64) -> f32 {
     if task.state == TaskOrbState::Running {
         return 1.0;
     }
-    let Some(next_ms) = task.next_run_at_ms else {
+    let Some(next_ms) = effective_next_run_ms(task, now_ms) else {
         return 0.35;
     };
     let remaining = (next_ms - now_ms).max(0) as f64;
     let period_ms = task
-        .last_run_at_ms
-        .map(|last| (next_ms - last).max(5_000) as f64)
+        .cron_expr
+        .as_deref()
+        .and_then(|e| murmur_core::compute_next_run_ms(e, next_ms).ok())
+        .map(|following| (following - next_ms).max(5_000) as f64)
         .or_else(|| {
-            task.cron_expr
-                .as_deref()
-                .and_then(|e| murmur_core::compute_next_run_ms(e, next_ms).ok())
-                .map(|following| (following - next_ms).max(5_000) as f64)
+            task.last_run_at_ms
+                .map(|last| (next_ms - last).max(5_000) as f64)
         })
         .unwrap_or(((task.timeout_secs.max(60)) * 1_000) as f64);
     (1.0 - (remaining / period_ms)).clamp(0.06, 1.0) as f32
@@ -2427,7 +2450,7 @@ fn compact_ring_countdown(task: &ScheduledTaskRecord, now_ms: i64) -> String {
         TaskOrbState::Failed => "ERR".to_string(),
         TaskOrbState::Killed => "END".to_string(),
         TaskOrbState::Armed | TaskOrbState::Waiting => {
-            if let Some(next_ms) = task.next_run_at_ms {
+            if let Some(next_ms) = effective_next_run_ms(task, now_ms) {
                 let diff_s = ((next_ms - now_ms).max(0) + 999) / 1_000;
                 if diff_s <= 0 {
                     "NOW".to_string()

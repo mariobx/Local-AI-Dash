@@ -391,6 +391,11 @@ pub(crate) fn is_generic_transport_client(name: &str) -> bool {
         "" | "orchestrator"
             | "mcp client"
             | "local client"
+            | "murmur"
+            | "murmur-daemon"
+            | "murmur-cli"
+            | "local-orch"
+            | "local-orchestrator"
             | "curl"
             | "http client"
             | "python"
@@ -534,15 +539,61 @@ impl SwarmTracker {
             }
         }
 
+        // If a generic daemon/CLI runner (`murmur-daemon · FuzzerLLM`) arrives for a workspace
+        // already owned by a real harness (`Antigravity · FuzzerLLM`, `Claude Code · FuzzerLLM`),
+        // merge straight into that owning Core instead of spawning a duplicate Project Core!
+        if let Some(ref ws_name) = ws
+            && is_generic_transport_client(&harness)
+            && let Some((mk, mn, mws)) = self
+                .orchestrators
+                .iter()
+                .filter(|(_, o)| {
+                    !is_generic_transport_client(&split_orchestrator_id(&o.name).0)
+                        && o.workspace
+                            .as_deref()
+                            .is_some_and(|w| w.eq_ignore_ascii_case(ws_name))
+                })
+                .max_by_key(|(_, o)| (!o.status.eq_ignore_ascii_case("idle"), o.updated_at_ms))
+                .map(|(k, o)| (k.clone(), o.name.clone(), o.workspace.clone()))
+        {
+            if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                self.session_to_orch.insert(sid.to_string(), mk.clone());
+            }
+            return (mk, mn, mws);
+        }
+
         // If a real Orchestrator Core arrives, drop any stale generic transport Core
-        // ("curl", "Local Client", "Orchestrator") that has no active in-flight runs.
-        if !is_generic_transport_client(&composed) {
+        // ("curl", "Local Client", "Orchestrator", "murmur-daemon") that has no active in-flight runs,
+        // and absorb any generic-harness Core owning the EXACT same workspace (`murmur-daemon · FuzzerLLM`).
+        if !is_generic_transport_client(&harness) {
+            if let Some(ref ws_name) = ws {
+                let dup_generic_ws: Vec<(String, String)> = self
+                    .orchestrators
+                    .iter()
+                    .filter(|(k, o)| {
+                        *k != &candidate_key
+                            && is_generic_transport_client(&split_orchestrator_id(&o.name).0)
+                            && o.workspace
+                                .as_deref()
+                                .is_some_and(|w| w.eq_ignore_ascii_case(ws_name))
+                    })
+                    .map(|(k, o)| (k.clone(), o.name.clone()))
+                    .collect();
+                for (gk, gname) in dup_generic_ws {
+                    self.orchestrators.remove(&gk);
+                    for run in self.runs.values_mut() {
+                        if run.orchestrator.eq_ignore_ascii_case(&gname) {
+                            run.orchestrator = composed.clone();
+                        }
+                    }
+                }
+            }
             let stale_generics: Vec<String> = self
                 .orchestrators
                 .iter()
                 .filter(|(k, o)| {
                     *k != &candidate_key
-                        && is_generic_transport_client(&o.name)
+                        && is_generic_transport_client(&split_orchestrator_id(&o.name).0)
                         && !self.runs.values().any(|r| {
                             !r.phase.is_terminal() && r.orchestrator.eq_ignore_ascii_case(&o.name)
                         })
@@ -1489,6 +1540,43 @@ impl DaemonState {
 
     /// Merges persisted native SQLite scheduled tasks with live external Task Orbs,
     /// sorted by `updated_at_ms` desc, filtering out killed tasks older than 10s.
+    /// Resolves the canonical orchestrator name for a workspace-scoped `murmur run` /
+    /// `orchestrate_file` call: inherits the active real harness owning that workspace
+    /// (e.g. `Antigravity · FuzzerLLM`) when `requested` is missing or generic (`murmur-daemon`).
+    pub fn resolve_workspace_orchestrator(
+        &self,
+        workspace: &str,
+        requested: Option<&str>,
+    ) -> String {
+        let ws_base = std::path::Path::new(workspace.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            let (h, req_ws) = split_orchestrator_id(req);
+            if !is_generic_transport_client(&h) {
+                return compose_orchestrator_id(&h, req_ws.as_deref().or(ws_base), None);
+            }
+        }
+        if let Some(ws_name) = ws_base
+            && let Ok(tracker) = self.hive.lock()
+            && let Some(owner) = tracker
+                .orchestrators
+                .values()
+                .filter(|o| {
+                    !is_generic_transport_client(&split_orchestrator_id(&o.name).0)
+                        && o.workspace
+                            .as_deref()
+                            .is_some_and(|w| w.eq_ignore_ascii_case(ws_name))
+                })
+                .max_by_key(|o| (!o.status.eq_ignore_ascii_case("idle"), o.updated_at_ms))
+        {
+            return owner.name.clone();
+        }
+        compose_orchestrator_id("murmur-daemon", ws_base, None)
+    }
+
     pub fn list_all_tasks(&self) -> Vec<ScheduledTaskRecord> {
         let now_ms = now_epoch_ms();
         let mut by_id: HashMap<String, ScheduledTaskRecord> = HashMap::new();
@@ -3442,6 +3530,57 @@ mod tests {
         );
         let snap = t2.snapshot(t0 + 300);
         assert_eq!(snap.orchestrators.len(), 1);
+        assert_eq!(snap.orchestrators[0].name, "Antigravity · FuzzerLLM");
+        assert_eq!(snap.runs[0].orchestrator, "Antigravity · FuzzerLLM");
+    }
+
+    #[test]
+    fn murmur_daemon_workspace_merges_into_active_harness_core() {
+        let mut tracker = SwarmTracker::default();
+        let t0 = 1_700_000_000_000i64;
+
+        tracker.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Build arena".to_string()),
+                status: "active".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("fuzz-1".to_string()),
+            },
+            t0,
+        );
+        tracker.apply(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0 + 100,
+                request_id: "NYX/gemma#1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "murmur-daemon · FuzzerLLM".to_string(),
+                agent_name: None,
+                node: "NYX".to_string(),
+                backend: BackendKind::Remote,
+                model: "gemma-4-12B-agentic-v2".to_string(),
+                asked_model: "NYX/gemma-4-12B-agentic-v2".to_string(),
+                task_type: Some("code".to_string()),
+                route_reason: None,
+                attempt: Some(1),
+                prompt_preview: "write liquidGlass.ts".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            t0 + 100,
+        );
+
+        let snap = tracker.snapshot(t0 + 200);
+        assert_eq!(
+            snap.orchestrators.len(),
+            1,
+            "murmur-daemon · FuzzerLLM must merge into Antigravity · FuzzerLLM, never duplicate"
+        );
         assert_eq!(snap.orchestrators[0].name, "Antigravity · FuzzerLLM");
         assert_eq!(snap.runs[0].orchestrator, "Antigravity · FuzzerLLM");
     }

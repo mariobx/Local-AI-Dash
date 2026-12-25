@@ -2073,6 +2073,17 @@ pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<
     }
 }
 
+fn is_murmur_orchestrate_cmd(cmd_line: &str) -> bool {
+    let lower = cmd_line.to_ascii_lowercase();
+    lower.contains("murmur run ")
+        || lower.contains("murmur batch ")
+        || lower.contains("murmur orchestrate ")
+        || lower.contains("murmur-cli run ")
+        || lower.contains("local-orch run ")
+        || lower.trim_end().ends_with("murmur run")
+        || lower.trim_end().ends_with("murmur batch")
+}
+
 fn extract_shell_cmd_title(cmd_line: &str) -> String {
     let trimmed = cmd_line.trim();
     if trimmed.is_empty() {
@@ -2235,6 +2246,34 @@ fn capture_antigravity_external_task_orb(
                 .and_then(Value::as_bool)
                 == Some(true);
             let cmd_line = extract_shell_command_arg(args).unwrap_or_default();
+            // `murmur run` / `murmur batch` already dispatch real Endpoint Pods + streaming wires
+            // on the owning Core — never spawn duplicate `[CMD]` shell cards for them!
+            if !is_daemon && is_murmur_orchestrate_cmd(&cmd_line) {
+                return;
+            }
+            // Keep at most 4 active background `[CMD]` cards per orchestrator so long sessions
+            // without a `Stop(fullyIdle: true)` boundary never bloat the canvas.
+            if !is_daemon {
+                let mut active_bg: Vec<ScheduledTaskRecord> = state
+                    .list_all_tasks()
+                    .into_iter()
+                    .filter(|t| {
+                        t.is_external
+                            && t.id.starts_with("ext-cmd-")
+                            && t.state == TaskOrbState::Running
+                            && t.last_output == "background"
+                            && t.orchestrator.eq_ignore_ascii_case(orchestrator)
+                    })
+                    .collect();
+                active_bg.sort_by_key(|t| t.created_at_ms);
+                while active_bg.len() >= 4 {
+                    let mut oldest = active_bg.remove(0);
+                    oldest.state = TaskOrbState::Done;
+                    oldest.last_ok = Some(true);
+                    oldest.updated_at_ms = now_ms;
+                    state.upsert_scheduled_task(&oldest, false);
+                }
+            }
             let summary = non_empty_str(args.and_then(|a| a.get("toolSummary")))
                 .or_else(|| non_empty_str(args.and_then(|a| a.get("description"))));
             let name = summary
@@ -2404,7 +2443,7 @@ fn capture_antigravity_external_task_orb(
                 continue;
             }
             if task.id.starts_with("ext-cmd-") && task.state == TaskOrbState::Running {
-                let stale = now_ms.saturating_sub(task.updated_at_ms) > 900_000;
+                let stale = now_ms.saturating_sub(task.updated_at_ms) > 180_000;
                 if (bg_finished && task.last_output == "background") || stale {
                     task.state = if bg_failed {
                         TaskOrbState::Failed
@@ -3064,6 +3103,33 @@ mod tests {
         assert_eq!(
             state.get_task("ext-cmd-cmd-99").unwrap().state,
             murmur_core::TaskOrbState::Done
+        );
+    }
+
+    #[tokio::test]
+    async fn murmur_run_shell_command_does_not_spawn_duplicate_cmd_task_orb() {
+        let state = test_state();
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "fuzz-parent-2",
+                "workspacePaths": ["/home/mario/Work/FuzzerLLM"],
+                "toolCall": {
+                    "id": "cmd-murmur-1",
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "murmur run --workspace /home/mario/Work/FuzzerLLM --model NYX/gemma-4-12B --target foo.rs",
+                        "toolSummary": "M413a liquidGlass.ts via NYX",
+                        "WaitMsBeforeAsync": 500
+                    }
+                }
+            })),
+        )
+        .await;
+        assert!(
+            state.get_task("ext-cmd-cmd-murmur-1").is_none(),
+            "murmur run already emits real Swarm Endpoint Pods and must not create duplicate [CMD] cards"
         );
     }
 }

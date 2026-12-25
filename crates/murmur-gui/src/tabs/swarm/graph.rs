@@ -689,12 +689,21 @@ impl SwarmGraph {
                 continue;
             };
 
+            let cols = count.clamp(1, 3);
             let step_x = TASK_ORB_SIZE.x + 22.0;
+            let step_y = TASK_ORB_SIZE.y + 18.0;
             for (idx, tid) in ids.into_iter().enumerate() {
-                let offset_i = idx as f32 - (count.saturating_sub(1) as f32) * 0.5;
+                let row = idx / cols;
+                let col = idx % cols;
+                let items_in_row = (count - row * cols).min(cols);
+                let offset_i = col as f32 - (items_in_row.saturating_sub(1) as f32) * 0.5;
                 let x = base_pos.x + offset_i * step_x;
-                let arch_drop = (offset_i.abs() * 14.0).min(36.0);
-                let y = base_pos.y + drop_y + arch_drop;
+                let arch_drop = if row == 0 {
+                    (offset_i.abs() * 14.0).min(28.0)
+                } else {
+                    0.0
+                };
+                let y = base_pos.y + drop_y + (row as f32) * step_y + arch_drop;
                 let pinned_by_user = self
                     .task_orbs
                     .get(&tid)
@@ -1031,6 +1040,14 @@ impl SwarmGraph {
             } else {
                 break;
             }
+        }
+    }
+
+    pub(super) fn spark_anchor_alive(&self, anchor: &SparkAnchor) -> bool {
+        match anchor {
+            SparkAnchor::Core(core_key) => self.orchestrators.contains_key(core_key),
+            SparkAnchor::Pod(ep_id) => self.pods.get(ep_id).is_some_and(|p| p.fade_t > 0.05),
+            SparkAnchor::Petal(req_id) => self.petals.get(req_id).is_some_and(|p| p.fade_t > 0.05),
         }
     }
 
@@ -2880,13 +2897,15 @@ impl SwarmGraph {
             let pinned = matches!(hovered, HitTarget::Spark(id) if id == &sid)
                 || matches!(selection.as_ref(), Some(SwarmSelection::Spark(id)) if id == &sid);
             if let Some(sp) = self.sparks.get_mut(&sid) {
-                // Drop orphaned pod/petal/core sparks if their anchor disappeared
+                // Drop orphaned pod/petal/core sparks if their anchor disappeared or faded out
                 let anchor_alive = match &sp.anchor {
-                    SparkAnchor::Core(ck) => {
-                        active_core_keys.len() <= 1 || active_core_keys.contains(ck)
+                    SparkAnchor::Core(ck) => active_core_keys.contains(ck),
+                    SparkAnchor::Pod(ep) => {
+                        self.pods.get(ep).is_some_and(|p| p.fade_t > 0.05)
                     }
-                    SparkAnchor::Pod(ep) => self.pods.contains_key(ep),
-                    SparkAnchor::Petal(rid) => self.petals.contains_key(rid),
+                    SparkAnchor::Petal(rid) => {
+                        self.petals.get(rid).is_some_and(|p| p.fade_t > 0.05)
+                    }
                 };
                 if !anchor_alive {
                     expired_sparks.push(sid);

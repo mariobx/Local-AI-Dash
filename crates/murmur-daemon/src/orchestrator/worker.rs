@@ -778,12 +778,13 @@ async fn call_loopback(
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", state.config.port);
     let client = reqwest::Client::new();
-    let orch_name = req.orchestrator.as_deref().unwrap_or("murmur-daemon");
+    let orch_name =
+        state.resolve_workspace_orchestrator(&req.workspace, req.orchestrator.as_deref());
     let mut rb = client.post(&url).json(&body);
     rb = with_sanitized_header(
         rb,
         reqwest::header::HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
-        orch_name,
+        &orch_name,
         128,
     );
     rb = with_sanitized_header(
@@ -954,12 +955,11 @@ fn emit_pulse(
     active_task: Option<String>,
     detail: Option<String>,
 ) {
+    let orchestrator =
+        state.resolve_workspace_orchestrator(&req.workspace, req.orchestrator.as_deref());
     state.record_swarm_event(SwarmEvent::OrchestratorPulse {
         ts_ms: now_epoch_ms(),
-        orchestrator: req
-            .orchestrator
-            .clone()
-            .unwrap_or_else(|| "murmur-daemon".to_string()),
+        orchestrator,
         goal: if req.spec.is_empty() {
             None
         } else {
