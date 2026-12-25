@@ -65,6 +65,7 @@ const MAX_STREAM_BUF_BYTES: usize = 16_384;
 const MAX_RETAINED_RUNS: usize = 64;
 const TPS_SPARKLINE_CAP: usize = 36;
 const TPS_SPARKLINE_SAMPLE_DT: f32 = 0.45;
+const ORCH_STALE_IDLE_SECS: f32 = 90.0;
 
 const HIVE_OUTPUT_INK: Color = Color::hex(0xE8E8ED);
 const HIVE_THINK_INK: Color = Color::hex(0xC4B5FD);
@@ -704,6 +705,8 @@ struct HiveGraph {
     tps_sample_accum: f32,
     /// Real-event-driven Core dispatch/heartbeat shockwave `(progress 0..1, color)`.
     core_pulse: Option<(f32, Color)>,
+    /// Seconds elapsed since last orchestrator pulse or active route (for honest idle decay).
+    orch_quiet_secs: f32,
     next_order_idx: u64,
 }
 
@@ -722,6 +725,7 @@ impl Default for HiveGraph {
             fleet_tps_history: VecDeque::with_capacity(TPS_SPARKLINE_CAP),
             tps_sample_accum: 0.0,
             core_pulse: None,
+            orch_quiet_secs: 0.0,
             next_order_idx: 1,
         }
     }
@@ -740,6 +744,7 @@ impl HiveGraph {
         self.fleet_tps_history.clear();
         self.tps_sample_accum = 0.0;
         self.core_pulse = None;
+        self.orch_quiet_secs = 0.0;
     }
 
     fn alloc_order(&mut self) -> u64 {
@@ -1079,6 +1084,7 @@ impl HiveGraph {
                     self.orchestrator.session_id = session_id.clone();
                 }
                 self.orchestrator.updated_at_ms = *ts_ms;
+                self.orch_quiet_secs = 0.0;
                 let (_, pulse_col, active) = orchestrator_status_presentation(
                     &self.orchestrator.status,
                     0,
@@ -1179,6 +1185,7 @@ impl HiveGraph {
                 );
                 let assigned_color = self.assign_endpoint_color(&clean_node, brand);
                 self.core_pulse = Some((0.0, assigned_color));
+                self.orch_quiet_secs = 0.0;
 
                 let resolved_parent = parent_request_id
                     .as_deref()
@@ -2554,6 +2561,16 @@ impl HiveGraph {
         // 5. Sample real-time ECG throughput sparkline curves for fleet & every visible pod
         self.tps_sample_accum += dt;
         let has_active_runs = self.runs.values().any(|r| !r.phase.is_terminal());
+        if has_active_runs {
+            self.orch_quiet_secs = 0.0;
+        } else if !self.orchestrator.status.eq_ignore_ascii_case("idle") {
+            self.orch_quiet_secs += dt;
+            if self.orch_quiet_secs >= ORCH_STALE_IDLE_SECS {
+                self.orchestrator.status = "idle".to_string();
+                self.orchestrator.active_task = None;
+                self.orchestrator.detail = None;
+            }
+        }
         let should_sample = self.tps_sample_accum >= TPS_SPARKLINE_SAMPLE_DT
             || (has_active_runs && self.fleet_tps_history.is_empty());
         if should_sample {
@@ -5217,6 +5234,16 @@ fn draw_center_core(
         }
     }
     let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
+    let standby_colors: Vec<Color> = if active_shares.is_empty() {
+        collect_fleet_dock_entries(graph, live.snapshot.as_ref(), None)
+            .into_iter()
+            .filter(|e| e.online)
+            .take(8)
+            .map(|e| e.color)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     {
         let mut p = ui.ctx.painter(ui.layer, clip);
@@ -5256,30 +5283,36 @@ fn draw_center_core(
             }
         } else {
             let idle_alpha = if is_active {
-                0.38 + breathe * 0.22
+                0.44 + breathe * 0.24
             } else {
-                0.20 + breathe * 0.14
+                0.32 + breathe * 0.18
             };
-            let tick_count = online_nodes.clamp(1, 8);
+            let tick_count = if !standby_colors.is_empty() {
+                standby_colors.len()
+            } else {
+                online_nodes.clamp(1, 8)
+            };
             let tick_step = TAU / tick_count as f32;
-            let tick_sweep = (0.18_f32).min(tick_step * 0.35);
-            let idle_col = if is_active {
-                status_col.alpha(idle_alpha)
-            } else if accent.is_monochrome() {
-                Color::white(idle_alpha)
-            } else {
-                accent.accent_color().alpha(idle_alpha)
-            };
+            let tick_sweep = (0.24_f32).min(tick_step * 0.38);
             for i in 0..tick_count {
                 let start = -FRAC_PI_2 + i as f32 * tick_step - tick_sweep * 0.5;
+                let tick_col = if is_active {
+                    status_col.alpha(idle_alpha)
+                } else if let Some(&c) = standby_colors.get(i) {
+                    c.alpha(idle_alpha)
+                } else if accent.is_monochrome() {
+                    Color::white(idle_alpha)
+                } else {
+                    accent.accent_color().alpha(idle_alpha)
+                };
                 p.arc(
                     c,
                     ring_r,
-                    (2.0 * z).max(1.1),
+                    (2.2 * z).max(1.2),
                     start,
                     tick_sweep,
-                    idle_col,
-                    idle_col,
+                    tick_col,
+                    tick_col,
                 );
             }
         }
@@ -6829,14 +6862,34 @@ fn collect_fleet_dock_entries(
         entry.order_idx = entry.order_idx.min(pod.order_idx);
     }
 
-    // 2. Merge standby nodes from live telemetry snapshot (`local` + `remote_nodes`)
+    // 2. Merge standby nodes from live telemetry snapshot (`local` + `remote_nodes`),
+    //    assigning collision-free distinct signature colors even when all endpoints are idle.
+    let mut used_hex: HashSet<u32> = by_key.values().map(|e| e.color.to_hex()).collect();
+    let pick_distinct_standby = |key: &str, brand: EndpointBrand, used: &mut HashSet<u32>| -> Color {
+        if let Some(vc) = brand.vendor_color() {
+            used.insert(vc.to_hex());
+            return vc;
+        }
+        if let Some(&mapped) = graph.node_color_map.get(key) {
+            used.insert(mapped.to_hex());
+            return mapped;
+        }
+        let start = fnv1a_index(key, DISTINCT_NODE_PALETTE.len());
+        let chosen = (0..DISTINCT_NODE_PALETTE.len())
+            .map(|off| DISTINCT_NODE_PALETTE[(start + off) % DISTINCT_NODE_PALETTE.len()])
+            .find(|c| !used.contains(&c.to_hex()))
+            .unwrap_or(DISTINCT_NODE_PALETTE[start]);
+        used.insert(chosen.to_hex());
+        chosen
+    };
+
     if let Some(snap) = snapshot {
         let local_key = "local".to_string();
         by_key.entry(local_key.clone()).or_insert_with(|| {
             let disp = local_host
                 .map(|h| truncate_chars(&h.to_ascii_uppercase(), 9))
                 .unwrap_or_else(|| "LOCAL".to_string());
-            let col = graph.lookup_node_color("local", "", BackendKind::Unsloth);
+            let col = pick_distinct_standby(&local_key, EndpointBrand::LocalGpu, &mut used_hex);
             FleetDockEntry {
                 node_key: local_key.clone(),
                 display_name: disp,
@@ -6870,9 +6923,7 @@ fn collect_fleet_dock_entries(
                 Some(&rn.url),
                 local_host,
             );
-            let col = brand
-                .vendor_color()
-                .unwrap_or_else(|| graph.lookup_node_color(&rn.name, first_model, BackendKind::Remote));
+            let col = pick_distinct_standby(&key, brand, &mut used_hex);
             by_key.insert(
                 key.clone(),
                 FleetDockEntry {
@@ -11572,6 +11623,13 @@ mod tests {
             state.live_graph.core_pulse.is_none(),
             "core pulse shockwave should decay cleanly after 0.68s"
         );
+
+        // Stale active orchestrator status auto-decays back to idle after 90s with 0 active runs
+        for _ in 0..95 {
+            state.tick(1.0, None);
+        }
+        assert_eq!(state.live_graph.orchestrator.status, "idle");
+        assert!(state.live_graph.orchestrator.active_task.is_none());
     }
 
     #[test]

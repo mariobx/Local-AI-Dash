@@ -33,6 +33,7 @@ const TPS_MAX_SANITY_CAP: f64 = 2000.0;
 const BYTES_PER_TOKEN_ESTIMATE: f64 = 3.6;
 const HIVE_MAX_RUNS: usize = 64;
 const HIVE_TERMINAL_TTL_MS: i64 = 120_000;
+const HIVE_ORCH_STALE_IDLE_MS: i64 = 90_000;
 const HIVE_PREVIEW_TAIL_BYTES: usize = 6000;
 const HIVE_PROMPT_PREVIEW_BYTES: usize = 4096;
 const HIVE_SYSTEM_PREVIEW_BYTES: usize = 2048;
@@ -690,6 +691,19 @@ impl HiveTracker {
             }
         }
         self.live_token_acc.retain(|k, _| self.runs.contains_key(k));
+
+        // Auto-decay stale Orchestrator active states back to "idle" after 90s with no active
+        // routes and no fresh heartbeat so an idle dashboard never stays stuck on "orchestrating".
+        let has_active_runs = self.runs.values().any(|r| !r.phase.is_terminal());
+        if !has_active_runs
+            && !self.orchestrator.status.eq_ignore_ascii_case("idle")
+            && self.orchestrator.updated_at_ms > 0
+            && now_ms.saturating_sub(self.orchestrator.updated_at_ms) > HIVE_ORCH_STALE_IDLE_MS
+        {
+            self.orchestrator.status = "idle".to_string();
+            self.orchestrator.active_task = None;
+            self.orchestrator.detail = None;
+        }
     }
 }
 
@@ -1564,8 +1578,11 @@ mod tests {
         assert_eq!(snap_done.runs[0].completion_tokens, 40);
         assert_eq!(snap_done.runs[0].reasoning_tokens, 12);
 
-        // Terminal run is pruned after 120s TTL.
-        assert!(tracker.snapshot(base_ms + 100 + HIVE_TERMINAL_TTL_MS + 1).runs.is_empty());
+        // Terminal run is pruned after 120s TTL, and stale active orchestrator status auto-decays to idle.
+        let snap_after_ttl = tracker.snapshot(base_ms + 100 + HIVE_TERMINAL_TTL_MS + 1);
+        assert!(snap_after_ttl.runs.is_empty());
+        assert_eq!(snap_after_ttl.orchestrator.status, "idle");
+        assert!(snap_after_ttl.orchestrator.active_task.is_none());
 
         // Cap at HIVE_MAX_RUNS (64) and verify descending started_at_ms ordering.
         let t2 = base_ms + 200_000;
