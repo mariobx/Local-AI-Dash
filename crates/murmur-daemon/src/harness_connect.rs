@@ -177,10 +177,15 @@ fn detect_antigravity(home: &Path, port: u16) -> HarnessStatus {
         })
         .unwrap_or(false);
 
-    let detected = base.exists();
+    let installed = which_in_path("agy").is_some()
+        || which_in_path("antigravity").is_some()
+        || base.join("antigravity-cli").exists()
+        || base.join("antigravity").exists();
+    let detected = installed || base.exists();
     HarnessStatus {
         kind: HarnessKind::Antigravity,
         display_name: HarnessKind::Antigravity.display_name().to_string(),
+        installed,
         detected,
         mcp_configured,
         hooks_configured,
@@ -209,12 +214,13 @@ fn detect_claude_code(home: &Path, _port: u16) -> HarnessStatus {
         })
         .unwrap_or(false);
 
-    let in_path = which_in_path("claude");
-    let detected = claude_json.exists() || claude_dir.exists() || in_path.is_some();
+    let installed = which_in_path("claude").is_some();
+    let detected = installed || claude_json.exists() || claude_dir.exists();
 
     HarnessStatus {
         kind: HarnessKind::ClaudeCode,
         display_name: HarnessKind::ClaudeCode.display_name().to_string(),
+        installed,
         detected,
         mcp_configured,
         hooks_configured,
@@ -240,12 +246,13 @@ fn detect_kimi_cli(home: &Path, port: u16) -> HarnessStatus {
         .ok()
         .is_some_and(|text| text.contains(KIMI_HOOK));
 
-    let in_path = which_in_path("kimi");
-    let detected = kimi_dir.exists() || in_path.is_some();
+    let installed = which_in_path("kimi").is_some();
+    let detected = installed || kimi_dir.exists();
 
     HarnessStatus {
         kind: HarnessKind::KimiCli,
         display_name: HarnessKind::KimiCli.display_name().to_string(),
+        installed,
         detected,
         mcp_configured,
         hooks_configured,
@@ -267,12 +274,13 @@ fn detect_codex(home: &Path, port: u16) -> HarnessStatus {
         .map(|v| serde_json::to_string(&v).unwrap_or_default().contains(CODEX_HOOK))
         .unwrap_or(false);
 
-    let in_path = which_in_path("codex");
-    let detected = codex_dir.exists() || in_path.is_some();
+    let installed = which_in_path("codex").is_some();
+    let detected = installed || codex_dir.exists();
 
     HarnessStatus {
         kind: HarnessKind::Codex,
         display_name: HarnessKind::Codex.display_name().to_string(),
+        installed,
         detected,
         mcp_configured,
         hooks_configured,
@@ -298,11 +306,15 @@ fn detect_cursor(home: &Path, _port: u16) -> HarnessStatus {
         .map(|v| serde_json::to_string(&v).unwrap_or_default().contains(CURSOR_HOOK))
         .unwrap_or(false);
 
-    let detected = cursor_dir.exists();
+    let installed = which_in_path("cursor").is_some()
+        || Path::new("/opt/cursor").exists()
+        || Path::new("/usr/share/cursor").exists();
+    let detected = installed || cursor_dir.exists();
 
     HarnessStatus {
         kind: HarnessKind::Cursor,
         display_name: HarnessKind::Cursor.display_name().to_string(),
+        installed,
         detected,
         mcp_configured,
         hooks_configured,
@@ -319,12 +331,13 @@ fn detect_hermes(home: &Path, port: u16) -> HarnessStatus {
     let mcp_configured = text.contains("murmur") && text.contains(&format!("127.0.0.1:{port}"));
     let hooks_configured = text.contains(HERMES_HOOK);
 
-    let in_path = which_in_path("hermes");
-    let detected = hermes_dir.exists() || in_path.is_some();
+    let installed = which_in_path("hermes").is_some();
+    let detected = installed || hermes_dir.exists();
 
     HarnessStatus {
         kind: HarnessKind::Hermes,
         display_name: HarnessKind::Hermes.display_name().to_string(),
+        installed,
         detected,
         mcp_configured,
         hooks_configured,
@@ -334,14 +347,7 @@ fn detect_hermes(home: &Path, port: u16) -> HarnessStatus {
 }
 
 fn which_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    crate::cli_bridge::find_in_path(binary)
 }
 
 pub fn detect_harnesses_in_home(home: &Path, port: u16) -> Vec<HarnessStatus> {

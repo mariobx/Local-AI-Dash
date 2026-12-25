@@ -673,43 +673,38 @@ pub(crate) fn draw_google_colab_companion_card(
         ui.space(6.0);
 
         // Row 1: Official Google Cloud (`gcloud` ADC -> Vertex AI / Colab Enterprise)
-        let compact_card = ui.available_width() < 610.0;
-        ui.horizontal(|ui| {
-            ui.spacing = 6.0;
-            let status_txt = if gs.authenticated {
-                let acct = gs.account.as_deref().unwrap_or("Signed in");
-                let proj = gs.project_id.as_deref().unwrap_or("no project");
-                if compact_card {
-                    format!(
-                        "ADC: {} · {}",
-                        truncate_chars(acct, 13),
-                        truncate_chars(proj, 10)
-                    )
-                } else {
-                    format!(
-                        "ADC: {} · {}",
-                        truncate_chars(acct, 18),
-                        truncate_chars(proj, 14)
-                    )
-                }
-            } else if gs.gcloud_installed {
-                "gcloud installed · not signed in".to_string()
+        let avail_w = ui.available_width();
+        let compact_card = avail_w < 610.0;
+        let wrap_row1 = avail_w < 540.0;
+        let status_txt = if gs.authenticated {
+            let acct = gs.account.as_deref().unwrap_or("Signed in");
+            let proj = gs.project_id.as_deref().unwrap_or("no project");
+            if compact_card {
+                format!(
+                    "ADC: {} · {}",
+                    truncate_chars(acct, 13),
+                    truncate_chars(proj, 10)
+                )
             } else {
-                "gcloud CLI not installed".to_string()
-            };
-            draw_rfc_pill(
-                ui,
-                &status_txt,
-                Some(if gs.authenticated {
-                    DOT_OK
-                } else if gs.gcloud_installed {
-                    DOT_WARN
-                } else {
-                    DOT_IDLE
-                }),
-                gs.authenticated,
-            );
-
+                format!(
+                    "ADC: {} · {}",
+                    truncate_chars(acct, 18),
+                    truncate_chars(proj, 14)
+                )
+            }
+        } else if gs.gcloud_installed {
+            "gcloud installed · not signed in".to_string()
+        } else {
+            "gcloud CLI not installed".to_string()
+        };
+        let status_dot = if gs.authenticated {
+            DOT_OK
+        } else if gs.gcloud_installed {
+            DOT_WARN
+        } else {
+            DOT_IDLE
+        };
+        let draw_row1_actions = |ui: &mut Ui, pending_cmds: &mut Vec<ClientCommand>| {
             if gs.gcloud_installed {
                 let btn_lbl = if gs.authenticated {
                     if compact_card { "Re-auth" } else { "Re-auth Google" }
@@ -717,7 +712,7 @@ pub(crate) fn draw_google_colab_companion_card(
                     "Sign in with Google"
                 };
                 let auth_w = if gs.authenticated && compact_card {
-                    78.0
+                    76.0
                 } else {
                     136.0
                 };
@@ -736,7 +731,7 @@ pub(crate) fn draw_google_colab_companion_card(
                         ui,
                         if compact_card { "Add Vertex" } else { "Add Vertex AI" },
                         Some(DOT_OK),
-                        if compact_card { 94.0 } else { 110.0 },
+                        if compact_card { 92.0 } else { 110.0 },
                         true,
                         true,
                     )
@@ -778,40 +773,50 @@ pub(crate) fn draw_google_colab_companion_card(
                 } else {
                     SEMANTIC_PURPLE
                 }),
-                if compact_card { 104.0 } else { 128.0 },
+                if compact_card { 100.0 } else { 126.0 },
                 true,
                 false,
             ) && open_https_url(&gs.ai_studio_key_url)
             {
                 ui.ctx.toast(Some(Icon::Link), "Opened Google AI Studio API keys");
             }
-        });
+        };
+
+        if wrap_row1 {
+            draw_rfc_pill(ui, &status_txt, Some(status_dot), gs.authenticated);
+            ui.space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                draw_row1_actions(ui, pending_cmds);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                draw_rfc_pill(ui, &status_txt, Some(status_dot), gs.authenticated);
+                draw_row1_actions(ui, pending_cmds);
+            });
+        }
 
         ui.space(6.0);
 
         // Row 2: Official Google Colab GPU Companion Notebook + :8000 Auto-Detect
-        ui.horizontal(|ui| {
-            ui.spacing = 6.0;
-            let colab_txt = if gs.colab_local_online {
-                "Colab :8000 ONLINE".to_string()
-            } else {
-                "Colab GPU (:8000 standby)".to_string()
-            };
-            draw_rfc_pill(
-                ui,
-                &colab_txt,
-                Some(if gs.colab_local_online {
-                    DOT_OK
-                } else {
-                    SEMANTIC_AMBER
-                }),
-                gs.colab_local_online,
-            );
+        let wrap_row2 = avail_w < 500.0;
+        let colab_txt = if gs.colab_local_online {
+            "Colab :8000 ONLINE".to_string()
+        } else {
+            "Colab GPU (:8000 standby)".to_string()
+        };
+        let colab_dot = if gs.colab_local_online {
+            DOT_OK
+        } else {
+            SEMANTIC_AMBER
+        };
+        let draw_row2_actions = |ui: &mut Ui, pending_cmds: &mut Vec<ClientCommand>| {
             if wizard_button(
                 ui,
                 "Open in Colab →",
                 Some(SEMANTIC_AMBER),
-                126.0,
+                120.0,
                 true,
                 true,
             ) {
@@ -828,7 +833,7 @@ pub(crate) fn draw_google_colab_companion_card(
                 ui,
                 "Add Colab (:8000)",
                 Some(DOT_OK),
-                126.0,
+                122.0,
                 true,
                 gs.colab_local_online,
             ) {
@@ -840,10 +845,24 @@ pub(crate) fn draw_google_colab_companion_card(
                     protocol: RemoteProtocol::OpenAi,
                 }));
             }
-            if wizard_button(ui, "Refresh", None, 68.0, true, false) {
+            if wizard_button(ui, "Refresh", None, 64.0, true, false) {
                 pending_cmds.push(ClientCommand::FetchGoogleStatus);
             }
-        });
+        };
+        if wrap_row2 {
+            draw_rfc_pill(ui, &colab_txt, Some(colab_dot), gs.colab_local_online);
+            ui.space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                draw_row2_actions(ui, pending_cmds);
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                draw_rfc_pill(ui, &colab_txt, Some(colab_dot), gs.colab_local_online);
+                draw_row2_actions(ui, pending_cmds);
+            });
+        }
 
         if let Some(ref msg) = live.google_login_msg {
             ui.space(4.0);

@@ -411,34 +411,57 @@ impl App for MurmurApp {
                     .id(scroll_id)
                     .insets(header_h + 22.0, 20.0)
                     .fade(14.0, 10.0)
-                    .show(ui, |ui| match self.selected_tab {
-                        0 => show_slots_tab(ui, &mut self.slots_state, &live, &mut pending_cmds),
-                        2 => show_performance_tab(
-                            ui,
-                            &mut self.perf_state,
-                            &live,
-                            &mut pending_window,
-                        ),
-                        3 => show_models_tab(
-                            ui,
-                            &self.brands,
-                            &mut self.models_state,
-                            &mut self.appearance,
-                            &self.config,
-                            &live,
-                            self.swarm_state.is_demo_running(),
-                            &mut pending_cmds,
-                        ),
-                        4 => show_providers_tab(
-                            ui,
-                            &self.brands,
-                            &mut self.models_state,
-                            &self.config,
-                            &live,
-                            &mut pending_cmds,
-                        ),
-                        5 => show_traces_tab(ui, &mut self.traces_state, &live, &mut pending_cmds),
-                        _ => {}
+                    .show(ui, |ui| {
+                        // Reserve a dedicated 14pt right rail so the vertical scrollbar never
+                        // sits on top of card borders, badges, or right-aligned action buttons.
+                        let content_w = (ui.available_width() - 14.0).max(280.0);
+                        let start = ui.next_pos();
+                        let inner_rect = Rect {
+                            min: start,
+                            max: vec2(start.x + content_w, ui.max_rect.max.y),
+                        };
+                        let (_, used) = ui.in_rect_sized((scroll_id, "gutter"), inner_rect, |ui| {
+                            match self.selected_tab {
+                                0 => show_slots_tab(
+                                    ui,
+                                    &mut self.slots_state,
+                                    &live,
+                                    &mut pending_cmds,
+                                ),
+                                2 => show_performance_tab(
+                                    ui,
+                                    &mut self.perf_state,
+                                    &live,
+                                    &mut pending_window,
+                                ),
+                                3 => show_models_tab(
+                                    ui,
+                                    &self.brands,
+                                    &mut self.models_state,
+                                    &mut self.appearance,
+                                    &self.config,
+                                    &live,
+                                    self.swarm_state.is_demo_running(),
+                                    &mut pending_cmds,
+                                ),
+                                4 => show_providers_tab(
+                                    ui,
+                                    &self.brands,
+                                    &mut self.models_state,
+                                    &self.config,
+                                    &live,
+                                    &mut pending_cmds,
+                                ),
+                                5 => show_traces_tab(
+                                    ui,
+                                    &mut self.traces_state,
+                                    &live,
+                                    &mut pending_cmds,
+                                ),
+                                _ => {}
+                            }
+                        });
+                        ui.allocate(vec2(ui.available_width(), used.y));
                     });
             });
         }
@@ -2186,6 +2209,69 @@ Verification passed across **all 11 local models** with zero memory growth and l
             ai_studio_key_url: "https://aistudio.google.com/apikey".to_string(),
             gcloud_install_url: "https://cloud.google.com/sdk/docs/install".to_string(),
         }),
+        subscriptions: vec![
+            murmur_core::SubscriptionBridgeStatus {
+                kind: murmur_core::SubscriptionBridgeKind::ClaudeCli,
+                display_name: "Claude Code CLI".to_string(),
+                node_name: "claude-cli".to_string(),
+                binary_path: Some("/usr/local/bin/claude".to_string()),
+                installed: true,
+                logged_in: true,
+                account_hint: Some("Claude Pro/Max CLI".to_string()),
+                install_url: "https://docs.anthropic.com/en/docs/claude-code".to_string(),
+                login_command: "claude auth login".to_string(),
+                default_models: vec![
+                    "default".to_string(),
+                    "sonnet".to_string(),
+                    "opus".to_string(),
+                    "haiku".to_string(),
+                ],
+            },
+            murmur_core::SubscriptionBridgeStatus {
+                kind: murmur_core::SubscriptionBridgeKind::CodexCli,
+                display_name: "OpenAI Codex CLI".to_string(),
+                node_name: "codex-cli".to_string(),
+                binary_path: None,
+                installed: false,
+                logged_in: false,
+                account_hint: None,
+                install_url: "https://github.com/openai/codex".to_string(),
+                login_command: "codex login".to_string(),
+                default_models: vec!["default".to_string()],
+            },
+        ],
+        harnesses: vec![
+            murmur_core::HarnessStatus {
+                kind: murmur_core::HarnessKind::Antigravity,
+                display_name: "Antigravity".to_string(),
+                installed: true,
+                detected: true,
+                mcp_configured: true,
+                hooks_configured: true,
+                config_path: "~/.gemini/config/mcp_config.json".to_string(),
+                detail: String::new(),
+            },
+            murmur_core::HarnessStatus {
+                kind: murmur_core::HarnessKind::Hermes,
+                display_name: "Hermes".to_string(),
+                installed: true,
+                detected: true,
+                mcp_configured: true,
+                hooks_configured: true,
+                config_path: "~/.hermes/config.yaml".to_string(),
+                detail: String::new(),
+            },
+            murmur_core::HarnessStatus {
+                kind: murmur_core::HarnessKind::Codex,
+                display_name: "Codex".to_string(),
+                installed: false,
+                detected: false,
+                mcp_configured: false,
+                hooks_configured: false,
+                config_path: "~/.codex/config.toml".to_string(),
+                detail: String::new(),
+            },
+        ],
         ..Default::default()
     }
 }

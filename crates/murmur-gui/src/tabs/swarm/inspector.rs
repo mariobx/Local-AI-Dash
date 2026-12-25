@@ -81,95 +81,108 @@ pub(super) fn draw_right_inspector_panel(
             ScrollArea::new()
                 .id("swarm_inspector_scroll")
                 .fade(10.0, 10.0)
-                .show(ui, |ui| match &active_sel {
-                    SwarmSelection::Core(core_key) => {
-                        draw_core_inspector_body(
-                            ui,
-                            core_key,
-                            state.focused_core_key.as_deref(),
-                            brands,
-                            graph,
-                            live,
-                            agg,
-                            state.mode,
-                            state.replay.playing,
-                            &mut next_selection,
-                            &mut toggle_focus_core,
-                            &mut enter_replay_6h,
-                            &mut action,
-                        );
-                    }
-                    SwarmSelection::Wire(req_id) => {
-                        draw_wire_inspector_body(
-                            ui,
-                            req_id,
-                            accent,
-                            brands,
-                            graph,
-                            &mut next_selection,
-                            &mut copy_payload,
-                            &mut action,
-                        );
-                    }
-                    SwarmSelection::Pod(ep_id) => {
-                        draw_endpoint_inspector_body(
-                            ui,
-                            ep_id,
-                            None,
-                            accent,
-                            brands,
-                            state.inspector_stream_filter,
-                            graph,
-                            live,
-                            &mut next_selection,
-                            &mut pod_run_override,
-                            &mut next_stream_filter,
-                            &mut copy_payload,
-                            &mut action,
-                        );
-                    }
-                    SwarmSelection::Petal(req_id) => {
-                        let ep_id = graph
-                            .petals
-                            .get(req_id)
-                            .map(|p| p.endpoint_id.clone())
-                            .or_else(|| graph.runs.get(req_id).map(|r| r.endpoint_id.clone()))
-                            .unwrap_or_default();
-                        draw_endpoint_inspector_body(
-                            ui,
-                            &ep_id,
-                            Some(req_id.as_str()),
-                            accent,
-                            brands,
-                            state.inspector_stream_filter,
-                            graph,
-                            live,
-                            &mut next_selection,
-                            &mut pod_run_override,
-                            &mut next_stream_filter,
-                            &mut copy_payload,
-                            &mut action,
-                        );
-                    }
-                    SwarmSelection::Spark(spark_id) => {
-                        draw_spark_inspector_body(
-                            ui,
-                            spark_id,
-                            graph,
-                            &mut next_selection,
-                            &mut copy_payload,
-                        );
-                    }
-                    SwarmSelection::TaskOrb(task_id) => {
-                        draw_task_orb_inspector_body(
-                            ui,
-                            task_id,
-                            graph,
-                            live,
-                            &mut next_selection,
-                            &mut action,
-                        );
-                    }
+                .show(ui, |ui| {
+                    let content_w = (ui.available_width() - 12.0).max(160.0);
+                    let start = ui.next_pos();
+                    let inner_rect = Rect {
+                        min: start,
+                        max: vec2(start.x + content_w, ui.max_rect.max.y),
+                    };
+                    let (_, used) = ui.in_rect_sized("swarm_inspector_gutter", inner_rect, |ui| {
+                        match &active_sel {
+                            SwarmSelection::Core(core_key) => {
+                                draw_core_inspector_body(
+                                    ui,
+                                    core_key,
+                                    state.focused_core_key.as_deref(),
+                                    brands,
+                                    graph,
+                                    live,
+                                    agg,
+                                    state.mode,
+                                    state.replay.playing,
+                                    &mut next_selection,
+                                    &mut toggle_focus_core,
+                                    &mut enter_replay_6h,
+                                    &mut action,
+                                );
+                            }
+                            SwarmSelection::Wire(req_id) => {
+                                draw_wire_inspector_body(
+                                    ui,
+                                    req_id,
+                                    accent,
+                                    brands,
+                                    graph,
+                                    &mut next_selection,
+                                    &mut copy_payload,
+                                    &mut action,
+                                );
+                            }
+                            SwarmSelection::Pod(ep_id) => {
+                                draw_endpoint_inspector_body(
+                                    ui,
+                                    ep_id,
+                                    None,
+                                    accent,
+                                    brands,
+                                    state.inspector_stream_filter,
+                                    graph,
+                                    live,
+                                    &mut next_selection,
+                                    &mut pod_run_override,
+                                    &mut next_stream_filter,
+                                    &mut copy_payload,
+                                    &mut action,
+                                );
+                            }
+                            SwarmSelection::Petal(req_id) => {
+                                let ep_id = graph
+                                    .petals
+                                    .get(req_id)
+                                    .map(|p| p.endpoint_id.clone())
+                                    .or_else(|| {
+                                        graph.runs.get(req_id).map(|r| r.endpoint_id.clone())
+                                    })
+                                    .unwrap_or_default();
+                                draw_endpoint_inspector_body(
+                                    ui,
+                                    &ep_id,
+                                    Some(req_id.as_str()),
+                                    accent,
+                                    brands,
+                                    state.inspector_stream_filter,
+                                    graph,
+                                    live,
+                                    &mut next_selection,
+                                    &mut pod_run_override,
+                                    &mut next_stream_filter,
+                                    &mut copy_payload,
+                                    &mut action,
+                                );
+                            }
+                            SwarmSelection::Spark(spark_id) => {
+                                draw_spark_inspector_body(
+                                    ui,
+                                    spark_id,
+                                    graph,
+                                    &mut next_selection,
+                                    &mut copy_payload,
+                                );
+                            }
+                            SwarmSelection::TaskOrb(task_id) => {
+                                draw_task_orb_inspector_body(
+                                    ui,
+                                    task_id,
+                                    graph,
+                                    live,
+                                    &mut next_selection,
+                                    &mut action,
+                                );
+                            }
+                        }
+                    });
+                    ui.allocate(vec2(ui.available_width(), used.y));
                 });
         });
 

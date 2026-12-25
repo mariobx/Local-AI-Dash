@@ -637,9 +637,7 @@ pub fn show_providers_tab(
                     pending_cmds,
                 );
             } else {
-                rfc_card(ui, |ui| {
-                    draw_google_colab_companion_card(ui, brands, live, pending_cmds);
-                });
+                draw_google_colab_companion_card(ui, brands, live, pending_cmds);
                 ui.space(8.0);
                 draw_local_engines_section(ui, snapshot, pending_cmds);
             }
@@ -656,9 +654,7 @@ pub fn show_providers_tab(
             pending_cmds,
         );
         ui.space(8.0);
-        rfc_card(ui, |ui| {
-            draw_google_colab_companion_card(ui, brands, live, pending_cmds);
-        });
+        draw_google_colab_companion_card(ui, brands, live, pending_cmds);
         ui.space(8.0);
         draw_local_engines_section(ui, snapshot, pending_cmds);
     }
@@ -821,12 +817,13 @@ fn draw_wakelock_card(
             Icon::Flash,
             if wl_active { DOT_OK } else { TEXT_SECONDARY },
             "Wake Lock",
-            326.0,
+            318.0,
             |ui| {
+                ui.spacing = 0.0;
                 draw_rfc_pill(ui, badge, Some(wl_dot), wl_active);
-                ui.space(4.0);
+                ui.space(8.0);
                 let wl_labels = ["On Infer", "Always", "Off"];
-                let seg_w = (ui.available_width()).clamp(150.0, 224.0);
+                let seg_w = ui.available_width().clamp(140.0, 224.0);
                 ui.add_enabled(false, |ui| {
                     ui.add(Segmented::new(&mut state.wake_lock_idx, &wl_labels).width(seg_w));
                 });
@@ -893,13 +890,32 @@ fn draw_local_engines_section(
             });
 
         for (idx, eng) in engines.iter().enumerate() {
-            let meta = if eng.online {
-                format!("{} · {}m", truncate_chars(&eng.url, 22), eng.models.len())
+            let row_avail = ui.available_width();
+            let title_w = ui
+                .layout_text(&eng.label, &TextStyle::new(13.0).weight(Weight::Medium))
+                .size
+                .x;
+            let max_ctrl_w = (row_avail - (38.0 + title_w + 14.0)).max(92.0);
+            let btn_part = if eng.online { 0.0 } else { 78.0 };
+            let dot_part = 18.0;
+            let raw_meta = if eng.online {
+                format!("{} · {}m", eng.url, eng.models.len())
             } else {
-                truncate_chars(&eng.url, 24)
+                eng.url.clone()
             };
-            let meta_w = ui.layout_text(&meta, &TextStyle::new(10.5).mono()).size.x;
-            let ctrl_w = (meta_w + 92.0).max(170.0);
+            let max_meta_w = (max_ctrl_w - dot_part - btn_part).max(0.0);
+            let approx_chars = ((max_meta_w / 6.3).floor() as usize).clamp(0, 26);
+            let meta = if approx_chars >= 10 {
+                truncate_chars(&raw_meta, approx_chars)
+            } else {
+                String::new()
+            };
+            let meta_w = if meta.is_empty() {
+                0.0
+            } else {
+                ui.layout_text(&meta, &TextStyle::new(10.5).mono()).size.x + 8.0
+            };
+            let ctrl_w = (meta_w + dot_part + btn_part).min(max_ctrl_w);
             draw_setting_control_row(
                 ui,
                 &eng.id,
@@ -908,8 +924,11 @@ fn draw_local_engines_section(
                 &eng.label,
                 ctrl_w,
                 |ui| {
-                    ui.styled_text(&meta, TextStyle::new(10.5).mono(), TEXT_MUTED);
-                    ui.space(6.0);
+                    ui.spacing = 0.0;
+                    if !meta.is_empty() {
+                        ui.styled_text(&meta, TextStyle::new(10.5).mono(), TEXT_MUTED);
+                        ui.space(8.0);
+                    }
                     let dot_r = ui.allocate(vec2(10.0, 14.0));
                     ui.painter().fill(
                         Rect::from_center_size(dot_r.center(), Vec2::splat(6.0)),
@@ -917,7 +936,7 @@ fn draw_local_engines_section(
                         if eng.online { DOT_OK } else { DOT_IDLE },
                     );
                     if !eng.online {
-                        ui.space(4.0);
+                        ui.space(6.0);
                         if rfc_action_button(ui, "Install →", None, 72.0, true, false) {
                             if open_https_url(&eng.install_url) {
                                 ui.ctx.toast(
@@ -1687,86 +1706,115 @@ fn draw_add_remote_node_form(
         });
     }
 
-    // Row 3: API Key input + Paste + Show/Hide + Save Key + Test Connection
-    ui.horizontal(|ui| {
-        ui.spacing = 6.0;
-        let aw = ui.available_width();
-        let paste_w = 54.0;
-        let show_w = 48.0;
-        let save_w = 72.0;
-        let test_w = 54.0;
-        let key_w = (aw - paste_w - show_w - save_w - test_w - 24.0).max(96.0);
+    // Row 3: API Key input + Paste + Show/Hide + Save Key + Test Connection (wraps cleanly on narrow width)
+    let row3_aw = ui.available_width();
+    let paste_w = 54.0;
+    let show_w = 48.0;
+    let save_w = 72.0;
+    let test_w = 54.0;
+    let btns_w = paste_w + show_w + save_w + test_w + 24.0;
+    let inline_key_w = row3_aw - btns_w;
+    let draw_row3_buttons =
+        |ui: &mut Ui, state: &mut ModelsSettingsState, pending_cmds: &mut Vec<ClientCommand>| {
+            if rfc_action_button(ui, "Paste", Some(SEMANTIC_TEAL), paste_w, true, false) {
+                if let Some(clip) = read_system_clipboard() {
+                    let cleaned = clip.trim().to_string();
+                    let n = cleaned.chars().count();
+                    if n > 0 {
+                        state.new_node_secret_value = cleaned;
+                        ui.ctx
+                            .toast(Some(Icon::Check), format!("Pasted key ({n} chars)"));
+                    } else {
+                        ui.ctx.toast(None, "Clipboard is empty");
+                    }
+                } else {
+                    ui.ctx.toast(None, "Could not read clipboard");
+                }
+            }
+            if rfc_action_button(
+                ui,
+                if state.show_secret { "Hide" } else { "Show" },
+                None,
+                show_w,
+                !state.new_node_secret_value.is_empty(),
+                state.show_secret,
+            ) {
+                state.show_secret = !state.show_secret;
+            }
+            let can_save_key = !state.new_node_api_key_env.trim().is_empty()
+                && !state.new_node_secret_value.trim().is_empty();
+            if rfc_action_button(
+                ui,
+                "Save Key",
+                Some(DOT_OK),
+                save_w,
+                can_save_key,
+                can_save_key,
+            ) {
+                pending_cmds.push(ClientCommand::SaveSecret {
+                    env_key: state.new_node_api_key_env.trim().to_string(),
+                    value: state.new_node_secret_value.trim().to_string(),
+                });
+                state.new_node_secret_value.clear();
+                state.show_secret = false;
+            }
+            let valid_url = {
+                let u = state.new_node_url.trim().to_ascii_lowercase();
+                u.starts_with("http://") || u.starts_with("https://")
+            };
+            if rfc_action_button(
+                ui,
+                if live.provider_testing { "…" } else { "Test" },
+                Some(SEMANTIC_TEAL),
+                test_w,
+                valid_url && !live.provider_testing,
+                false,
+            ) {
+                pending_cmds.push(ClientCommand::TestProvider {
+                    label: if state.new_node_name.trim().is_empty() {
+                        "custom".to_string()
+                    } else {
+                        state.new_node_name.trim().to_string()
+                    },
+                    req: ProviderTestRequest {
+                        url: state.new_node_url.trim().to_string(),
+                        protocol: protocol_from_idx(state.new_node_protocol_idx),
+                        api_key_env: (!state.new_node_api_key_env.trim().is_empty())
+                            .then(|| state.new_node_api_key_env.trim().to_string()),
+                        api_key_override: (!state.new_node_secret_value.trim().is_empty())
+                            .then(|| state.new_node_secret_value.trim().to_string()),
+                    },
+                });
+            }
+        };
+
+    if inline_key_w >= 118.0 {
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            let field = TextEdit::new(&mut state.new_node_secret_value)
+                .hint("API key")
+                .width(inline_key_w);
+            if state.show_secret {
+                ui.add(field);
+            } else {
+                ui.add(field.password());
+            }
+            draw_row3_buttons(ui, state, pending_cmds);
+        });
+    } else {
         let field = TextEdit::new(&mut state.new_node_secret_value)
             .hint("API key")
-            .width(key_w);
+            .width(row3_aw);
         if state.show_secret {
             ui.add(field);
         } else {
             ui.add(field.password());
         }
-        if rfc_action_button(ui, "Paste", Some(SEMANTIC_TEAL), paste_w, true, false) {
-            if let Some(clip) = read_system_clipboard() {
-                let cleaned = clip.trim().to_string();
-                let n = cleaned.chars().count();
-                if n > 0 {
-                    state.new_node_secret_value = cleaned;
-                    ui.ctx.toast(Some(Icon::Check), format!("Pasted key ({n} chars)"));
-                } else {
-                    ui.ctx.toast(None, "Clipboard is empty");
-                }
-            } else {
-                ui.ctx.toast(None, "Could not read clipboard");
-            }
-        }
-        if rfc_action_button(
-            ui,
-            if state.show_secret { "Hide" } else { "Show" },
-            None,
-            show_w,
-            !state.new_node_secret_value.is_empty(),
-            state.show_secret,
-        ) {
-            state.show_secret = !state.show_secret;
-        }
-        let can_save_key = !state.new_node_api_key_env.trim().is_empty()
-            && !state.new_node_secret_value.trim().is_empty();
-        if rfc_action_button(ui, "Save Key", Some(DOT_OK), save_w, can_save_key, can_save_key) {
-            pending_cmds.push(ClientCommand::SaveSecret {
-                env_key: state.new_node_api_key_env.trim().to_string(),
-                value: state.new_node_secret_value.trim().to_string(),
-            });
-            state.new_node_secret_value.clear();
-            state.show_secret = false;
-        }
-        let valid_url = {
-            let u = state.new_node_url.trim().to_ascii_lowercase();
-            u.starts_with("http://") || u.starts_with("https://")
-        };
-        if rfc_action_button(
-            ui,
-            if live.provider_testing { "…" } else { "Test" },
-            Some(SEMANTIC_TEAL),
-            test_w,
-            valid_url && !live.provider_testing,
-            false,
-        ) {
-            pending_cmds.push(ClientCommand::TestProvider {
-                label: if state.new_node_name.trim().is_empty() {
-                    "custom".to_string()
-                } else {
-                    state.new_node_name.trim().to_string()
-                },
-                req: ProviderTestRequest {
-                    url: state.new_node_url.trim().to_string(),
-                    protocol: protocol_from_idx(state.new_node_protocol_idx),
-                    api_key_env: (!state.new_node_api_key_env.trim().is_empty())
-                        .then(|| state.new_node_api_key_env.trim().to_string()),
-                    api_key_override: (!state.new_node_secret_value.trim().is_empty())
-                        .then(|| state.new_node_secret_value.trim().to_string()),
-                },
-            });
-        }
-    });
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            draw_row3_buttons(ui, state, pending_cmds);
+        });
+    }
     if !state.new_node_secret_value.trim().is_empty() {
         draw_rfc_pill(
             ui,
@@ -1999,9 +2047,9 @@ fn draw_subscriptions_card(ui: &mut Ui, subscriptions: &[SubscriptionBridgeStatu
             });
             ui.space(3.0);
             let models_txt = if sub.default_models.is_empty() {
-                "Models detected after sign-in".to_string()
+                "Uses the CLI's active signed-in default model".to_string()
             } else {
-                format!("Models: {}", sub.default_models.join(", "))
+                format!("CLI model aliases: {}", sub.default_models.join(", "))
             };
             ui.styled_text(&models_txt, TextStyle::new(11.0), TEXT_SECONDARY);
             ui.space(5.0);
@@ -2079,41 +2127,60 @@ fn draw_sdk_connect_section(
             ui.space(4.0);
             for (hidx, h) in harnesses.iter().enumerate() {
                 if hidx > 0 {
-                    ui.space(4.0);
+                    draw_rfc_divider(ui);
                 }
-                let connected = h.mcp_configured && h.hooks_configured;
-                let (h_txt, h_dot, h_strong) = if connected {
-                    ("Connected", DOT_OK, true)
-                } else if h.detected {
-                    ("Detected", SEMANTIC_AMBER, false)
+                let configured = h.mcp_configured && h.hooks_configured;
+                let (h_txt, h_dot, h_strong, btn_lbl, btn_primary) = if h.installed && configured {
+                    ("Connected", DOT_OK, true, "Reconnect", false)
+                } else if h.installed {
+                    ("Installed", SEMANTIC_AMBER, false, "Connect", true)
+                } else if h.mcp_configured || h.hooks_configured {
+                    ("Config only · CLI missing", DOT_IDLE, false, "Re-apply", false)
                 } else {
-                    ("Not found", DOT_IDLE, false)
+                    ("Not installed", DOT_IDLE, false, "Pre-config", false)
                 };
-                ui.horizontal(|ui| {
-                    ui.styled_text(
-                        &h.display_name,
-                        TextStyle::new(12.0).weight(Weight::Semibold),
-                        TEXT_PRIMARY,
-                    );
-                    ui.space(6.0);
-                    draw_rfc_pill(ui, h_txt, Some(h_dot), h_strong);
-                    ui.space(8.0);
-                    let btn_lbl = if connected { "Reconnect" } else { "Connect" };
-                    if rfc_action_button(
-                        ui,
-                        btn_lbl,
-                        Some(if connected { DOT_OK } else { SEMANTIC_TEAL }),
-                        88.0,
-                        true,
-                        !connected,
-                    ) {
-                        pending_cmds.push(ClientCommand::ConnectHarness(HarnessConnectRequest {
-                            harness: h.kind,
-                            enable_hooks: true,
-                            retire_legacy_local_orch: h.kind == HarnessKind::Antigravity,
-                        }));
-                    }
-                });
+                let pill_w = ui
+                    .layout_text(h_txt, &TextStyle::new(10.0).weight(Weight::Medium).mono())
+                    .size
+                    .x
+                    + 26.0;
+                let btn_w = 96.0;
+                let ctrl_w = pill_w + 8.0 + btn_w;
+                draw_setting_control_row(
+                    ui,
+                    &format!("harness_row_{hidx}"),
+                    Icon::Link,
+                    h_dot,
+                    &h.display_name,
+                    ctrl_w,
+                    |ui| {
+                        ui.spacing = 0.0;
+                        draw_rfc_pill(ui, h_txt, Some(h_dot), h_strong);
+                        ui.space(8.0);
+                        if rfc_action_button(
+                            ui,
+                            btn_lbl,
+                            Some(if h.installed && configured {
+                                DOT_OK
+                            } else if h.installed {
+                                SEMANTIC_TEAL
+                            } else {
+                                DOT_IDLE
+                            }),
+                            btn_w,
+                            true,
+                            btn_primary,
+                        ) {
+                            pending_cmds.push(ClientCommand::ConnectHarness(
+                                HarnessConnectRequest {
+                                    harness: h.kind,
+                                    enable_hooks: true,
+                                    retire_legacy_local_orch: h.kind == HarnessKind::Antigravity,
+                                },
+                            ));
+                        }
+                    },
+                );
             }
             if let Some(msg) = connect_msg
                 && !msg.trim().is_empty()

@@ -47,12 +47,42 @@ pub fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
+fn read_claude_configured_model(home: &Path) -> Option<String> {
+    let settings = home.join(".claude").join("settings.json");
+    let text = std::fs::read_to_string(settings).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    val.get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn read_codex_configured_model(home: &Path) -> Option<String> {
+    let cfg = home.join(".codex").join("config.toml");
+    let text = std::fs::read_to_string(cfg).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("model") {
+            let rest = rest.trim_start();
+            if let Some(rhs) = rest.strip_prefix('=') {
+                let val = rhs.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Probes both subscription bridges and returns their status.
 pub fn probe_subscription_bridges() -> Vec<SubscriptionBridgeStatus> {
     let mut results = Vec::new();
     let home = home_dir();
 
-    // Claude CLI
+    // Claude CLI — use timeless official CLI aliases (`default`, `sonnet`, `opus`, `haiku`)
+    // plus any explicit model from `~/.claude/settings.json` so versions never go stale.
     let claude_path = find_in_path("claude");
     let claude_installed = claude_path.is_some();
     let claude_logged_in = home.as_ref().is_some_and(|h| {
@@ -62,6 +92,15 @@ pub fn probe_subscription_bridges() -> Vec<SubscriptionBridgeStatus> {
             || (legacy_path.exists()
                 && legacy_path.metadata().map(|m| m.len() > 0).unwrap_or(false))
     });
+    let mut claude_models: Vec<String> = Vec::new();
+    if let Some(m) = home.as_deref().and_then(read_claude_configured_model) {
+        claude_models.push(m);
+    }
+    for alias in ["default", "sonnet", "opus", "haiku"] {
+        if !claude_models.iter().any(|m| m.eq_ignore_ascii_case(alias)) {
+            claude_models.push(alias.to_string());
+        }
+    }
     results.push(SubscriptionBridgeStatus {
         kind: SubscriptionBridgeKind::ClaudeCli,
         display_name: SubscriptionBridgeKind::ClaudeCli.display_name().to_string(),
@@ -72,20 +111,24 @@ pub fn probe_subscription_bridges() -> Vec<SubscriptionBridgeStatus> {
         account_hint: claude_logged_in.then(|| "Claude Pro/Max CLI".to_string()),
         install_url: SubscriptionBridgeKind::ClaudeCli.install_url().to_string(),
         login_command: "claude auth login".to_string(),
-        default_models: vec![
-            "claude-sonnet-4-6".to_string(),
-            "claude-opus-4-6".to_string(),
-            "claude-haiku-4-5".to_string(),
-        ],
+        default_models: claude_models,
     });
 
-    // Codex CLI
+    // Codex CLI — read live `~/.codex/config.toml` model if configured, otherwise `default`
+    // (lets Codex CLI pick its latest account default instead of hardcoded stale versions).
     let codex_path = find_in_path("codex");
     let codex_installed = codex_path.is_some();
     let codex_logged_in = home.as_ref().is_some_and(|h| {
         let auth_path = h.join(".codex").join("auth.json");
         auth_path.exists() && auth_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
     });
+    let mut codex_models: Vec<String> = Vec::new();
+    if let Some(m) = home.as_deref().and_then(read_codex_configured_model) {
+        codex_models.push(m);
+    }
+    if !codex_models.iter().any(|m| m.eq_ignore_ascii_case("default")) {
+        codex_models.push("default".to_string());
+    }
     results.push(SubscriptionBridgeStatus {
         kind: SubscriptionBridgeKind::CodexCli,
         display_name: SubscriptionBridgeKind::CodexCli.display_name().to_string(),
@@ -96,7 +139,7 @@ pub fn probe_subscription_bridges() -> Vec<SubscriptionBridgeStatus> {
         account_hint: codex_logged_in.then(|| "ChatGPT Plus/Pro CLI".to_string()),
         install_url: SubscriptionBridgeKind::CodexCli.install_url().to_string(),
         login_command: "codex login".to_string(),
-        default_models: vec!["gpt-5-codex".to_string(), "o4-mini".to_string()],
+        default_models: codex_models,
     });
 
     results
@@ -335,6 +378,9 @@ where
         None => prompt.to_string(),
     };
 
+    let explicit_model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
     // Build command based on kind
     let (mut cmd, binary_name) = match kind {
         SubscriptionBridgeKind::ClaudeCli => {
@@ -346,7 +392,7 @@ where
                 .arg("--verbose")
                 .arg("--permission-mode")
                 .arg("default");
-            if let Some(m) = model {
+            if let Some(m) = explicit_model {
                 c.arg("--model").arg(m);
             }
             (c, "claude")
@@ -354,7 +400,7 @@ where
         SubscriptionBridgeKind::CodexCli => {
             let mut c = Command::new("codex");
             c.arg("exec").arg("--json");
-            if let Some(m) = model {
+            if let Some(m) = explicit_model {
                 c.arg("--model").arg(m);
             }
             c.arg(&full_prompt);

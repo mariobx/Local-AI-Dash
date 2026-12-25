@@ -494,7 +494,10 @@ pub struct HarnessStatus {
     pub kind: HarnessKind,
     /// Human-readable display name.
     pub display_name: String,
-    /// Whether the harness was detected.
+    /// Whether the harness binary/app is actually installed on this machine.
+    #[serde(default)]
+    pub installed: bool,
+    /// Whether the harness or its config folder was detected.
     pub detected: bool,
     /// Whether MCP is configured.
     pub mcp_configured: bool,
