@@ -1,0 +1,1046 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .and_then(|p| fs::canonicalize(&p).ok())
+}
+
+pub fn resolve_workspace_root(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("workspace root path must not be empty".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.exists() {
+        return Err(format!("workspace root does not exist: {}", trimmed));
+    }
+    let canon = fs::canonicalize(&path)
+        .map_err(|e| format!("cannot canonicalize workspace root: {}", e))?;
+    if !canon.is_dir() {
+        return Err(format!("workspace root is not a directory: {}", canon.display()));
+    }
+    // reject filesystem root
+    if canon.parent().is_none() {
+        return Err("refusing to jail to filesystem root".to_string());
+    }
+    // reject raw $HOME itself
+    if let Some(home) = home_dir()
+        && canon == home
+    {
+        return Err("refusing to jail to $HOME".to_string());
+    }
+    // walk up ancestors for .git
+    let mut dir = Some(canon.as_path());
+    while let Some(d) = dir {
+        let git = d.join(".git");
+        if git.exists() {
+            // reject if git root is filesystem root
+            if d.parent().is_none() {
+                return Err("refusing to jail to filesystem root".to_string());
+            }
+            return Ok(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    Ok(canon)
+}
+
+fn is_sensitive(path: &Path, canon_root: &Path) -> bool {
+    let rel = match path.strip_prefix(canon_root) {
+        Ok(r) => r,
+        Err(_) => return true,
+    };
+    let comps: Vec<_> = rel.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        if let Component::Normal(name) = c {
+            let name = name.to_string_lossy();
+            if name == ".ssh" {
+                return true;
+            }
+            if name == ".env" {
+                return true;
+            }
+            if name == "secrets.env" {
+                return true;
+            }
+            if name == ".git"
+                && let Some(Component::Normal(next)) = comps.get(i + 1)
+            {
+                let next = next.to_string_lossy();
+                if next == "config" || next == "hooks" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn resolve_jailed_path(workspace_root: &Path, candidate: &str) -> Result<PathBuf, String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return Err("candidate path must not be empty".to_string());
+    }
+    let canon_root = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("cannot canonicalize workspace root: {}", e))?;
+    if !canon_root.is_dir() {
+        return Err("workspace root is not a directory".to_string());
+    }
+
+    let raw_path = PathBuf::from(trimmed);
+    let joined = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        canon_root.join(&raw_path)
+    };
+
+    // Walk upward to deepest existing ancestor
+    let mut tail: Vec<Component> = Vec::new();
+    let mut cursor = joined.as_path();
+    loop {
+        if cursor.exists() {
+            break;
+        }
+        let comp = match cursor.components().next_back() {
+            Some(c) => c,
+            None => break,
+        };
+        match comp {
+            Component::Normal(_) => tail.push(comp),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path escapes workspace root: {}", candidate));
+            }
+            Component::CurDir => {
+                // skip, just move up
+            }
+        }
+        cursor = match cursor.parent() {
+            Some(p) => p,
+            None => break,
+        };
+    }
+
+    let existing_ancestor = fs::canonicalize(cursor)
+        .map_err(|e| format!("cannot canonicalize ancestor: {}", e))?;
+    if !existing_ancestor.starts_with(&canon_root) {
+        return Err(format!("path escapes workspace root: {}", candidate));
+    }
+
+    // Re-attach remaining normal path components, rejecting any non-normal components
+    let mut result = existing_ancestor;
+    for comp in tail.into_iter().rev() {
+        match comp {
+            Component::Normal(name) => result.push(name),
+            _ => return Err(format!("path escapes workspace root: {}", candidate)),
+        }
+    }
+
+    // Sensitive path check
+    if is_sensitive(&result, &canon_root) {
+        return Err(format!("path is sensitive/protected: {}", candidate));
+    }
+
+    Ok(result)
+}
+
+fn extract_doc_comments<'a>(lines: &[&'a str], idx: usize) -> Vec<&'a str> {
+    let mut docs = Vec::new();
+    let mut i = idx;
+    while i > 0 {
+        i -= 1;
+        let line = lines[i].trim();
+        if line.starts_with("///") {
+            docs.push(lines[i]);
+        } else if line.is_empty() || line.starts_with("//") {
+            continue;
+        } else {
+            break;
+        }
+    }
+    docs.reverse();
+    docs
+}
+
+fn extract_rust(source: &str, max_bytes: usize) -> String {
+    let mut result = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        // pub struct, pub enum, pub trait, pub type, pub const, pub(crate)
+        if trimmed.starts_with("pub struct")
+            || trimmed.starts_with("pub enum")
+            || trimmed.starts_with("pub trait")
+            || trimmed.starts_with("pub type")
+            || trimmed.starts_with("pub const")
+            || trimmed.starts_with("pub(crate) struct")
+            || trimmed.starts_with("pub(crate) enum")
+            || trimmed.starts_with("pub(crate) fn")
+        {
+            let docs = extract_doc_comments(&lines, i);
+            for d in &docs {
+                result.push_str(d);
+                result.push('\n');
+            }
+            result.push_str(line);
+            result.push('\n');
+            // If it's struct/enum/trait, try to capture brace body up to 60 lines
+            if (trimmed.starts_with("pub struct")
+                || trimmed.starts_with("pub enum")
+                || trimmed.starts_with("pub trait")
+                || trimmed.starts_with("pub(crate) struct")
+                || trimmed.starts_with("pub(crate) enum"))
+                && line.contains('{')
+            {
+                let mut brace_count = 0;
+                let mut j = i;
+                let mut captured = 0;
+                while j < lines.len() && captured < 60 {
+                    let l = lines[j];
+                    for ch in l.chars() {
+                        if ch == '{' {
+                            brace_count += 1;
+                        } else if ch == '}' {
+                            brace_count -= 1;
+                        }
+                    }
+                    if j > i {
+                        result.push_str(l);
+                        result.push('\n');
+                    }
+                    captured += 1;
+                    if brace_count == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // top-level pub fn
+        if trimmed.starts_with("pub fn ") || trimmed.starts_with("pub async fn ") {
+            let docs = extract_doc_comments(&lines, i);
+            for d in &docs {
+                result.push_str(d);
+                result.push('\n');
+            }
+            let mut sig = String::new();
+            let mut k = i;
+            let mut found_brace = false;
+            while k < lines.len() {
+                sig.push_str(lines[k]);
+                sig.push('\n');
+                if lines[k].contains('{') {
+                    found_brace = true;
+                    break;
+                }
+                k += 1;
+            }
+            if found_brace {
+                if let Some(pos) = sig.rfind('{') {
+                    let head = sig[..pos].trim_end();
+                    result.push_str(head);
+                    result.push_str(" { ... }\n");
+                }
+            } else {
+                result.push_str(&sig);
+            }
+            i = k + 1;
+            continue;
+        }
+        // impl ... { headers with pub fn signatures
+        if trimmed.starts_with("impl") && trimmed.ends_with('{') {
+            result.push_str(line);
+            result.push('\n');
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j].trim();
+                if l.starts_with("pub fn") || l.starts_with("pub async fn") || l.starts_with("fn ") {
+                    // capture signature up to {
+                    let mut sig = String::new();
+                    let mut k = j;
+                    let mut found_brace = false;
+                    while k < lines.len() {
+                        sig.push_str(lines[k]);
+                        sig.push('\n');
+                        if lines[k].contains('{') {
+                            found_brace = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if found_brace {
+                        if let Some(pos) = sig.rfind('{') {
+                            let head = sig[..pos].trim_end();
+                            result.push_str(head);
+                            result.push_str(" { ... }\n");
+                        }
+                    } else {
+                        result.push_str(&sig);
+                    }
+                    j = k + 1;
+                } else if l.starts_with('}') {
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    if result.len() > max_bytes {
+        let mut truncated = String::new();
+        for ch in result.chars() {
+            if truncated.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            truncated.push(ch);
+        }
+        truncated.push_str("\n// ... (truncated)");
+        truncated
+    } else {
+        result
+    }
+}
+
+fn extract_python(source: &str, max_bytes: usize) -> String {
+    let mut result = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        // class headers
+        if trimmed.starts_with("class ") && trimmed.ends_with(':') {
+            result.push_str(line);
+            result.push('\n');
+            // capture method signatures only, omitting method bodies
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j];
+                let lt = l.trim();
+                if !l.starts_with(' ') && !l.starts_with('\t') && !l.is_empty() {
+                    break;
+                }
+                if lt.starts_with("def ") || lt.starts_with("async def ") {
+                    let mut sig = String::new();
+                    let mut k = j;
+                    let mut found_colon = false;
+                    while k < lines.len() {
+                        sig.push_str(lines[k]);
+                        sig.push('\n');
+                        if lines[k].trim().ends_with(':') {
+                            found_colon = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if found_colon {
+                        result.push_str(&sig);
+                    }
+                    j = k + 1;
+                    continue;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // def / async def
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+            // capture signature up to ):
+            let mut sig = String::new();
+            let mut j = i;
+            let mut found_colon = false;
+            while j < lines.len() {
+                sig.push_str(lines[j]);
+                sig.push('\n');
+                if lines[j].trim().ends_with(':') {
+                    found_colon = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found_colon {
+                result.push_str(&sig);
+            }
+            i = j + 1;
+            continue;
+        }
+        // ALL_CAPS constants
+        if trimmed.contains('=') && !trimmed.starts_with(' ') && !trimmed.starts_with('\t') {
+            let var_name = trimmed.split('=').next().unwrap_or("").trim();
+            if var_name.chars().all(|c| c.is_uppercase() || c == '_' || c.is_ascii_digit())
+                && !var_name.is_empty()
+            {
+                result.push_str(line);
+                result.push('\n');
+            }
+        }
+        // TypeAlias / Literal
+        if trimmed.starts_with("TypeAlias") || trimmed.starts_with("Literal") {
+            result.push_str(line);
+            result.push('\n');
+        }
+        i += 1;
+    }
+    if result.len() > max_bytes {
+        let mut truncated = String::new();
+        for ch in result.chars() {
+            if truncated.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            truncated.push(ch);
+        }
+        truncated.push_str("\n// ... (truncated)");
+        truncated
+    } else {
+        result
+    }
+}
+
+fn extract_typescript(source: &str, max_bytes: usize) -> String {
+    let mut result = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        // export interface / export type / export enum
+        if trimmed.starts_with("export interface")
+            || trimmed.starts_with("export type")
+            || trimmed.starts_with("export enum")
+        {
+            result.push_str(line);
+            result.push('\n');
+            if line.contains('{') {
+                let mut brace_count = 0;
+                let mut j = i;
+                let mut captured = 0;
+                while j < lines.len() && captured < 60 {
+                    let l = lines[j];
+                    for ch in l.chars() {
+                        if ch == '{' {
+                            brace_count += 1;
+                        } else if ch == '}' {
+                            brace_count -= 1;
+                        }
+                    }
+                    if j > i {
+                        result.push_str(l);
+                        result.push('\n');
+                    }
+                    captured += 1;
+                    if brace_count == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // export class headers + method signatures
+        if trimmed.starts_with("export class") {
+            result.push_str(line);
+            result.push('\n');
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j].trim();
+                if l.starts_with("export function")
+                    || l.starts_with("export async function")
+                    || l.starts_with("export const")
+                {
+                    result.push_str(lines[j]);
+                    result.push('\n');
+                } else if l.starts_with('}') {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // export function / export async function
+        if trimmed.starts_with("export function") || trimmed.starts_with("export async function") {
+            let mut sig = String::new();
+            let mut j = i;
+            let mut found_brace = false;
+            while j < lines.len() {
+                sig.push_str(lines[j]);
+                sig.push('\n');
+                if lines[j].contains('{') {
+                    found_brace = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found_brace {
+                if let Some(pos) = sig.rfind('{') {
+                    let head = sig[..pos].trim_end();
+                    result.push_str(head);
+                    result.push_str(" { ... }\n");
+                }
+            } else {
+                result.push_str(&sig);
+            }
+            i = j + 1;
+            continue;
+        }
+        // export const
+        if trimmed.starts_with("export const") {
+            result.push_str(line);
+            result.push('\n');
+        }
+        i += 1;
+    }
+    if result.len() > max_bytes {
+        let mut truncated = String::new();
+        for ch in result.chars() {
+            if truncated.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            truncated.push(ch);
+        }
+        truncated.push_str("\n// ... (truncated)");
+        truncated
+    } else {
+        result
+    }
+}
+
+fn extract_go(source: &str, max_bytes: usize) -> String {
+    let mut result = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        // type ... struct / type ... interface
+        if trimmed.starts_with("type ") && (trimmed.contains(" struct") || trimmed.contains(" interface")) {
+            result.push_str(line);
+            result.push('\n');
+            if line.contains('{') {
+                let mut brace_count = 0;
+                let mut j = i;
+                let mut captured = 0;
+                while j < lines.len() && captured < 60 {
+                    let l = lines[j];
+                    for ch in l.chars() {
+                        if ch == '{' {
+                            brace_count += 1;
+                        } else if ch == '}' {
+                            brace_count -= 1;
+                        }
+                    }
+                    if j > i {
+                        result.push_str(l);
+                        result.push('\n');
+                    }
+                    captured += 1;
+                    if brace_count == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // exported func signatures
+        if trimmed.starts_with("func ")
+            && trimmed.chars().nth(5).is_some_and(|c| c.is_uppercase())
+        {
+            let mut sig = String::new();
+            let mut j = i;
+            let mut found_brace = false;
+            while j < lines.len() {
+                sig.push_str(lines[j]);
+                sig.push('\n');
+                if lines[j].contains('{') {
+                    found_brace = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found_brace {
+                if let Some(pos) = sig.rfind('{') {
+                    let head = sig[..pos].trim_end();
+                    result.push_str(head);
+                    result.push_str(" { ... }\n");
+                }
+            } else {
+                result.push_str(&sig);
+            }
+            i = j + 1;
+            continue;
+        }
+        // const blocks
+        if trimmed.starts_with("const ") {
+            result.push_str(line);
+            result.push('\n');
+            let mut j = i + 1;
+            while j < lines.len() {
+                let l = lines[j].trim();
+                if l.starts_with('(') || l.starts_with(')') || l.starts_with("const") {
+                    result.push_str(lines[j]);
+                    result.push('\n');
+                } else if l.starts_with("var") || l.starts_with("type") || l.starts_with("func") {
+                    break;
+                } else {
+                    result.push_str(lines[j]);
+                    result.push('\n');
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    if result.len() > max_bytes {
+        let mut truncated = String::new();
+        for ch in result.chars() {
+            if truncated.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            truncated.push(ch);
+        }
+        truncated.push_str("\n// ... (truncated)");
+        truncated
+    } else {
+        result
+    }
+}
+
+fn extract_c(source: &str, max_bytes: usize) -> String {
+    let mut result = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        // struct / enum / typedef definitions
+        if trimmed.starts_with("struct ") || trimmed.starts_with("enum ") || trimmed.starts_with("typedef ") {
+            result.push_str(line);
+            result.push('\n');
+            if line.contains('{') {
+                let mut brace_count = 0;
+                let mut j = i;
+                let mut captured = 0;
+                while j < lines.len() && captured < 60 {
+                    let l = lines[j];
+                    for ch in l.chars() {
+                        if ch == '{' {
+                            brace_count += 1;
+                        } else if ch == '}' {
+                            brace_count -= 1;
+                        }
+                    }
+                    if j > i {
+                        result.push_str(l);
+                        result.push('\n');
+                    }
+                    captured += 1;
+                    if brace_count == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // non-static function prototypes/headers
+        if !trimmed.starts_with("static ") && trimmed.contains('(') && trimmed.contains(')') && (trimmed.ends_with(';') || trimmed.ends_with('{')) {
+            let mut sig = String::new();
+            let mut j = i;
+            let mut found_end = false;
+            while j < lines.len() {
+                sig.push_str(lines[j]);
+                sig.push('\n');
+                if lines[j].trim().ends_with(';') || lines[j].trim().ends_with('{') {
+                    found_end = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found_end {
+                if sig.trim().ends_with('{')
+                    && let Some(pos) = sig.rfind('{')
+                {
+                    sig.truncate(pos);
+                    sig.push_str(" { ... }\n");
+                }
+                result.push_str(&sig);
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    if result.len() > max_bytes {
+        let mut truncated = String::new();
+        for ch in result.chars() {
+            if truncated.len() + ch.len_utf8() > max_bytes {
+                break;
+            }
+            truncated.push(ch);
+        }
+        truncated.push_str("\n// ... (truncated)");
+        truncated
+    } else {
+        result
+    }
+}
+
+pub fn extract_api_signatures(path: &Path, source: &str, max_bytes: usize) -> String {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    match ext {
+        "rs" => extract_rust(source, max_bytes),
+        "py" | "pyi" => extract_python(source, max_bytes),
+        "ts" | "tsx" | "js" | "jsx" => extract_typescript(source, max_bytes),
+        "go" => extract_go(source, max_bytes),
+        "c" | "h" | "cpp" | "hpp" | "cc" => extract_c(source, max_bytes),
+        _ => {
+            let mut s = String::new();
+            for ch in source.chars() {
+                if s.len() + ch.len_utf8() > max_bytes {
+                    break;
+                }
+                s.push(ch);
+            }
+            if s.len() < source.len() {
+                s.push_str("\n// ... (truncated)");
+            }
+            s
+        }
+    }
+}
+
+pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
+    let mut owned = raw.to_string();
+
+    // Strip <think>...</think> XML blocks cleanly
+    loop {
+        let lower = owned.to_lowercase();
+        if let Some(start) = lower.find("<think>") {
+            if let Some(rel_end) = lower[start + 7..].find("</think>") {
+                let end = start + 7 + rel_end + 8;
+                owned.replace_range(start..end, "");
+                continue;
+            } else {
+                owned.truncate(start);
+                break;
+            }
+        }
+        break;
+    }
+
+    let mut text = owned.as_str();
+
+    // Strip leading "thinking" preamble before first fenced block
+    let lower = text.to_lowercase();
+    if lower.trim_start().starts_with("thinking") {
+        if let Some(fence_pos) = text.find("```") {
+            text = &text[fence_pos..];
+        } else {
+            text = "";
+        }
+    }
+
+    if markdown {
+        // Strip outer ```markdown ... ``` wrapper if entire response is wrapped
+        let trimmed = text.trim();
+        if trimmed.starts_with("```markdown") && trimmed.ends_with("```") {
+            let inner = &trimmed[11..trimmed.len() - 3].trim();
+            return inner.to_string();
+        }
+        return text.trim().to_string();
+    }
+
+    // Extract code from longest/primary fenced code block
+    let mut best_block = String::new();
+    let mut in_block = false;
+    let mut current_block = String::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_block {
+                // end of block
+                if current_block.len() > best_block.len() {
+                    best_block = current_block;
+                }
+                current_block = String::new();
+                in_block = false;
+            } else {
+                in_block = true;
+                // skip the ```lang line
+                continue;
+            }
+        } else if in_block {
+            if !current_block.is_empty() {
+                current_block.push('\n');
+            }
+            current_block.push_str(line);
+        }
+    }
+    // If still in block at end, capture it
+    if in_block && current_block.len() > best_block.len() {
+        best_block = current_block;
+    }
+
+    if best_block.is_empty() {
+        text.trim().to_string()
+    } else {
+        best_block.trim().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn create_temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("murmur_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_resolve_jailed_path_normal() {
+        let tmp = create_temp_dir();
+        let root = tmp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let result = resolve_jailed_path(&root, "subdir/newfile.txt");
+        assert!(result.is_ok());
+        let expected = root.join("subdir/newfile.txt");
+        assert_eq!(result.unwrap(), expected);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_jailed_path_escape_dotdot() {
+        let tmp = create_temp_dir();
+        let root = tmp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let result = resolve_jailed_path(&root, "../escape");
+        assert!(result.is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_jailed_path_absolute_escape() {
+        let tmp = create_temp_dir();
+        let root = tmp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let result = resolve_jailed_path(&root, "/etc/passwd");
+        assert!(result.is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_jailed_path_symlink_escape() {
+        let tmp = create_temp_dir();
+        let root = tmp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let link = root.join("link_to_outside");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&outside, &link).unwrap();
+        }
+        let result = resolve_jailed_path(&root, "link_to_outside");
+        assert!(result.is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_jailed_path_sensitive_git_hooks() {
+        let tmp = create_temp_dir();
+        let root = tmp.join("workspace");
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        let result = resolve_jailed_path(&root, ".git/hooks/pre-commit");
+        assert!(result.is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_jailed_path_sensitive_secrets_env() {
+        let tmp = create_temp_dir();
+        let root = tmp.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let result = resolve_jailed_path(&root, "secrets.env");
+        assert!(result.is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_extract_api_signatures_rust() {
+        let source = r#"
+/// A test struct
+pub struct Foo {
+    pub x: i32,
+    pub y: String,
+}
+
+pub enum Bar {
+    A,
+    B(i32),
+}
+
+pub fn do_something(x: i32) -> i32 {
+    x + 1
+}
+
+impl Foo {
+    pub fn new(x: i32) -> Self {
+        Foo { x, y: String::new() }
+    }
+}
+"#;
+        let path = PathBuf::from("test.rs");
+        let result = extract_api_signatures(&path, source, 2000);
+        assert!(result.contains("pub struct Foo {"));
+        assert!(result.contains("pub enum Bar {"));
+        assert!(result.contains("pub fn do_something(x: i32) -> i32 { ... }"));
+        assert!(result.contains("pub fn new(x: i32) -> Self { ... }"));
+        // function bodies should be omitted
+        assert!(!result.contains("x + 1"));
+    }
+
+    #[test]
+    fn test_extract_api_signatures_python() {
+        let source = r#"
+class MyClass:
+    def __init__(self, x: int):
+        self.x = x
+
+    async def process(self, data: str) -> str:
+        return data.upper()
+
+CONSTANT_VALUE = 42
+"#;
+        let path = PathBuf::from("test.py");
+        let result = extract_api_signatures(&path, source, 2000);
+        assert!(result.contains("class MyClass:"));
+        assert!(result.contains("def __init__(self, x: int):"));
+        assert!(result.contains("async def process(self, data: str) -> str:"));
+        assert!(result.contains("CONSTANT_VALUE = 42"));
+        assert!(!result.contains("return data.upper()"));
+    }
+
+    #[test]
+    fn test_extract_api_signatures_typescript() {
+        let source = r#"
+export interface User {
+    id: number;
+    name: string;
+}
+
+export function greet(name: string): string {
+    return `Hello ${name}`;
+}
+
+export const MAX_COUNT = 100;
+"#;
+        let path = PathBuf::from("test.ts");
+        let result = extract_api_signatures(&path, source, 2000);
+        assert!(result.contains("export interface User {"));
+        assert!(result.contains("export function greet(name: string): string { ... }"));
+        assert!(result.contains("export const MAX_COUNT = 100;"));
+        assert!(!result.contains("return `Hello ${name}`;"));
+    }
+
+    #[test]
+    fn test_extract_api_signatures_go() {
+        let source = r#"
+type Point struct {
+    X int
+    Y int
+}
+
+func NewPoint(x int, y int) Point {
+    return Point{X: x, Y: y}
+}
+
+const (
+    MaxRetries = 3
+    Timeout    = 30
+)
+"#;
+        let path = PathBuf::from("test.go");
+        let result = extract_api_signatures(&path, source, 2000);
+        assert!(result.contains("type Point struct {"));
+        assert!(result.contains("func NewPoint(x int, y int) Point { ... }"));
+        assert!(result.contains("const ("));
+        assert!(!result.contains("return Point{X: x, Y: y}"));
+    }
+
+    #[test]
+    fn test_extract_api_signatures_c() {
+        let source = r#"
+struct Point {
+    int x;
+    int y;
+};
+
+int add(int a, int b);
+"#;
+        let path = PathBuf::from("test.h");
+        let result = extract_api_signatures(&path, source, 2000);
+        assert!(result.contains("struct Point {"));
+        assert!(result.contains("int add(int a, int b);"));
+    }
+
+    #[test]
+    fn test_extract_code_from_response_thinking_block() {
+        let input = "thinking\nSome reasoning here\n```\ncode block\n```\n";
+        let result = extract_code_from_response(input, false);
+        assert_eq!(result, "code block");
+    }
+
+    #[test]
+    fn test_extract_code_from_response_multiple_blocks() {
+        let input = "```python\nfirst\n```\n```rust\nsecond\n```";
+        let result = extract_code_from_response(input, false);
+        assert_eq!(result, "second");
+    }
+
+    #[test]
+    fn test_extract_code_from_response_no_block() {
+        let input = "just some text";
+        let result = extract_code_from_response(input, false);
+        assert_eq!(result, "just some text");
+    }
+
+    #[test]
+    fn test_extract_code_from_response_markdown_wrapper() {
+        let input = "```markdown\n# Hello\n\nSome content\n```";
+        let result = extract_code_from_response(input, true);
+        assert_eq!(result, "# Hello\n\nSome content");
+    }
+
+    #[test]
+    fn test_extract_code_from_response_markdown_no_wrapper() {
+        let input = "# Hello\n\nSome content";
+        let result = extract_code_from_response(input, true);
+        assert_eq!(result, "# Hello\n\nSome content");
+    }
+}

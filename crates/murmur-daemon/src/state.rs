@@ -8,11 +8,14 @@ use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use murmur_core::{
-    AppConfig, BackendKind, CodingEvalsResponse, DashboardSnapshot, HardwareSnapshot, HostProfile,
-    InferenceMetrics, LlmSpanRecord, MemoryHeadroom, ModelRegistry, RemoteNode, StreamEvent,
+    AppConfig, BackendKind, CodingEvalRecord, CodingEvalsResponse, DashboardSnapshot,
+    HardwareSnapshot, HostProfile, InferenceMetrics, LlmSpanRecord, MemoryHeadroom,
+    ModelCapabilityPrior, ModelProfileEntry, ModelRegistry, OrchestratorMode,
+    OrchestratorModeUpdateRequest, ProfileSetRequest, RemoteNode, RoutingScope, StreamEvent,
     SwarmEvent, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary, SwarmSnapshotResponse,
-    SwarmTokenKind, TelemetryCollector, TelemetryStore, compose_orchestrator_id,
-    load_coding_evals_and_profiles, split_orchestrator_id, truncate_utf8,
+    SwarmTokenKind, TelemetryCollector, TelemetryStore, WorkspacePolicy,
+    aggregate_coding_evals_with_profiles, compose_orchestrator_id, load_model_profiles,
+    split_orchestrator_id, truncate_utf8,
 };
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tracing::{info, warn};
@@ -350,6 +353,8 @@ impl Drop for ActiveRequestGuard {
 struct CodingEvalCache {
     evals_sig: Option<(u64, u64)>,
     profiles_sig: Option<(u64, u64)>,
+    db_eval_count: usize,
+    db_profile_count: usize,
     cached: Option<CodingEvalsResponse>,
 }
 
@@ -1223,6 +1228,48 @@ fn file_mtime_sig(path: &Path) -> Option<(u64, u64)> {
     Some((mtime_ns, meta.len()))
 }
 
+/// Queued Antigravity `invoke_subagent` / `swarm` / `run_workflow` launch waiting to pair
+/// with the spawned background subagent's own `conversationId`.
+#[derive(Debug, Clone)]
+pub struct PendingSubagentLaunch {
+    pub tool_id: String,
+    pub request_id: String,
+    pub parent_conv_id: Option<String>,
+    pub parent_request_id: Option<String>,
+    pub parent_orch: String,
+    pub workspace: Option<String>,
+    pub node: String,
+    pub model: String,
+    pub role: String,
+    pub prompt_prefix: String,
+    pub started_at_ms: i64,
+}
+
+/// Active background Antigravity subagent paired by `conversationId`.
+#[derive(Debug, Clone)]
+pub struct ActiveSubagentConv {
+    pub request_id: String,
+    pub parent_orch: String,
+    pub workspace: Option<String>,
+    pub node: String,
+    pub model: String,
+    pub role: String,
+    pub started_at_ms: i64,
+    pub last_activity_ms: i64,
+}
+
+/// Active external vendor subagent (Claude Code, Kimi Code CLI, Codex CLI, Cursor, Hermes)
+/// tracked for tool-spark routing and 5-minute stale-subagent watchdog cleanup.
+#[derive(Debug, Clone)]
+pub struct ExternalSubagentEntry {
+    pub request_id: String,
+    pub node: String,
+    pub model: String,
+    pub parent_orch: String,
+    pub started_at_ms: i64,
+    pub last_activity_ms: i64,
+}
+
 pub struct DaemonState {
     pub config: AppConfig,
     pub config_path: Option<PathBuf>,
@@ -1243,6 +1290,12 @@ pub struct DaemonState {
     pub runtime: Arc<Mutex<RuntimeMetrics>>,
     hive: Mutex<SwarmTracker>,
     coding_eval_cache: Mutex<CodingEvalCache>,
+    /// Tracks Antigravity background `invoke_subagent`/`swarm`/`run_workflow` launches until the
+    /// spawned subagent conversation fires its first hook (`SessionStart`/`PreInvocation`/`PreToolUse`).
+    pending_subagent_launches: Mutex<Vec<PendingSubagentLaunch>>,
+    subagent_convs: Mutex<HashMap<String, ActiveSubagentConv>>,
+    known_parent_convs: Mutex<HashMap<String, i64>>,
+    external_subagents: Mutex<HashMap<String, ExternalSubagentEntry>>,
     next_request_seq: AtomicU64,
 }
 
@@ -1265,6 +1318,17 @@ impl DaemonState {
         let prober = BackendProber::new();
         let remote_prober = RemoteNodeProber::new();
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (imp_evals, imp_profiles) = store.import_legacy_orch_files_if_empty(
+            &config.storage.coding_evals_path,
+            &config.storage.model_profiles_path,
+        );
+        if imp_evals > 0 || imp_profiles > 0 {
+            info!(
+                imported_evals = imp_evals,
+                imported_profiles = imp_profiles,
+                "imported legacy local-orchestrator evals and model profiles into SQLite"
+            );
+        }
         let store = Arc::new(Mutex::new(store));
         let (trace_tx, mut trace_rx) = mpsc::channel::<LlmSpanRecord>(1024);
 
@@ -1318,6 +1382,10 @@ impl DaemonState {
             runtime: Arc::new(Mutex::new(RuntimeMetrics::default())),
             hive: Mutex::new(SwarmTracker::default()),
             coding_eval_cache: Mutex::new(CodingEvalCache::default()),
+            pending_subagent_launches: Mutex::new(Vec::new()),
+            subagent_convs: Mutex::new(HashMap::new()),
+            known_parent_convs: Mutex::new(HashMap::new()),
+            external_subagents: Mutex::new(HashMap::new()),
             next_request_seq: AtomicU64::new(1),
         }
     }
@@ -1428,23 +1496,95 @@ impl DaemonState {
         tracker.snapshot(now_ms)
     }
 
-    /// Loads aggregated coding evals + learned model profiles, automatically reloading
-    /// whenever `coding_evals.jsonl` or `model_profiles.json` changes on disk (mtime/size).
+    /// Loads aggregated coding evals + learned model profiles from SQLite merged cleanly with
+    /// any live external JSONL/JSON records on disk (deduplicated so out-of-band appends reload
+    /// immediately on file mtime/size change).
     pub fn coding_evals_response(&self) -> CodingEvalsResponse {
         let evals_path = &self.config.storage.coding_evals_path;
         let profiles_path = &self.config.storage.model_profiles_path;
         let evals_sig = file_mtime_sig(evals_path);
         let profiles_sig = file_mtime_sig(profiles_path);
 
+        let (db_evals, db_profiles) = {
+            let guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.load_coding_evals_from_db().unwrap_or_default(),
+                guard.list_orch_profiles().unwrap_or_default(),
+            )
+        };
+
         if let Ok(cache) = self.coding_eval_cache.lock()
             && cache.evals_sig == evals_sig
             && cache.profiles_sig == profiles_sig
+            && cache.db_eval_count == db_evals.len()
+            && cache.db_profile_count == db_profiles.len()
             && let Some(ref resp) = cache.cached
         {
             return resp.clone();
         }
 
-        let (summaries, total_records) = load_coding_evals_and_profiles(evals_path, profiles_path);
+        let db_eval_count = db_evals.len();
+        let mut merged_evals = db_evals;
+        let mut seen: std::collections::HashSet<(String, String, String, String, u32, u64)> =
+            merged_evals
+                .iter()
+                .map(|r| {
+                    (
+                        r.ts.clone(),
+                        r.node.clone(),
+                        r.model_id.clone(),
+                        r.task_type.clone(),
+                        r.attempts,
+                        r.completion_tokens,
+                    )
+                })
+                .collect();
+
+        if let Ok(raw) = fs::read_to_string(evals_path) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(rec) = serde_json::from_str::<CodingEvalRecord>(trimmed) {
+                    let key = (
+                        rec.ts.clone(),
+                        rec.node.clone(),
+                        rec.model_id.clone(),
+                        rec.task_type.clone(),
+                        rec.attempts,
+                        rec.completion_tokens,
+                    );
+                    if seen.insert(key) {
+                        merged_evals.push(rec);
+                    }
+                }
+            }
+        }
+
+        let mut profile_map = load_model_profiles(profiles_path);
+        let db_profile_count = db_profiles.len();
+        for (model_key, aliases, scores, prefer_no_think, notes, source, _updated_at_ms) in
+            db_profiles
+        {
+            profile_map.insert(
+                model_key,
+                ModelProfileEntry {
+                    aliases,
+                    scores,
+                    prefer_no_think,
+                    notes,
+                    source,
+                    updated_at: String::new(),
+                },
+            );
+        }
+
+        let total_records = merged_evals.len();
+        let summaries = aggregate_coding_evals_with_profiles(&merged_evals, &profile_map);
         let resp = CodingEvalsResponse {
             total_records,
             summaries,
@@ -1452,9 +1592,491 @@ impl DaemonState {
         if let Ok(mut cache) = self.coding_eval_cache.lock() {
             cache.evals_sig = evals_sig;
             cache.profiles_sig = profiles_sig;
+            cache.db_eval_count = db_eval_count;
+            cache.db_profile_count = db_profile_count;
             cache.cached = Some(resp.clone());
         }
         resp
+    }
+
+    pub fn record_coding_eval(&self, rec: &CodingEvalRecord) {
+        {
+            let guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.insert_coding_eval(rec);
+        }
+        self.invalidate_coding_eval_cache();
+    }
+
+    pub fn list_workspace_policies(&self) -> Vec<WorkspacePolicy> {
+        let rows = {
+            let guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.list_orch_policies().unwrap_or_default()
+        };
+        rows.into_iter()
+            .map(
+                |(scope_key, mode, silent, routing_scope, stop_gate, gate_cmd, updated_at_ms)| {
+                    WorkspacePolicy {
+                        scope_key,
+                        mode: OrchestratorMode::parse(&mode).unwrap_or_default(),
+                        silent,
+                        routing_scope: RoutingScope::parse(&routing_scope).unwrap_or_default(),
+                        stop_gate,
+                        gate_cmd,
+                        updated_at_ms,
+                    }
+                },
+            )
+            .collect()
+    }
+
+    pub fn canonical_policy_scope(raw: Option<&str>) -> String {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "global".to_string();
+        };
+        if s.eq_ignore_ascii_case("global") {
+            return "global".to_string();
+        }
+        let path = PathBuf::from(s);
+        if let Ok(canon) = fs::canonicalize(&path) {
+            for anc in canon.ancestors() {
+                if anc.join(".git").exists() {
+                    return anc.to_string_lossy().to_string();
+                }
+            }
+            return canon.to_string_lossy().to_string();
+        }
+        s.to_string()
+    }
+
+    pub fn get_workspace_policy(&self, workspace: Option<&str>) -> WorkspacePolicy {
+        let scope_key = Self::canonical_policy_scope(workspace);
+        let all = self.list_workspace_policies();
+        if let Some(exact) = all.iter().find(|p| p.scope_key == scope_key) {
+            return exact.clone();
+        }
+        if scope_key != "global"
+            && let Some(global) = all
+                .iter()
+                .find(|p| p.scope_key == "global" && p.mode != OrchestratorMode::Off)
+        {
+            let mut merged = global.clone();
+            merged.scope_key = scope_key;
+            return merged;
+        }
+        WorkspacePolicy {
+            scope_key,
+            ..Default::default()
+        }
+    }
+
+    pub fn update_workspace_policy(&self, req: &OrchestratorModeUpdateRequest) -> WorkspacePolicy {
+        let scope_key = Self::canonical_policy_scope(req.workspace.as_deref());
+        let mut cur = self.get_workspace_policy(Some(&scope_key));
+        cur.scope_key = scope_key.clone();
+        if let Some(m) = req.mode {
+            cur.mode = m;
+            if m == OrchestratorMode::Off {
+                cur.silent = false;
+                cur.stop_gate = false;
+            }
+        }
+        if let Some(s) = req.silent {
+            cur.silent = s;
+        }
+        if let Some(rs) = req.routing_scope {
+            cur.routing_scope = rs;
+        }
+        if let Some(g) = req.stop_gate {
+            cur.stop_gate = g;
+        }
+        if let Some(ref cmd) = req.gate_cmd {
+            cur.gate_cmd = cmd.trim().to_string();
+        }
+        cur.updated_at_ms = now_epoch_ms();
+        {
+            let guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.upsert_orch_policy(
+                &cur.scope_key,
+                cur.mode.as_str(),
+                cur.silent,
+                cur.routing_scope.as_str(),
+                cur.stop_gate,
+                &cur.gate_cmd,
+                cur.updated_at_ms,
+            );
+        }
+        cur
+    }
+
+    pub fn list_orch_profiles(&self) -> Vec<ModelCapabilityPrior> {
+        let rows = {
+            let guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.list_orch_profiles().unwrap_or_default()
+        };
+        rows.into_iter()
+            .map(
+                |(model_key, aliases, scores, prefer_no_think, notes, source, updated_at_ms)| {
+                    ModelCapabilityPrior {
+                        model_key,
+                        aliases,
+                        scores,
+                        prefer_no_think,
+                        notes,
+                        source,
+                        updated_at_ms,
+                    }
+                },
+            )
+            .collect()
+    }
+
+    pub fn upsert_orch_profile(&self, req: &ProfileSetRequest) -> ModelCapabilityPrior {
+        let existing = self
+            .list_orch_profiles()
+            .into_iter()
+            .find(|p| p.model_key.eq_ignore_ascii_case(req.model_key.trim()));
+        let mut prior = existing.unwrap_or_else(|| ModelCapabilityPrior {
+            model_key: req.model_key.trim().to_string(),
+            ..Default::default()
+        });
+        if !req.aliases.is_empty() {
+            prior.aliases = req.aliases.clone();
+        }
+        for (k, v) in &req.scores {
+            prior.scores.insert(k.to_ascii_lowercase(), v.clamp(0.0, 1.0));
+        }
+        if let Some(nt) = req.prefer_no_think {
+            prior.prefer_no_think = nt;
+        }
+        if let Some(ref n) = req.notes {
+            prior.notes = n.clone();
+        }
+        if let Some(ref s) = req.source {
+            prior.source = s.clone();
+        }
+        prior.updated_at_ms = now_epoch_ms();
+        {
+            let guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = guard.upsert_orch_profile(
+                &prior.model_key,
+                &prior.aliases,
+                &prior.scores,
+                prior.prefer_no_think,
+                &prior.notes,
+                &prior.source,
+                prior.updated_at_ms,
+            );
+        }
+        self.invalidate_coding_eval_cache();
+        prior
+    }
+
+    pub fn delete_orch_profile(&self, model_key: &str) -> bool {
+        let deleted = {
+            let guard = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.delete_orch_profile(model_key.trim()).unwrap_or(false)
+        };
+        if deleted {
+            self.invalidate_coding_eval_cache();
+        }
+        deleted
+    }
+
+    pub fn note_parent_conversation(&self, conv_id: &str, now_ms: i64) {
+        let trimmed = conv_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.known_parent_convs.lock() {
+            if map.len() > 512 {
+                map.retain(|_, ts| now_ms.saturating_sub(*ts) < 7_200_000);
+            }
+            map.insert(trimmed.to_string(), now_ms);
+        }
+    }
+
+    pub fn register_pending_subagent_launch(&self, launch: PendingSubagentLaunch) {
+        if let Ok(mut list) = self.pending_subagent_launches.lock() {
+            let now = launch.started_at_ms;
+            list.retain(|item| now.saturating_sub(item.started_at_ms) < 60_000);
+            if list.len() > 128 {
+                let excess = list.len() - 128;
+                list.drain(..excess);
+            }
+            list.push(launch);
+        }
+    }
+
+    pub fn cancel_pending_subagent_launch(&self, tool_id: &str) -> Option<PendingSubagentLaunch> {
+        let mut list = self.pending_subagent_launches.lock().ok()?;
+        let pos = list.iter().position(|item| item.tool_id == tool_id)?;
+        Some(list.remove(pos))
+    }
+
+    pub fn lookup_subagent_conversation(&self, conv_id: &str) -> Option<ActiveSubagentConv> {
+        self.subagent_convs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(conv_id).cloned())
+    }
+
+    pub fn touch_subagent_conversation(
+        &self,
+        conv_id: &str,
+        now_ms: i64,
+    ) -> Option<ActiveSubagentConv> {
+        let mut convs = self.subagent_convs.lock().ok()?;
+        let entry = convs.get_mut(conv_id)?;
+        entry.last_activity_ms = now_ms;
+        Some(entry.clone())
+    }
+
+    /// Pairs a newly arriving Antigravity background `conversationId` with the best matching
+    /// pending `invoke_subagent`/`swarm`/`run_workflow` launch in the same workspace.
+    /// Never steals an already-known parent conversation ID.
+    pub fn try_bind_subagent_conversation(
+        &self,
+        conv_id: &str,
+        workspace: Option<&str>,
+        last_user_input: Option<&str>,
+        model_name: Option<&str>,
+        now_ms: i64,
+    ) -> Option<ActiveSubagentConv> {
+        let cid = conv_id.trim();
+        if cid.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.touch_subagent_conversation(cid, now_ms) {
+            return Some(existing);
+        }
+        if self
+            .known_parent_convs
+            .lock()
+            .ok()
+            .is_some_and(|m| m.contains_key(cid))
+        {
+            return None;
+        }
+
+        let norm_input = last_user_input
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+            .unwrap_or_default();
+        let norm_model = model_name
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let norm_ws = workspace
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let matched = {
+            let mut list = self.pending_subagent_launches.lock().ok()?;
+            list.retain(|item| now_ms.saturating_sub(item.started_at_ms) < 45_000);
+            let mut best_idx: Option<usize> = None;
+            let mut best_score: i32 = -1;
+            for (idx, item) in list.iter().enumerate() {
+                if item.parent_conv_id.as_deref() == Some(cid) {
+                    continue;
+                }
+                let item_ws = item
+                    .workspace
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let ws_exact = match (&norm_ws, &item_ws) {
+                    (Some(a), Some(b)) if a == b => true,
+                    (Some(_), Some(_)) => continue,
+                    _ => false,
+                };
+
+                let mut score = if ws_exact { 20 } else { 10 };
+                let pfx = item
+                    .prompt_prefix
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                if !pfx.is_empty() && !norm_input.is_empty() {
+                    let cmp_len = pfx.len().min(norm_input.len()).min(80);
+                    if cmp_len >= 12
+                        && (norm_input.starts_with(&pfx[..cmp_len])
+                            || pfx.starts_with(&norm_input[..cmp_len]))
+                    {
+                        score += 100;
+                    }
+                }
+                if !norm_model.is_empty() {
+                    let item_m = item.model.to_ascii_lowercase();
+                    if item_m == norm_model
+                        || item_m.contains(&norm_model)
+                        || norm_model.contains(&item_m)
+                    {
+                        score += 40;
+                    }
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_idx = Some(idx);
+                }
+            }
+            best_idx.map(|idx| list.remove(idx))
+        }?;
+
+        let upgraded_model = if matched.model.eq_ignore_ascii_case("Antigravity Subagent") {
+            model_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(matched.model)
+        } else {
+            matched.model
+        };
+        let active = ActiveSubagentConv {
+            request_id: matched.request_id,
+            parent_orch: matched.parent_orch,
+            workspace: matched.workspace,
+            node: matched.node,
+            model: upgraded_model,
+            role: matched.role,
+            started_at_ms: matched.started_at_ms,
+            last_activity_ms: now_ms,
+        };
+        if let Ok(mut convs) = self.subagent_convs.lock() {
+            if convs.len() > 256 {
+                convs.retain(|_, v| now_ms.saturating_sub(v.last_activity_ms) < 600_000);
+            }
+            convs.insert(cid.to_string(), active.clone());
+        }
+        Some(active)
+    }
+
+    pub fn complete_subagent_conversation(&self, conv_id: &str) -> Option<ActiveSubagentConv> {
+        self.subagent_convs
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(conv_id))
+    }
+
+    pub fn register_external_subagent(&self, key: String, entry: ExternalSubagentEntry) {
+        if let Ok(mut map) = self.external_subagents.lock() {
+            if map.len() > 256 {
+                let now = entry.last_activity_ms;
+                map.retain(|_, v| now.saturating_sub(v.last_activity_ms) < 600_000);
+            }
+            map.insert(key, entry);
+        }
+    }
+
+    pub fn touch_external_subagent(
+        &self,
+        key: &str,
+        now_ms: i64,
+    ) -> Option<ExternalSubagentEntry> {
+        let mut map = self.external_subagents.lock().ok()?;
+        let entry = map.get_mut(key)?;
+        entry.last_activity_ms = now_ms;
+        Some(entry.clone())
+    }
+
+    pub fn complete_external_subagent(&self, key: &str) -> Option<ExternalSubagentEntry> {
+        self.external_subagents
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(key))
+    }
+
+    /// Watchdog that cleanly closes stale background subagent Pods/Petals (e.g. if a CLI
+    /// crashed before firing `Stop` / `SubagentStop`) after `max_idle_ms` of inactivity.
+    pub fn expire_stale_subagents(&self, now_ms: i64, max_idle_ms: i64) -> usize {
+        let mut expired_events: Vec<SwarmEvent> = Vec::new();
+
+        if let Ok(mut list) = self.pending_subagent_launches.lock() {
+            list.retain(|item| now_ms.saturating_sub(item.started_at_ms) < 60_000);
+        }
+        if let Ok(mut parents) = self.known_parent_convs.lock() {
+            parents.retain(|_, ts| now_ms.saturating_sub(*ts) < 7_200_000);
+        }
+
+        if let Ok(mut convs) = self.subagent_convs.lock() {
+            let stale_keys: Vec<String> = convs
+                .iter()
+                .filter(|(_, v)| now_ms.saturating_sub(v.last_activity_ms) >= max_idle_ms)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale_keys {
+                if let Some(sub) = convs.remove(&k) {
+                    expired_events.push(SwarmEvent::Complete {
+                        ts_ms: now_ms,
+                        request_id: sub.request_id,
+                        correlation_id: None,
+                        node: sub.node,
+                        model: sub.model,
+                        ok: true,
+                        status_code: 200,
+                        latency_ms: (now_ms - sub.started_at_ms).max(0) as f64,
+                        ttft_ms: None,
+                        decode_tps: 0.0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        error: None,
+                        trace_id: Some(k),
+                    });
+                }
+            }
+        }
+
+        if let Ok(mut ext) = self.external_subagents.lock() {
+            let stale_keys: Vec<String> = ext
+                .iter()
+                .filter(|(_, v)| now_ms.saturating_sub(v.last_activity_ms) >= max_idle_ms)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale_keys {
+                if let Some(sub) = ext.remove(&k) {
+                    expired_events.push(SwarmEvent::Complete {
+                        ts_ms: now_ms,
+                        request_id: sub.request_id,
+                        correlation_id: None,
+                        node: sub.node,
+                        model: sub.model,
+                        ok: true,
+                        status_code: 200,
+                        latency_ms: (now_ms - sub.started_at_ms).max(0) as f64,
+                        ttft_ms: None,
+                        decode_tps: 0.0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        error: None,
+                        trace_id: None,
+                    });
+                }
+            }
+        }
+
+        let count = expired_events.len();
+        for ev in expired_events {
+            self.record_swarm_event(ev);
+        }
+        count
     }
 
     pub fn invalidate_coding_eval_cache(&self) {
@@ -1905,6 +2527,10 @@ pub async fn spawn_sampler_task(
                                 warn!(error = %err, "failed to prune LLM trace spans");
                             }
                         }
+                    }
+
+                    if tick_count.is_multiple_of(15) {
+                        let _ = state.expire_stale_subagents(now_epoch_ms(), 300_000);
                     }
 
                     let _ = state.events_tx.send(StreamEvent::Snapshot {

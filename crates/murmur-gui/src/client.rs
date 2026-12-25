@@ -10,11 +10,13 @@ use murmur_core::{
     AutoConfigureRequest, AutoConfigureResponse, BackendKind, BenchmarkRecord,
     BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse, CodingEvalSummary,
     CodingEvalsResponse, DashboardSnapshot, GoogleCloudStatusResponse, GoogleLoginResponse,
-    HistoryBucket, HistoryResponse, LlmSpanSummary, LocalEngineStatus, ModelActionRequest,
-    ModelActionResponse, OnboardingStatusResponse, ProviderTestRequest, ProviderTestResponse,
-    ProvidersResponse, RemoteNode, RemoteNodeStatus, SecretSaveRequest, StreamEvent, SwarmEvent,
+    HarnessConnectRequest, HarnessConnectResponse, HarnessStatus, HistoryBucket, HistoryResponse,
+    LlmSpanSummary, LocalEngineStatus, ModelActionRequest, ModelActionResponse,
+    OnboardingStatusResponse, OrchestratorModeResponse, OrchestratorModeUpdateRequest,
+    ProviderTestRequest, ProviderTestResponse, ProvidersResponse, RemoteNode, RemoteNodeStatus,
+    SecretSaveRequest, StreamEvent, SubscriptionBridgeStatus, SwarmEvent,
     SwarmOrchestratorState, SwarmRunSummary, SwarmSnapshotResponse, TraceAnalyticsResponse,
-    TraceDetailResponse, TraceFilter, TracePruneResponse, TracesListResponse,
+    TraceDetailResponse, TraceFilter, TracePruneResponse, TracesListResponse, WorkspacePolicy,
 };
 use rust_glass::Waker;
 use tokio::sync::mpsc;
@@ -110,6 +112,14 @@ pub struct LiveDataState {
     /// Official Google Cloud CLI ADC + AI Studio + Colab Companion status from `/api/v1/google/status`.
     pub google_status: Option<GoogleCloudStatusResponse>,
     pub google_login_msg: Option<String>,
+    /// Live 5-harness detection status from `/api/v1/harnesses`.
+    pub harnesses: Vec<HarnessStatus>,
+    /// Official subscription CLI bridges from `/api/v1/subscriptions`.
+    pub subscriptions: Vec<SubscriptionBridgeStatus>,
+    /// Active orchestrator workspace policies from `/api/v1/orchestrator/mode`.
+    pub orch_policies: Vec<WorkspacePolicy>,
+    /// Latest message returned by `POST /api/v1/harnesses/connect`.
+    pub harness_connect_msg: Option<String>,
 }
 
 impl Default for LiveDataState {
@@ -158,6 +168,10 @@ impl Default for LiveDataState {
             auto_config_busy: false,
             google_status: None,
             google_login_msg: None,
+            harnesses: Vec::new(),
+            subscriptions: Vec::new(),
+            orch_policies: Vec::new(),
+            harness_connect_msg: None,
         }
     }
 }
@@ -223,6 +237,11 @@ pub enum ClientCommand {
     },
     FetchGoogleStatus,
     TriggerGoogleLogin,
+    FetchHarnesses,
+    ConnectHarness(HarnessConnectRequest),
+    FetchSubscriptions,
+    FetchOrchPolicies,
+    UpdateOrchMode(OrchestratorModeUpdateRequest),
     RefreshNow,
     Shutdown,
 }
@@ -508,6 +527,15 @@ async fn fetch_initial_data(
         if fetch_providers_and_onboarding_inner(http, base_url, state).await {
             changed = true;
         }
+        if fetch_harnesses_inner(http, base_url, state).await {
+            changed = true;
+        }
+        if fetch_subscriptions_inner(http, base_url, state).await {
+            changed = true;
+        }
+        if fetch_orch_policies_inner(http, base_url, state).await {
+            changed = true;
+        }
         // Auto-load detail for the newest trace if none is loaded yet.
         let first_tid = state.lock().ok().and_then(|g| {
             if g.selected_trace_detail.is_some() {
@@ -779,6 +807,138 @@ async fn trigger_google_login_task(
     };
     if let Ok(mut g) = state.lock() {
         g.google_login_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
+}
+
+#[derive(serde::Deserialize)]
+struct HarnessesListWrapper {
+    #[serde(default)]
+    harnesses: Vec<HarnessStatus>,
+}
+
+#[derive(serde::Deserialize)]
+struct SubscriptionsListWrapper {
+    #[serde(default)]
+    subscriptions: Vec<SubscriptionBridgeStatus>,
+}
+
+async fn fetch_harnesses_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    if let Ok(resp) = http.get(format!("{base_url}/api/v1/harnesses")).send().await
+        && resp.status().is_success()
+        && let Ok(wrap) = resp.json::<HarnessesListWrapper>().await
+        && let Ok(mut g) = state.lock()
+        && g.harnesses != wrap.harnesses
+    {
+        g.harnesses = wrap.harnesses;
+        return true;
+    }
+    false
+}
+
+async fn connect_harness_task(
+    http: reqwest::Client,
+    base_url: String,
+    req: HarnessConnectRequest,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let msg = match http
+        .post(format!("{base_url}/api/v1/harnesses/connect"))
+        .json(&req)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<HarnessConnectResponse>().await {
+                Ok(r) => r.message,
+                Err(_) => format!("Connected {}", req.harness.display_name()),
+            }
+        }
+        Ok(resp) => format!("Harness connect HTTP {}", resp.status().as_u16()),
+        Err(_) => "Daemon offline while connecting harness".to_string(),
+    };
+    let _ = fetch_harnesses_inner(&http, &base_url, &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.harness_connect_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
+}
+
+async fn fetch_subscriptions_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    if let Ok(resp) = http.get(format!("{base_url}/api/v1/subscriptions")).send().await
+        && resp.status().is_success()
+        && let Ok(wrap) = resp.json::<SubscriptionsListWrapper>().await
+        && let Ok(mut g) = state.lock()
+        && g.subscriptions != wrap.subscriptions
+    {
+        g.subscriptions = wrap.subscriptions;
+        return true;
+    }
+    false
+}
+
+async fn fetch_orch_policies_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    if let Ok(resp) = http
+        .get(format!("{base_url}/api/v1/orchestrator/mode"))
+        .send()
+        .await
+        && resp.status().is_success()
+        && let Ok(res) = resp.json::<OrchestratorModeResponse>().await
+        && let Ok(mut g) = state.lock()
+        && g.orch_policies != res.all_policies
+    {
+        g.orch_policies = res.all_policies;
+        return true;
+    }
+    false
+}
+
+async fn update_orch_mode_task(
+    http: reqwest::Client,
+    base_url: String,
+    req: OrchestratorModeUpdateRequest,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let toast = match http
+        .post(format!("{base_url}/api/v1/orchestrator/mode"))
+        .json(&req)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<OrchestratorModeResponse>().await {
+                Ok(res) => {
+                    let label = res.policy.mode.as_str().to_ascii_uppercase();
+                    if let Ok(mut g) = state.lock() {
+                        g.orch_policies = res.all_policies;
+                    }
+                    Some(format!("Orchestrator mode set to {label}"))
+                }
+                Err(_) => Some("Orchestrator mode updated".to_string()),
+            }
+        }
+        Ok(resp) => Some(format!("Mode update HTTP {}", resp.status().as_u16())),
+        Err(_) => Some("Daemon offline while updating orchestrator mode".to_string()),
+    };
+    if let Some(msg) = toast
+        && let Ok(mut g) = state.lock()
+    {
         g.status_toast = Some(msg);
     }
     wake_ui(&waker);
@@ -2417,6 +2577,57 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
+                                Some(ClientCommand::FetchHarnesses) => {
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_harnesses_inner(&h, &b, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::ConnectHarness(req)) => {
+                                    tokio::spawn(connect_harness_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        req,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
+                                Some(ClientCommand::FetchSubscriptions) => {
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_subscriptions_inner(&h, &b, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::FetchOrchPolicies) => {
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_orch_policies_inner(&h, &b, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::UpdateOrchMode(req)) => {
+                                    tokio::spawn(update_orch_mode_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        req,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
                                 Some(ClientCommand::RefreshNow) => {
                                     fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
                                     peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
@@ -2535,7 +2746,12 @@ async fn worker_loop(
                     | Some(ClientCommand::CompleteOnboarding)
                     | Some(ClientCommand::AutoConfigure { .. })
                     | Some(ClientCommand::FetchGoogleStatus)
-                    | Some(ClientCommand::TriggerGoogleLogin) => {}
+                    | Some(ClientCommand::TriggerGoogleLogin)
+                    | Some(ClientCommand::FetchHarnesses)
+                    | Some(ClientCommand::ConnectHarness(_))
+                    | Some(ClientCommand::FetchSubscriptions)
+                    | Some(ClientCommand::FetchOrchPolicies)
+                    | Some(ClientCommand::UpdateOrchMode(_)) => {}
                 }
             }
         }

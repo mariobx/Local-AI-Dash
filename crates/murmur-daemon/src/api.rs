@@ -16,13 +16,16 @@ use bytes::Bytes;
 use murmur_core::{
     AppConfig, AutoConfigureRequest, BackendKind, BenchmarkRecord, BenchmarkRunRequest,
     BenchmarkRunResponse, BenchmarksResponse, CodingEvalAppendResponse, CodingEvalRecord,
-    CodingEvalsResponse, DashboardSnapshot, HistoryResponse, HistoryWindow, LocalEngineStatus,
-    ModelActionRequest, ModelActionResponse, ModelRegistry, ModelType, OnboardingStatusResponse,
+    CodingEvalsResponse, DashboardSnapshot, HarnessConnectRequest, HistoryResponse, HistoryWindow,
+    LocalEngineStatus, ModelActionRequest, ModelActionResponse, ModelRegistry, ModelType,
+    OnboardingStatusResponse, OrchestrateBatchRequest, OrchestrateFileRequest,
+    OrchestratorModeResponse, OrchestratorModeUpdateRequest, ProfileSetRequest,
     ProviderTestRequest, ProviderTestResponse, ProvidersResponse, RemoteNode, RemoteProtocol,
-    RouteDecision, SecretActionResponse, SecretSaveRequest, SecretsListResponse, StreamEvent,
-    SwarmEvent, SwarmEventIngestRequest, SwarmEventIngestResponse, SwarmSnapshotResponse,
-    TraceFilter, TracePruneResponse, append_coding_eval, delete_secret_env_var,
-    evaluate_provider_statuses, list_secret_env_keys, save_secret_env_var, scan_folder_readiness,
+    RouteDecision, RoutingScope, SecretActionResponse, SecretSaveRequest, SecretsListResponse,
+    StreamEvent, SwarmEvent, SwarmEventIngestRequest, SwarmEventIngestResponse,
+    SwarmSnapshotResponse, TaskKind, TraceFilter, TracePruneResponse, append_coding_eval,
+    delete_secret_env_var, evaluate_provider_statuses, list_secret_env_keys, save_secret_env_var,
+    scan_folder_readiness,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -80,6 +83,24 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/onboarding/auto-configure", post(auto_configure_handler))
         .route("/api/v1/google/status", get(google_status_handler))
         .route("/api/v1/google/login", post(google_login_handler))
+        .route(
+            "/api/v1/orchestrator/mode",
+            get(get_orchestrator_mode_handler).post(update_orchestrator_mode_handler),
+        )
+        .route("/api/v1/orchestrator/route", get(route_orchestrator_handler))
+        .route("/api/v1/orchestrator/run", post(run_orchestrate_file_handler))
+        .route("/api/v1/orchestrator/batch", post(run_orchestrate_batch_handler))
+        .route(
+            "/api/v1/orchestrator/profiles",
+            get(list_orch_profiles_handler).post(upsert_orch_profile_handler),
+        )
+        .route(
+            "/api/v1/orchestrator/profiles/{model_key}",
+            delete(delete_orch_profile_handler),
+        )
+        .route("/api/v1/harnesses", get(list_harnesses_handler))
+        .route("/api/v1/harnesses/connect", post(connect_harness_handler))
+        .route("/api/v1/subscriptions", get(list_subscriptions_handler))
         .route("/api/v1/stream", get(stream_ws_handler))
 }
 
@@ -716,7 +737,7 @@ async fn append_coding_eval_handler(
         )
             .into_response();
     }
-    state.invalidate_coding_eval_cache();
+    state.record_coding_eval(&record);
     let refreshed = state.coding_evals_response();
     (
         StatusCode::OK,
@@ -1629,4 +1650,165 @@ async fn prune_traces_handler(
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchModeQuery {
+    workspace: Option<String>,
+}
+
+async fn get_orchestrator_mode_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<OrchModeQuery>,
+) -> Response {
+    let policy = state.get_workspace_policy(query.workspace.as_deref());
+    let all_policies = state.list_workspace_policies();
+    Json(OrchestratorModeResponse {
+        policy,
+        all_policies,
+    })
+    .into_response()
+}
+
+async fn update_orchestrator_mode_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(req): Json<OrchestratorModeUpdateRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let policy = state.update_workspace_policy(&req);
+    let all_policies = state.list_workspace_policies();
+    Json(OrchestratorModeResponse {
+        policy,
+        all_policies,
+    })
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct OrchRouteQuery {
+    #[serde(alias = "task")]
+    task_type: Option<String>,
+    scope: Option<String>,
+    node: Option<String>,
+    model: Option<String>,
+}
+
+async fn route_orchestrator_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<OrchRouteQuery>,
+) -> Response {
+    let task_type = query
+        .task_type
+        .as_deref()
+        .and_then(TaskKind::parse)
+        .unwrap_or(TaskKind::Code);
+    let scope = query
+        .scope
+        .as_deref()
+        .and_then(RoutingScope::parse)
+        .unwrap_or(RoutingScope::LocalOnly);
+    let resp = crate::orchestrator::worker::recommend_for_state(
+        &state,
+        task_type,
+        scope,
+        query.node.as_deref(),
+        query.model.as_deref(),
+    )
+    .await;
+    Json(resp).into_response()
+}
+
+async fn run_orchestrate_file_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(req): Json<OrchestrateFileRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let resp = crate::orchestrator::worker::run_orchestrate_file(state, req).await;
+    let status = if resp.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    (status, Json(resp)).into_response()
+}
+
+async fn run_orchestrate_batch_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(req): Json<OrchestrateBatchRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let resp = crate::orchestrator::worker::run_orchestrate_batch(state, req).await;
+    Json(resp).into_response()
+}
+
+async fn list_orch_profiles_handler(State(state): State<Arc<DaemonState>>) -> Response {
+    Json(serde_json::json!({ "profiles": state.list_orch_profiles() })).into_response()
+}
+
+async fn upsert_orch_profile_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(req): Json<ProfileSetRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    if req.model_key.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "model_key is required" })),
+        )
+            .into_response();
+    }
+    let profile = state.upsert_orch_profile(&req);
+    Json(serde_json::json!({ "ok": true, "profile": profile })).into_response()
+}
+
+async fn delete_orch_profile_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Path(model_key): Path<String>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let deleted = state.delete_orch_profile(&model_key);
+    Json(serde_json::json!({ "ok": deleted, "model_key": model_key })).into_response()
+}
+
+async fn list_harnesses_handler(State(state): State<Arc<DaemonState>>) -> Response {
+    let harnesses = crate::harness_connect::detect_harnesses(state.config.port);
+    Json(serde_json::json!({ "harnesses": harnesses })).into_response()
+}
+
+async fn connect_harness_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(req): Json<HarnessConnectRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let resp = crate::harness_connect::connect_harness(&req, state.config.port);
+    Json(resp).into_response()
+}
+
+async fn list_subscriptions_handler() -> Response {
+    let bridges = crate::cli_bridge::probe_subscription_bridges();
+    Json(serde_json::json!({ "subscriptions": bridges })).into_response()
 }

@@ -1,0 +1,1685 @@
+use super::*;
+
+    fn sample_dispatch(
+        req_id: &str,
+        node: &str,
+        model: &str,
+        parent: Option<&str>,
+        agent: Option<&str>,
+    ) -> SwarmEvent {
+        SwarmEvent::Dispatch {
+            ts_ms: 1_700_000_000_000,
+            request_id: req_id.to_string(),
+            correlation_id: None,
+            parent_request_id: parent.map(str::to_string),
+            orchestrator: "Antigravity".to_string(),
+            agent_name: agent.map(str::to_string),
+            node: node.to_string(),
+            backend: BackendKind::Unsloth,
+            model: model.to_string(),
+            asked_model: format!("{node}/{model}"),
+            task_type: Some("code".to_string()),
+            route_reason: Some("test route".to_string()),
+            attempt: Some(1),
+            prompt_preview: format!("Prompt for {req_id}"),
+            system_preview: Some("System instructions".to_string()),
+            stream: true,
+            trace_id: Some(format!("trace-{req_id}")),
+            span_id: None,
+        }
+    }
+
+    #[test]
+    fn ingests_full_swarm_event_lifecycle_ok_and_error() {
+        let mut state = SwarmCanvasState::default();
+
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 100,
+                orchestrator: "Claude Code".to_string(),
+                goal: Some("Verify telemetry".to_string()),
+                status: "active".to_string(),
+                active_task: Some("swarm.rs".to_string()),
+                detail: None,
+                session_id: Some("sess-1".to_string()),
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.orchestrator.name, "Claude Code");
+
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("r1", "local", "ModelA", None, None), None);
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert_eq!(state.live_graph.runs["r1"].phase, SwarmPhase::Prompting);
+
+        state.live_graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: 140,
+                request_id: "r1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelA".to_string(),
+                token_kind: SwarmTokenKind::Thinking,
+                text: "analyzing edges...".to_string(),
+                decode_tps: 64.0,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r1"].phase, SwarmPhase::Thinking);
+
+        state.live_graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: 190,
+                request_id: "r1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelA".to_string(),
+                token_kind: SwarmTokenKind::Output,
+                text: "fn ok() {}".to_string(),
+                decode_tps: 112.5,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r1"].phase, SwarmPhase::Streaming);
+
+        state.live_graph.ingest_event(
+            &SwarmEvent::Complete {
+                ts_ms: 400,
+                request_id: "r1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelA".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 300.0,
+                ttft_ms: Some(40.0),
+                decode_tps: 112.5,
+                prompt_tokens: 120,
+                completion_tokens: 45,
+                reasoning_tokens: 20,
+                error: None,
+                trace_id: Some("trace-r1".to_string()),
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r1"].phase, SwarmPhase::Done);
+
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("r2", "NYX", "ModelB", None, None), None);
+        state.live_graph.ingest_event(
+            &SwarmEvent::Complete {
+                ts_ms: 500,
+                request_id: "r2".to_string(),
+                correlation_id: None,
+                node: "NYX".to_string(),
+                model: "ModelB".to_string(),
+                ok: false,
+                status_code: 503,
+                latency_ms: 80.0,
+                ttft_ms: None,
+                decode_tps: 0.0,
+                prompt_tokens: 50,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                error: Some("backend overloaded".to_string()),
+                trace_id: None,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r2"].phase, SwarmPhase::Error);
+        let agg = state.live_graph.aggregate_metrics();
+        assert_eq!(agg.error_count, 1);
+        assert_eq!(agg.completed_count, 1);
+    }
+
+    #[test]
+    fn brand_inference_and_collision_free_distinct_colors_across_seven_endpoints() {
+        let mut graph = SwarmGraph::default();
+        let specs = [
+            ("local", "Coder-32B", BackendKind::Unsloth, EndpointBrand::LocalGpu),
+            ("NYX", "Reasoner-70B", BackendKind::Strata, EndpointBrand::LocalGpu),
+            ("colab", "Draft-14B", BackendKind::Remote, EndpointBrand::CloudTunnel),
+            ("kimi", "kimi-k2.5", BackendKind::Remote, EndpointBrand::Kimi),
+            ("claude", "claude-sonnet-4", BackendKind::Remote, EndpointBrand::Anthropic),
+            ("gemini", "gemini-2.5-pro", BackendKind::Remote, EndpointBrand::Gemini),
+            ("copilot", "gpt-4o", BackendKind::Remote, EndpointBrand::Copilot),
+        ];
+
+        let mut assigned_hexes: HashSet<u32> = HashSet::new();
+        for (idx, &(node, model, backend, expected_brand)) in specs.iter().enumerate() {
+            let inferred = infer_endpoint_brand(node, model, backend, None, None);
+            assert_eq!(inferred, expected_brand, "brand mismatch for {node}/{model}");
+
+            let mut ev = sample_dispatch(&format!("b-{idx}"), node, model, None, None);
+            if let SwarmEvent::Dispatch {
+                backend: ref mut b, ..
+            } = ev
+            {
+                *b = backend;
+            }
+            graph.ingest_event(&ev, None);
+            let pod = &graph.pods[&pod_key_for_core("antigravity", node, model)];
+            assert_eq!(pod.brand, expected_brand);
+            assert!(
+                assigned_hexes.insert(pod.color.to_hex()),
+                "collision detected: {node} reused color #{:06X}",
+                pod.color.to_hex()
+            );
+        }
+        assert_eq!(assigned_hexes.len(), specs.len());
+    }
+
+    #[test]
+    fn replay_schedule_compresses_idle_gaps_and_isolates_replay_from_live() {
+        let base = 1_700_000_000_000_i64;
+        let spans = vec![
+            LlmSpanSummary {
+                span_id: "s1".to_string(),
+                trace_id: "t1".to_string(),
+                started_at_ms: base,
+                ended_at_ms: base + 2000,
+                latency_ms: 2000.0,
+                decode_tps: Some(90.0),
+                node: "local".to_string(),
+                provider: "unsloth".to_string(),
+                model: "Coder-32B".to_string(),
+                status_ok: true,
+                input_preview: "first burst".to_string(),
+                output_preview: "first out".to_string(),
+                ..Default::default()
+            },
+            // 2-hour silent gap (7_200_000 ms) must collapse to 0.5s compressed!
+            LlmSpanSummary {
+                span_id: "s2".to_string(),
+                trace_id: "t2".to_string(),
+                started_at_ms: base + 7_200_000,
+                ended_at_ms: base + 7_202_000,
+                latency_ms: 2000.0,
+                decode_tps: Some(120.0),
+                node: "kimi".to_string(),
+                provider: "remote".to_string(),
+                model: "kimi-k2.5".to_string(),
+                status_ok: true,
+                input_preview: "second burst".to_string(),
+                output_preview: "second out".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let sched = ReplaySchedule::build(&spans);
+        assert_eq!(sched.items.len(), 2);
+        let gap_comp = sched.items[1].comp_start_s - sched.items[0].comp_end_s;
+        assert!(
+            (0.40..=0.65).contains(&gap_comp),
+            "expected ~0.5s compressed gap, got {gap_comp}"
+        );
+        assert!(sched.total_compressed_s < 10.0);
+
+        // Playing replay populates replay_graph while leaving live_graph completely untouched!
+        let mut state = SwarmCanvasState::default();
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("live-only", "NYX", "ModelLive", None, None), None);
+        let live = LiveDataState {
+            swarm_replay_spans: spans,
+            swarm_replay_gen: 1,
+            ..Default::default()
+        };
+        state.enter_replay_mode_for_demo(&live);
+        assert_eq!(state.mode, SwarmMode::Replay);
+        assert!(!state.replay_graph.pods.is_empty());
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert!(state.live_graph.runs.contains_key("live-only"));
+        assert!(!state.live_graph.runs.contains_key("s1"));
+    }
+
+    #[test]
+    fn tool_and_verify_sparks_spawn_hit_test_and_expire_with_hover_pause() {
+        let mut state = SwarmCanvasState::default();
+        state.live_graph.ingest_event(
+            &sample_dispatch("r1", "local", "Coder-32B", None, None),
+            None,
+        );
+        // Tool pulse -> Core spark
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 1000,
+                orchestrator: "Antigravity".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("edit_file swarm.rs".to_string()),
+                detail: Some("Updating sparks".to_string()),
+                session_id: None,
+            },
+            None,
+        );
+        // Verify PASS pulse -> anchored to local Pod
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 1100,
+                orchestrator: "Antigravity".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("cargo test".to_string()),
+                detail: Some("Attempt 1 PASSED on local".to_string()),
+                session_id: None,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.sparks.len(), 2);
+        assert!(
+            state
+                .live_graph
+                .sparks
+                .values()
+                .any(|s| matches!(s.anchor, SparkAnchor::Core(_)) && s.kind == SparkKind::Tool)
+        );
+        assert!(
+            state
+                .live_graph
+                .sparks
+                .values()
+                .any(|s| matches!(s.anchor, SparkAnchor::Pod(_)) && s.kind == SparkKind::VerifyPass)
+        );
+        assert!(
+            !state.live_graph.flint_particles.is_empty(),
+            "spawning command/verify sparks must ignite flint-and-steel ember particles"
+        );
+        assert!(
+            !state.live_graph.flint_flashes.is_empty(),
+            "spawning sparks must create a rim strike flash"
+        );
+
+        for sp in state.live_graph.sparks.values_mut() {
+            sp.spawn_t = 1.0;
+        }
+        state.live_graph.solve_layout_immediate(None);
+
+        // Hit-test spark directly
+        let vp = vec2(640.0, 400.0);
+        let wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+            None,
+            None,
+        );
+        let first_spark = state.live_graph.ordered_sparks()[0].clone();
+        let sp_screen = state.camera.world_to_screen(first_spark.pos, vp);
+        assert_eq!(
+            state.live_graph.hit_test(state.camera, sp_screen, vp, &wires),
+            HitTarget::Spark(first_spark.id.clone())
+        );
+
+        // Hovering pauses 4s spark cooldown; unhovering expires after 4s max
+        state.hovered = HitTarget::Spark(first_spark.id.clone());
+        for _ in 0..100 {
+            state.tick(0.05, None);
+        }
+        assert!(
+            state.live_graph.sparks.contains_key(&first_spark.id),
+            "hovered spark must not expire"
+        );
+        state.hovered = HitTarget::Background;
+        for _ in 0..86 {
+            state.tick(0.05, None);
+        }
+        assert!(
+            !state.live_graph.sparks.contains_key(&first_spark.id),
+            "unhovered spark should expire within 4.0s max"
+        );
+    }
+
+    #[test]
+    fn zero_overlaps_across_pods_petals_sparks_and_mid_wire_pills() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_demo_burst();
+
+        let vp = vec2(640.0, 400.0);
+        state.camera.zoom = 0.85;
+        let wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+            None,
+            None,
+        );
+
+        let core_r = Rect::from_center_size(Vec2::ZERO, CORE_SIZE);
+        let mut solid_rects: Vec<(String, Rect)> = vec![("core".to_string(), core_r)];
+        for pod in state.live_graph.pods.values() {
+            solid_rects.push((format!("pod:{}", pod.id), Rect::from_center_size(pod.pos, POD_SIZE)));
+        }
+        for pt in state.live_graph.petals.values() {
+            solid_rects.push((
+                format!("petal:{}", pt.request_id),
+                Rect::from_center_size(pt.pos, PETAL_SIZE),
+            ));
+        }
+        for sp in state.live_graph.sparks.values() {
+            solid_rects.push((
+                format!("spark:{}", sp.id),
+                Rect::from_center_size(sp.pos, SPARK_SIZE),
+            ));
+        }
+
+        // Zero pairwise intersections among Core, Pods, Petals, and Sparks!
+        for i in 0..solid_rects.len() {
+            for j in (i + 1)..solid_rects.len() {
+                assert!(
+                    !solid_rects[i].1.intersects(&solid_rects[j].1),
+                    "overlap between {} and {}",
+                    solid_rects[i].0,
+                    solid_rects[j].0
+                );
+            }
+        }
+
+        // Every placed mid-wire pill has zero overlap with any node or spark!
+        let screen_solids: Vec<Rect> = solid_rects
+            .iter()
+            .map(|(_, r)| state.camera.world_rect_to_screen(r.center(), r.size(), vp))
+            .collect();
+        for w in &wires {
+            if w.pill_rect.is_positive() {
+                for sr in &screen_solids {
+                    assert!(
+                        !w.pill_rect.intersects(sr),
+                        "wire pill {} intersects node/spark rect",
+                        w.request_id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_tps_particle_speed_strictly_increases_across_all_active_phases() {
+        for phase in [SwarmPhase::Thinking, SwarmPhase::Streaming, SwarmPhase::ToolCalling] {
+            let (_, s20, _, _) = tps_particle_kinematics(phase, 20.0);
+            let (_, s50, _, _) = tps_particle_kinematics(phase, 50.0);
+            let (_, s100, _, _) = tps_particle_kinematics(phase, 100.0);
+            let (_, s180, _, _) = tps_particle_kinematics(phase, 180.0);
+            assert!(s20 < s50 && s50 < s100 && s100 < s180);
+            assert!(s180 <= 4.61 && s20 >= 1.2);
+        }
+    }
+
+    #[test]
+    fn four_concurrent_calls_on_same_endpoint_spawn_one_pod_and_three_petals_even_after_first_finishes() {
+        let mut state = SwarmCanvasState::default();
+        for i in 1..=4 {
+            state.live_graph.ingest_event(
+                &sample_dispatch(
+                    &format!("ornith-{i}"),
+                    "local",
+                    "Ornith-35B",
+                    None,
+                    Some(&format!("thread-{i}")),
+                ),
+                None,
+            );
+        }
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert_eq!(state.live_graph.petals.len(), 3);
+
+        state.live_graph.ingest_event(
+            &SwarmEvent::Complete {
+                ts_ms: 999,
+                request_id: "ornith-1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Ornith-35B".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 400.0,
+                ttft_ms: Some(40.0),
+                decode_tps: 110.0,
+                prompt_tokens: 100,
+                completion_tokens: 60,
+                reasoning_tokens: 0,
+                error: None,
+                trace_id: None,
+            },
+            None,
+        );
+        state.live_graph.ingest_event(
+            &sample_dispatch("ornith-5", "local", "Ornith-35B", None, Some("thread-5")),
+            None,
+        );
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert_eq!(state.live_graph.petals.len(), 4);
+    }
+
+    #[test]
+    fn renders_live_replay_and_all_five_inspectors_without_panic() {
+        let mut ctx = Context::new();
+        let brands = BrandTextureAtlas::load(&mut ctx);
+        let mut state = SwarmCanvasState::default();
+        let live = LiveDataState::default();
+        let area = rect(18.0, 76.0, 1244.0, 712.0);
+        let mat = Material::THICK;
+
+        // Live demo burst across all 5 inspector modes (Core, Wire, Pod, Petal, Spark)
+        state.seed_demo_burst();
+        let first_petal = state.live_graph.ordered_petals()[0].request_id.clone();
+        let first_spark = state.live_graph.ordered_sparks()[0].id.clone();
+        for i in 0..5 {
+            match i {
+                0 => state.select_core(),
+                1 => state.select_first_wire(),
+                2 => state.select_first_pod(),
+                3 => state.selection = Some(SwarmSelection::Petal(first_petal.clone())),
+                _ => state.selection = Some(SwarmSelection::Spark(first_spark.clone())),
+            }
+            ctx.begin_frame(vec2(1280.0, 800.0), 1.0, i as f64 / 30.0, &[]);
+            let act = show_swarm_fullscreen(
+                &mut ctx,
+                area,
+                mat,
+                AccentPreset::ProMonochrome,
+                &brands,
+                &mut state,
+                &live,
+            );
+            ctx.end_frame();
+            assert_eq!(act, SwarmAction::None);
+        }
+
+        // Replay mode with Quick-Timelapse Scrubber
+        state.enter_replay_mode_for_demo(&live);
+        ctx.begin_frame(vec2(1280.0, 800.0), 1.0, 0.5, &[]);
+        let act = show_swarm_fullscreen(
+            &mut ctx,
+            area,
+            mat,
+            AccentPreset::AppleBlue,
+            &brands,
+            &mut state,
+            &live,
+        );
+        ctx.end_frame();
+        assert_eq!(act, SwarmAction::None);
+    }
+
+    #[test]
+    fn true_to_life_nodes_and_secondary_cores_exit_smoothly_and_auto_fit_defaults_on() {
+        let mut state = SwarmCanvasState::default();
+        assert!(state.auto_fit, "auto_fit should default to true");
+
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("flow-1", "local", "ModelF", None, None), None);
+        state.live_graph.ingest_event(
+            &SwarmEvent::Complete {
+                ts_ms: 200,
+                request_id: "flow-1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelF".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 140.0,
+                ttft_ms: Some(30.0),
+                decode_tps: 95.0,
+                prompt_tokens: 20,
+                completion_tokens: 30,
+                reasoning_tokens: 0,
+                error: None,
+                trace_id: None,
+            },
+            None,
+        );
+        let ep_id = pod_key_for_core("antigravity", "local", "ModelF");
+
+        // Advance 1.1s -> inside true-to-life exit fade window (0.45s..1.80s)
+        for _ in 0..22 {
+            state.tick(0.05, None);
+        }
+        assert!(state.live_graph.pods.contains_key(&ep_id));
+        let mid_fade = state.live_graph.pods[&ep_id].fade_t;
+        assert!(
+            mid_fade > 0.25 && mid_fade < 0.75,
+            "expected smooth mid-exit fade, got {mid_fade}"
+        );
+
+        // Hover pauses exit and restores full opacity
+        state.hovered = HitTarget::Pod(ep_id.clone());
+        for _ in 0..30 {
+            state.tick(0.05, None);
+        }
+        assert!(state.live_graph.pods.contains_key(&ep_id));
+        assert!((state.live_graph.pods[&ep_id].fade_t - 1.0).abs() < 1e-3);
+
+        // Unhover -> finishes remaining ~0.7s and exits cleanly
+        state.hovered = HitTarget::Background;
+        for _ in 0..20 {
+            state.tick(0.05, None);
+        }
+        assert!(!state.live_graph.pods.contains_key(&ep_id));
+
+        // Secondary idle Project Core fades out smoothly over 4.0s while keeping primary Core alive
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 1000,
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("Working".to_string()),
+                detail: None,
+                session_id: Some("s1".to_string()),
+            },
+            None,
+        );
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 1050,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: None,
+                status: "idle".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("s2".to_string()),
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.orchestrators.len(), 2);
+        // Advance 3.3s -> FuzzerLLM Core should be fading smoothly
+        for _ in 0..66 {
+            state.tick(0.05, None);
+        }
+        let fuzz_key = SwarmGraph::normalize_orch_key("Antigravity · FuzzerLLM");
+        let fuzz_fade = state
+            .live_graph
+            .core_fade
+            .get(&fuzz_key)
+            .copied()
+            .unwrap_or(1.0);
+        assert!(
+            fuzz_fade < 0.7,
+            "expected idle secondary Core to fade smoothly, got {fuzz_fade}"
+        );
+        // Advance another 1.0s -> FuzzerLLM Core exits cleanly, primary Core stays!
+        for _ in 0..20 {
+            state.tick(0.05, None);
+        }
+        assert_eq!(state.live_graph.orchestrators.len(), 1);
+        assert!(
+            state
+                .live_graph
+                .orchestrators
+                .contains_key(&SwarmGraph::normalize_orch_key(
+                    "Antigravity · Local-AI-Dash"
+                ))
+        );
+    }
+
+    #[test]
+    fn short_agent_badge_extracts_meaningful_tail_from_delimited_names() {
+        assert_eq!(short_agent_badge("local-coder:code:app.py", 14), "app.py");
+        assert_eq!(
+            short_agent_badge("local-coder:fix:src/cli/monitor_cmd.py", 14),
+            "monitor_cmd.py"
+        );
+        assert_eq!(short_agent_badge("lead-coder", 14), "lead-coder");
+        let long = short_agent_badge("local-coder:code:test_crash_clusterer.py", 14);
+        assert!(long.starts_with("test_crash_c"), "got {long}");
+    }
+
+    #[test]
+    fn tps_sparkline_samples_fleet_and_pods_and_bounds_history() {
+        let mut state = SwarmCanvasState::default();
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("sp-1", "colab", "Qwen3.8-27B", None, None), None);
+        state.live_graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: 150,
+                request_id: "sp-1".to_string(),
+                correlation_id: None,
+                node: "colab".to_string(),
+                model: "Qwen3.8-27B".to_string(),
+                token_kind: SwarmTokenKind::Output,
+                text: "def fast(): pass".to_string(),
+                decode_tps: 128.0,
+            },
+            None,
+        );
+
+        // Tick across >20s (50 steps of 0.5s) -> history must populate and remain capped at TPS_SPARKLINE_CAP.
+        for _ in 0..50 {
+            state.tick(0.5, None);
+        }
+        let ep_id = pod_key_for_core("antigravity", "colab", "Qwen3.8-27B");
+        let pod_hist = &state.live_graph.pods[&ep_id].tps_history;
+        assert!(pod_hist.len() >= 10 && pod_hist.len() <= TPS_SPARKLINE_CAP);
+        assert!(pod_hist.back().copied().unwrap_or(0.0) > 100.0);
+        assert!(
+            state.live_graph.fleet_tps_history.len() >= 10
+                && state.live_graph.fleet_tps_history.len() <= TPS_SPARKLINE_CAP
+        );
+
+        state.live_graph.clear();
+        assert!(state.live_graph.fleet_tps_history.is_empty());
+    }
+
+    #[test]
+    fn fleet_dock_collects_active_and_standby_nodes_with_consistent_colors() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_demo_burst();
+        let entries = collect_fleet_dock_entries(&state.live_graph, None, None);
+        assert_eq!(entries.len(), 4, "demo burst has 4 distinct endpoint nodes");
+        // Active streaming endpoints sort ahead of terminal/standby nodes by live TPS desc
+        assert!(entries[0].active_threads > 0);
+        assert!(entries[0].live_tps >= entries[1].live_tps);
+        for e in &entries {
+            assert!(e.primary_pod_id.is_some());
+            let pod = &state.live_graph.pods[e.primary_pod_id.as_ref().unwrap()];
+            assert_eq!(
+                e.color.to_hex(),
+                pod.color.to_hex(),
+                "dock chip color for {} must match endpoint pod color",
+                e.display_name
+            );
+        }
+    }
+
+    #[test]
+    fn hover_tooltip_builds_rich_summaries_for_spark_petal_wire_and_dock() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_demo_burst();
+
+        // 1. Spark tooltip
+        let spark_id = state.live_graph.sparks.keys().next().unwrap().clone();
+        let spark_tip = build_swarm_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Spark(spark_id.clone()),
+            None,
+            None,
+            None,
+            AccentPreset::AppleBlue,
+            SwarmMode::Live,
+            false,
+            true,
+        )
+        .expect("spark tooltip should build");
+        assert!(!spark_tip.title.is_empty());
+        assert!(spark_tip.detail.is_some());
+        // Suppressed when already selected in Inspector
+        assert!(
+            build_swarm_hover_tooltip(
+                &state.live_graph,
+                &HitTarget::Spark(spark_id.clone()),
+                Some(&SwarmSelection::Spark(spark_id)),
+                None,
+                None,
+                AccentPreset::AppleBlue,
+                SwarmMode::Live,
+                false,
+                true,
+            )
+            .is_none()
+        );
+
+        // 2. Petal tooltip
+        let petal_id = state.live_graph.petals.keys().next().unwrap().clone();
+        let petal_tip = build_swarm_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Petal(petal_id.clone()),
+            None,
+            None,
+            None,
+            AccentPreset::AppleBlue,
+            SwarmMode::Live,
+            false,
+            true,
+        )
+        .expect("petal tooltip should build");
+        assert!(!petal_tip.subtitle.is_empty());
+
+        // 3. Wire tooltip
+        let wire_tip = build_swarm_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Wire(petal_id),
+            None,
+            None,
+            None,
+            AccentPreset::AppleBlue,
+            SwarmMode::Live,
+            false,
+            true,
+        )
+        .expect("wire tooltip should build");
+        assert_eq!(wire_tip.tag, "ROUTE");
+
+        // 4. Fleet Dock chip tooltip
+        let dock_entries = collect_fleet_dock_entries(&state.live_graph, None, None);
+        let dock_tip = build_swarm_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Background,
+            None,
+            None,
+            dock_entries.first(),
+            AccentPreset::AppleBlue,
+            SwarmMode::Live,
+            false,
+            true,
+        )
+        .expect("dock tooltip should build");
+        assert_eq!(dock_tip.tag, "LIVE NODE");
+        assert_eq!(dock_tip.hint, Some("Click to focus pod"));
+    }
+
+    #[test]
+    fn ring1_angle_never_flips_existing_pod_across_core_on_growth() {
+        let angles: Vec<f32> = (1..=4).map(|n| ring1_angle(0, n)).collect();
+        for (i, &a) in angles.iter().enumerate() {
+            assert!(
+                a.cos() > 0.5,
+                "pod 0 at count={} should stay in right half-plane, got rad={a}",
+                i + 1
+            );
+        }
+        for w in angles.windows(2) {
+            let delta = (w[1] - w[0]).abs();
+            assert!(
+                delta < 0.8,
+                "pod 0 moved too far ({delta:.2} rad) across growth step"
+            );
+        }
+        // Pod 1 stays on the left half-plane from count=2 -> count=3
+        assert!(ring1_angle(1, 2).cos() < -0.5);
+        assert!(ring1_angle(1, 3).cos() < -0.5);
+    }
+
+    #[test]
+    fn orchestrator_status_and_core_pulse_reflect_real_lifecycle_events() {
+        assert_eq!(
+            orchestrator_status_presentation("verifying", 0, SwarmMode::Live, false),
+            ("VERIFYING", SEMANTIC_TEAL, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("planning", 0, SwarmMode::Live, false),
+            ("PLANNING", SEMANTIC_PURPLE, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("triage", 0, SwarmMode::Live, false),
+            ("TRIAGE", SEMANTIC_AMBER, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("error", 0, SwarmMode::Live, false),
+            ("ERROR", DOT_BAD, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("idle", 0, SwarmMode::Live, false),
+            ("IDLE", DOT_IDLE, false)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("idle", 2, SwarmMode::Live, false),
+            ("ORCHESTRATING", DOT_OK, true)
+        );
+
+        let mut state = SwarmCanvasState::default();
+        assert!(state.live_graph.core_pulse.is_none());
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 100,
+                orchestrator: "Antigravity".to_string(),
+                goal: Some("Verify tests".to_string()),
+                status: "verifying".to_string(),
+                active_task: Some("pytest".to_string()),
+                detail: None,
+                session_id: None,
+            },
+            None,
+        );
+        assert!(state.live_graph.core_pulse.is_some());
+        for _ in 0..20 {
+            state.tick(0.05, None);
+        }
+        assert!(
+            state.live_graph.core_pulse.is_none(),
+            "core pulse shockwave should decay cleanly after 0.68s"
+        );
+
+        // Stale active orchestrator status auto-decays back to idle after 90s with 0 active runs
+        for _ in 0..95 {
+            state.tick(1.0, None);
+        }
+        assert_eq!(state.live_graph.orchestrator.status, "idle");
+        assert!(state.live_graph.orchestrator.active_task.is_none());
+    }
+
+    #[test]
+    fn keyboard_cycle_selection_and_copy_payload_cover_all_inspector_views() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_demo_burst();
+
+        // Tab cycles Core -> Pod 0 -> Pod 1 -> ... -> wraps cleanly
+        let first = cycle_swarm_selection(&state.live_graph, None, false);
+        assert!(matches!(first, Some(SwarmSelection::Core(_))));
+        let second = cycle_swarm_selection(&state.live_graph, first.as_ref(), false);
+        assert!(matches!(second, Some(SwarmSelection::Pod(_))));
+        let back = cycle_swarm_selection(&state.live_graph, second.as_ref(), true);
+        assert_eq!(back, first);
+
+        // Copy helper respects Split / <think> / Output filters
+        let run = state
+            .live_graph
+            .runs
+            .values()
+            .find(|r| !r.thinking_buf.is_empty() && !r.output_buf.is_empty())
+            .expect("demo burst has a run with both thinking and output");
+        let th = endpoint_inspector_copy_text(run, InspectorStreamFilter::Thinking).unwrap();
+        let out = endpoint_inspector_copy_text(run, InspectorStreamFilter::Output).unwrap();
+        let split = endpoint_inspector_copy_text(run, InspectorStreamFilter::Split).unwrap();
+        assert!(split.contains("<think>") && split.contains(&th) && split.contains(&out));
+    }
+
+    #[test]
+    fn extract_rolling_lines_wraps_on_word_boundaries_without_splitting_short_words() {
+        let lines = extract_rolling_lines("All 32 unit tests passed in 0.03s.", 2, 24, true);
+        assert_eq!(lines, vec!["All 32 unit tests passed", "in 0.03s."]);
+
+        // Prompting head mode shows opening words cleanly instead of chopping tail fragments
+        let head = extract_rolling_lines(
+            "Summarize latency metrics across all endpoints and highlight any prompt anomalies.",
+            2,
+            26,
+            false,
+        );
+        assert_eq!(
+            head,
+            vec!["Summarize latency metrics", "across all endpoints and"]
+        );
+    }
+
+    #[test]
+    fn replay_schedule_marks_error_ticks_and_finds_nearest_span_at_scrub() {
+        let ok_span = LlmSpanSummary {
+            span_id: "s-ok".to_string(),
+            trace_id: "t-1".to_string(),
+            started_at_ms: 1_700_000_000_000,
+            ended_at_ms: 1_700_000_002_000,
+            latency_ms: 2000.0,
+            node: "colab".to_string(),
+            model: "Qwen3.8".to_string(),
+            status_ok: true,
+            status_code: Some(200),
+            decode_tps: Some(115.0),
+            completion_tokens: 230,
+            ..Default::default()
+        };
+        let err_span = LlmSpanSummary {
+            span_id: "s-err".to_string(),
+            trace_id: "t-2".to_string(),
+            started_at_ms: 1_700_000_060_000,
+            ended_at_ms: 1_700_000_061_000,
+            latency_ms: 1000.0,
+            node: "NYX".to_string(),
+            model: "gemma-4".to_string(),
+            status_ok: false,
+            status_code: Some(502),
+            ..Default::default()
+        };
+        let sched = ReplaySchedule::build(&[ok_span, err_span]);
+        assert_eq!(sched.density_ticks.len(), 2);
+        assert!(!sched.density_ticks[0].is_error, "first span should be OK tick");
+        assert!(sched.density_ticks[1].is_error, "second span should be flagged error tick");
+
+        let near_start = sched.nearest_item_at(sched.items[0].comp_start_s + 0.1).unwrap();
+        assert_eq!(near_start.span.span_id, "s-ok");
+        let near_err = sched.nearest_item_at(sched.items[1].comp_start_s + 0.1).unwrap();
+        assert_eq!(near_err.span.span_id, "s-err");
+
+        // Large overnight runs (>64 spans) downsample into <=96 histogram buckets preserving errors.
+        let mut many = Vec::new();
+        for i in 0..300i64 {
+            many.push(LlmSpanSummary {
+                span_id: format!("bulk-{i}"),
+                trace_id: format!("tr-{i}"),
+                started_at_ms: 1_700_000_000_000 + i * 5000,
+                ended_at_ms: 1_700_000_000_000 + i * 5000 + 800,
+                latency_ms: 800.0,
+                node: "local".to_string(),
+                model: "Ornith".to_string(),
+                status_ok: i != 150,
+                status_code: Some(if i == 150 { 502 } else { 200 }),
+                ..Default::default()
+            });
+        }
+        let big = ReplaySchedule::build(&many);
+        assert!(big.density_ticks.len() <= 96 && big.density_ticks.len() >= 10);
+        assert!(big.density_ticks.iter().any(|t| t.is_error));
+        assert_eq!(big.error_count(), 1);
+        let first_err = big.next_error_after(0.0).expect("should find error at idx 150");
+        assert_eq!(first_err.span.span_id, "bulk-150");
+        let wrapped = big
+            .next_error_after(first_err.comp_end_s + 1.0)
+            .expect("should wrap back to first error");
+        assert_eq!(wrapped.span.span_id, "bulk-150");
+    }
+
+    #[test]
+    fn core_title_splits_compound_orchestrator_names_and_builds_core_tooltip_and_wire_link() {
+        assert_eq!(
+            format_core_orchestrator_title("Antigravity · fleet"),
+            ("Antigravity".to_string(), Some("fleet".to_string()))
+        );
+        assert_eq!(
+            format_core_orchestrator_title("Antigravity"),
+            ("Antigravity".to_string(), None)
+        );
+        assert_eq!(
+            format_core_orchestrator_title("   "),
+            ("Orchestrator".to_string(), None)
+        );
+
+        let mut state = SwarmCanvasState::default();
+        state.live_graph.orchestrator.name = "Antigravity · fleet".to_string();
+        let fleet_key = SwarmGraph::normalize_orch_key("Antigravity · fleet");
+        let tip = build_swarm_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Core(fleet_key),
+            None,
+            None,
+            None,
+            AccentPreset::default(),
+            SwarmMode::Live,
+            false,
+            true,
+        )
+        .expect("hovering unselected Core should build a tooltip");
+        assert_eq!(tip.tag, "IDLE");
+        assert_eq!(tip.title, "Antigravity · fleet");
+        assert_eq!(
+            tip.hint,
+            Some("Click for fleet stats & 6H replay · Drag to move")
+        );
+
+        // Hovering a Fleet Dock chip cross-highlights the connecting Core -> Pod wire too
+        state.seed_demo_burst();
+        let wires = state.live_graph.build_wire_geometries(
+            SwarmCamera::default(),
+            vec2(640.0, 400.0),
+            &None,
+            &HitTarget::Background,
+            Some("gpu-rig"),
+            None,
+        );
+        let rig_wire = wires
+            .iter()
+            .find(|w| !w.is_ring2 && w.request_id.contains("gpu-rig"))
+            .expect("demo burst has gpu-rig Ring-1 wire");
+        assert!(rig_wire.is_hovered, "dock hover should illuminate connecting wire");
+        let local_wire = wires
+            .iter()
+            .find(|w| !w.is_ring2 && w.request_id.contains("local"))
+            .expect("demo burst has local Ring-1 wire");
+        assert!(!local_wire.is_hovered, "unrelated wires should stay unhovered");
+
+        // Multi-core topology: 2 simultaneous project Cores + Shared Pod dual wires + anchored Core sparks!
+        state.seed_multicore_demo();
+        let cores = state.live_graph.active_cores();
+        assert_eq!(cores.len(), 2, "must create 2 independent Project Cores");
+        assert!((cores[0].1.x - cores[1].1.x).abs() >= 400.0);
+        assert!(
+            !state.live_graph.petals.is_empty(),
+            "chained Kimi -> Gemini child petal must exist"
+        );
+    }
+
+    #[test]
+    fn multicore_draggable_cores_shared_pod_dual_wires_and_anchored_flint_sparks() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_multicore_demo();
+        let cores = state.live_graph.active_cores();
+        assert_eq!(cores.len(), 2);
+
+        let (k0, p0, st0) = &cores[0];
+        let (k1, p1, st1) = &cores[1];
+        assert_ne!(k0, k1);
+
+        // Distinct project rim hues for same-harness sibling projects
+        let c0 = state.live_graph.core_rim_color(k0, &cores);
+        let c1 = state.live_graph.core_rim_color(k1, &cores);
+        assert_ne!(
+            c0.to_hex(),
+            c1.to_hex(),
+            "same-harness sibling projects must get distinct rim colors"
+        );
+
+        // Local-AI-Dash merged 2 concurrent chats into 1 Core
+        let dash_core = [st0, st1]
+            .into_iter()
+            .find(|s| s.name.contains("Local-AI-Dash"))
+            .expect("Local-AI-Dash core present");
+        assert_eq!(dash_core.active_sessions.len(), 2);
+
+        // Clicking Core 0 vs Core 1 hit-tests distinct Core keys!
+        let vp = vec2(640.0, 400.0);
+        let wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+            None,
+            None,
+        );
+        let s0 = state.camera.world_to_screen(*p0, vp);
+        let s1 = state.camera.world_to_screen(*p1, vp);
+        assert_eq!(
+            state.live_graph.hit_test(state.camera, s0, vp, &wires),
+            HitTarget::Core(k0.clone())
+        );
+        assert_eq!(
+            state.live_graph.hit_test(state.camera, s1, vp, &wires),
+            HitTarget::Core(k1.clone())
+        );
+
+        // Strict per-orchestrator Pod isolation: each Project Core owns its own dedicated Pod
+        // for `local::Qwen3-Coder-32B` with zero cross-wiring between Cores.
+        let dash_key = [k0.clone(), k1.clone()]
+            .into_iter()
+            .find(|k| k.contains("local-ai-dash"))
+            .expect("Local-AI-Dash core key");
+        let fuzzer_key = [k0.clone(), k1.clone()]
+            .into_iter()
+            .find(|k| k.contains("fuzzerllm"))
+            .expect("FuzzerLLM core key");
+        let dash_ep = pod_key_for_core(&dash_key, "local", "Qwen3-Coder-32B");
+        let fuzzer_ep = pod_key_for_core(&fuzzer_key, "local", "Qwen3-Coder-32B");
+        assert_ne!(dash_ep, fuzzer_ep, "each orchestrator must have its own isolated Pod key");
+        let dash_pod = state.live_graph.pods.get(&dash_ep).expect("Local-AI-Dash local pod");
+        let fuzzer_pod = state.live_graph.pods.get(&fuzzer_ep).expect("FuzzerLLM local pod");
+        let dash_owners = state.live_graph.pod_owning_cores(dash_pod, &cores);
+        let fuzzer_owners = state.live_graph.pod_owning_cores(fuzzer_pod, &cores);
+        assert_eq!(dash_owners.len(), 1);
+        assert_eq!(dash_owners[0].0, dash_key);
+        assert_eq!(fuzzer_owners.len(), 1);
+        assert_eq!(fuzzer_owners[0].0, fuzzer_key);
+        let dash_wires: Vec<&ComputedWireGeom> = wires
+            .iter()
+            .filter(|w| {
+                !w.is_ring2
+                    && state
+                        .live_graph
+                        .runs
+                        .get(&w.request_id)
+                        .is_some_and(|r| r.endpoint_id == dash_ep)
+            })
+            .collect();
+        let fuzzer_wires: Vec<&ComputedWireGeom> = wires
+            .iter()
+            .filter(|w| {
+                !w.is_ring2
+                    && state
+                        .live_graph
+                        .runs
+                        .get(&w.request_id)
+                        .is_some_and(|r| r.endpoint_id == fuzzer_ep)
+            })
+            .collect();
+        assert_eq!(dash_wires.len(), 1, "Local-AI-Dash pod must emit 1 wire from its own Core");
+        assert_eq!(fuzzer_wires.len(), 1, "FuzzerLLM pod must emit 1 wire from its own Core");
+
+        // Core command sparks MUST anchor directly to their exact owning Core (NOT Vec2::ZERO!)
+        for sp in state.live_graph.sparks.values() {
+            if let SparkAnchor::Core(ref ck) = sp.anchor {
+                let owner_pos = state.live_graph.core_pos_for_key(ck);
+                assert!(
+                    (sp.pos - owner_pos).length() < 260.0,
+                    "Core spark '{}' for '{}' detached from owner Core at {:?} (spark at {:?})",
+                    sp.label,
+                    ck,
+                    owner_pos,
+                    sp.pos
+                );
+            }
+        }
+        assert!(
+            state.live_graph.flint_particles.len() >= 16,
+            "flint-and-steel burst must emit ballistic ember particles"
+        );
+
+        // Dragging a Core shifts its position and Auto-Arrange cleanly resets it
+        let before_pos = state.live_graph.core_pos_for_key(k0);
+        *state
+            .live_graph
+            .core_user_offsets
+            .entry(k0.clone())
+            .or_insert(Vec2::ZERO) += vec2(85.0, -40.0);
+        let dragged_pos = state.live_graph.core_pos_for_key(k0);
+        assert!((dragged_pos - (before_pos + vec2(85.0, -40.0))).length() < 0.01);
+        state.auto_arrange();
+        let reset_pos = state.live_graph.core_pos_for_key(k0);
+        assert!((reset_pos - before_pos).length() < 0.01);
+
+        // Focus Core filter dims non-focused wires cleanly
+        let focused_wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+            None,
+            Some(k0.as_str()),
+        );
+        assert!(focused_wires.iter().any(|w| w.owner_core_key == *k0 && w.alpha > 0.8));
+        assert!(focused_wires.iter().any(|w| w.owner_core_key == *k1 && w.alpha < 0.3));
+    }
+
+    #[test]
+    fn replay_preserves_true_wall_clock_concurrency_without_fake_petal_explosion() {
+        // 120 sequential back-to-back ChatCompletions over 60 minutes (0.5s gap < 2.5s merge
+        // threshold!) plus ONE genuine 3-way parallel burst at the end.
+        let base = 1_700_000_000_000_i64;
+        let mut spans = Vec::new();
+        let mut cursor = base;
+        for i in 0..120i64 {
+            let dur = 29_500_i64; // 29.5s each, 0.5s gap -> 60 minutes in 1 continuous burst
+            spans.push(LlmSpanSummary {
+                span_id: format!("seq-{i}"),
+                trace_id: format!("tr-{i}"),
+                started_at_ms: cursor,
+                ended_at_ms: cursor + dur,
+                latency_ms: dur as f64,
+                node: "local".to_string(),
+                model: "Ornith-1.5-35B-A3B".to_string(),
+                status_ok: true,
+                status_code: Some(200),
+                decode_tps: Some(95.0),
+                completion_tokens: 400,
+                ..Default::default()
+            });
+            cursor += dur + 500;
+        }
+        let seq_end_wall = cursor;
+
+        // Genuine 3-way parallel burst on the same endpoint (1 Pod + 2 Petals)
+        for p in 0..3i64 {
+            spans.push(LlmSpanSummary {
+                span_id: format!("par-{p}"),
+                trace_id: format!("tr-par-{p}"),
+                started_at_ms: seq_end_wall + 5_000 + p * 400,
+                ended_at_ms: seq_end_wall + 25_000 + p * 400,
+                latency_ms: 20_000.0,
+                node: "local".to_string(),
+                model: "Ornith-1.5-35B-A3B".to_string(),
+                status_ok: true,
+                status_code: Some(200),
+                decode_tps: Some(42.0),
+                completion_tokens: 300,
+                ..Default::default()
+            });
+        }
+
+        let mut state = SwarmCanvasState {
+            mode: SwarmMode::Replay,
+            ..Default::default()
+        };
+        state.replay.speed_idx = 3; // 120× fastest speed
+        state.replay.playing = true;
+        state.replay.schedule = ReplaySchedule::build(&spans);
+        let par_start_s = state.replay.schedule.items[120].comp_start_s;
+
+        // Every sequential span must strictly end BEFORE the next sequential span starts
+        for i in 0..119 {
+            assert!(
+                state.replay.schedule.items[i].comp_end_s
+                    < state.replay.schedule.items[i + 1].comp_start_s,
+                "sequential spans {i} and {} must not overlap in compressed time",
+                i + 1
+            );
+        }
+
+        // Step across the entire 60-minute sequential run at 120× speed: ZERO fake petals!
+        state.seek_replay(0.0, None);
+        let mut max_petals_during_seq = 0usize;
+        while state.replay.playhead_s < par_start_s - 0.1 && state.replay.playing {
+            state.tick(0.05, None);
+            if state.replay.playhead_s < par_start_s {
+                max_petals_during_seq = max_petals_during_seq.max(state.replay_graph.petals.len());
+            }
+        }
+        assert_eq!(
+            max_petals_during_seq, 0,
+            "120 back-to-back sequential ChatCompletions must produce 0 fake petals"
+        );
+
+        // Scrubbing into the middle of the sequential run must also show 1 Pod and 0 Petals
+        state.seek_replay(par_start_s * 0.5, None);
+        assert_eq!(state.replay_graph.pods.len(), 1);
+        assert_eq!(state.replay_graph.petals.len(), 0);
+
+        // Scrubbing into the genuine 3-way parallel burst MUST show 1 Pod + 2 Petals!
+        state.seek_replay(par_start_s + 5.0, None);
+        assert_eq!(state.replay_graph.pods.len(), 1);
+        assert_eq!(
+            state.replay_graph.petals.len(),
+            2,
+            "genuine 3-way parallel requests must show 1 Pod + 2 Ring-2 Petals"
+        );
+    }
+
+    #[test]
+    fn vendor_outlines_separate_kimi_claude_and_local_and_subagent_sparks_anchor_cleanly() {
+        let mut graph = SwarmGraph::default();
+        let kimi_col = graph.assign_endpoint_color("kimi", "k3.1-pro", EndpointBrand::Kimi);
+        let claude_col =
+            graph.assign_endpoint_color("anthropic", "claude-sonnet-4", EndpointBrand::Anthropic);
+        let local_col =
+            graph.assign_endpoint_color("local", "Qwen3-Coder-32B", EndpointBrand::LocalGpu);
+        let nyx_col =
+            graph.assign_endpoint_color("NYX", "Ornith-1.5-35B-A3B", EndpointBrand::LocalGpu);
+
+        assert_ne!(kimi_col.to_hex(), local_col.to_hex());
+        assert_ne!(kimi_col.to_hex(), nyx_col.to_hex());
+        assert_ne!(claude_col.to_hex(), local_col.to_hex());
+        assert_ne!(claude_col.to_hex(), kimi_col.to_hex());
+        assert_eq!(kimi_col.to_hex(), 0x2563EB);
+        assert_eq!(claude_col.to_hex(), 0xEA723D);
+
+        // Dispatch a Kimi subagent run, stream a native tool call split across chunks,
+        // and verify chunk 1 sparks `⌕ read_file` on Kimi's Pod while JSON argument chunks
+        // refresh detail without spawning garbage sparks!
+        let t0 = 5_000_000_i64;
+        graph.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                agent_name: Some("coder".to_string()),
+                node: "kimi".to_string(),
+                backend: BackendKind::Remote,
+                model: "k3.1-pro".to_string(),
+                asked_model: "kimi/k3.1-pro".to_string(),
+                task_type: Some("fix".to_string()),
+                route_reason: None,
+                attempt: Some(1),
+                prompt_preview: "Fix OverviewView.tsx".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+        graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: t0 + 100,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                node: "kimi".to_string(),
+                model: "k3.1-pro".to_string(),
+                token_kind: SwarmTokenKind::ToolCall,
+                text: "read_file(".to_string(),
+                decode_tps: 42.0,
+            },
+            None,
+        );
+        graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: t0 + 150,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                node: "kimi".to_string(),
+                model: "k3.1-pro".to_string(),
+                token_kind: SwarmTokenKind::ToolCall,
+                text: "{\"path\":\"arena/web/src/OverviewView.tsx\"}".to_string(),
+                decode_tps: 45.0,
+            },
+            None,
+        );
+        let pod_sparks: Vec<&ToolSpark> = graph
+            .sparks
+            .values()
+            .filter(|s| matches!(s.anchor, SparkAnchor::Pod(_)))
+            .collect();
+        assert_eq!(
+            pod_sparks.len(),
+            1,
+            "JSON continuation chunks must NOT spawn extra garbage sparks: {:?}",
+            pod_sparks.iter().map(|s| &s.label).collect::<Vec<_>>()
+        );
+        assert_eq!(pod_sparks[0].label, "⌕ read_file");
+        assert!(pod_sparks[0].detail.contains("OverviewView.tsx"));
+
+        // Subagent verify command pulse (`verify:kimi:k3.1-pro` running `esbuild`) must also
+        // anchor a `⌘ esbuild` spark straight onto Kimi's Pod!
+        graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 300,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Fix OverviewView.tsx".to_string()),
+                status: "verifying".to_string(),
+                active_task: Some("verify:kimi:k3.1-pro".to_string()),
+                detail: Some(
+                    "verifying · OverviewView.tsx via `esbuild arena/web/src/OverviewView.tsx` on kimi/k3.1-pro"
+                        .to_string(),
+                ),
+                session_id: None,
+            },
+            None,
+        );
+        assert!(
+            graph.sparks.values().any(|s| {
+                matches!(s.anchor, SparkAnchor::Pod(_)) && s.label == "⌘ esbuild"
+            }),
+            "expected `⌘ esbuild` spark anchored to Kimi's Pod, got: {:?}",
+            graph
+                .sparks
+                .values()
+                .map(|s| (&s.anchor, &s.label))
+                .collect::<Vec<_>>()
+        );
+
+        // Bare `"Antigravity"` Core arriving BEFORE OR AFTER workspace-qualified Cores
+        // (`Local-AI-Dash`, `FuzzerLLM`) must NEVER spawn a 3rd bare `"Antigravity"` Core!
+        let mut g2 = SwarmGraph::default();
+        g2.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0,
+                request_id: "local/Ornith#1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: None,
+                node: "local".to_string(),
+                backend: BackendKind::Unsloth,
+                model: "Ornith-1.5-35B-A3B".to_string(),
+                asked_model: "Ornith-1.5-35B-A3B".to_string(),
+                task_type: None,
+                route_reason: None,
+                attempt: None,
+                prompt_preview: "fix".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+        g2.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 50,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Fuzz".to_string()),
+                status: "active".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("s1".to_string()),
+            },
+            None,
+        );
+        g2.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 60,
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                goal: Some("Dash".to_string()),
+                status: "active".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("s2".to_string()),
+            },
+            None,
+        );
+        // Another bare `"Antigravity"` dispatch arriving AFTER workspace Cores exist:
+        g2.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0 + 100,
+                request_id: "nous/qwen#2".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: None,
+                node: "nous".to_string(),
+                backend: BackendKind::Remote,
+                model: "qwen".to_string(),
+                asked_model: "nous/qwen".to_string(),
+                task_type: None,
+                route_reason: None,
+                attempt: None,
+                prompt_preview: "code".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+        let cores = g2.active_cores();
+        assert_eq!(
+            cores.len(),
+            2,
+            "bare Antigravity must NEVER coexist as a 3rd Core: {:?}",
+            cores.iter().map(|(_, _, o)| &o.name).collect::<Vec<_>>()
+        );
+        assert!(cores.iter().all(|(_, _, o)| o.workspace.is_some()));
+    }
+
+    #[test]
+    fn catch_all_tool_sparks_spawn_for_real_tools_and_ignore_passive_pulses() {
+        let mut graph = SwarmGraph::default();
+        let real_tools = [
+            ("Bash", '⌘'),
+            ("Read", '⌕'),
+            ("Glob", '⌕'),
+            ("mcp:murmur.delegate", '⚙'),
+            ("custom_analyzer", '⚙'),
+        ];
+        for (idx, (tool, expected_glyph)) in real_tools.iter().enumerate() {
+            graph.ingest_event(
+                &SwarmEvent::OrchestratorPulse {
+                    ts_ms: 100 + idx as i64,
+                    orchestrator: "Antigravity".to_string(),
+                    goal: None,
+                    status: "active".to_string(),
+                    active_task: Some((*tool).to_string()),
+                    detail: None,
+                    session_id: None,
+                },
+                None,
+            );
+            let found = graph
+                .sparks
+                .values()
+                .find(|s| s.ts_ms == 100 + idx as i64)
+                .unwrap_or_else(|| panic!("expected spark for tool {tool}"));
+            assert!(
+                matches!(found.anchor, SparkAnchor::Core(_)),
+                "expected Core anchor for {tool}"
+            );
+            assert!(
+                found.label.starts_with(*expected_glyph),
+                "expected glyph '{expected_glyph}' for {tool}, got '{}'",
+                found.label
+            );
+        }
+        assert_eq!(graph.sparks.len(), real_tools.len());
+
+        // Passive status pulses must NOT spawn noise sparks
+        for (idx, passive) in [
+            "Reasoning next step",
+            "idle",
+            "active",
+            "planning",
+            "thinking",
+            "done",
+            "waiting",
+            "Spawned worker-1",
+        ]
+        .iter()
+        .enumerate()
+        {
+            graph.ingest_event(
+                &SwarmEvent::OrchestratorPulse {
+                    ts_ms: 500 + idx as i64,
+                    orchestrator: "Antigravity".to_string(),
+                    goal: None,
+                    status: "active".to_string(),
+                    active_task: Some((*passive).to_string()),
+                    detail: None,
+                    session_id: None,
+                },
+                None,
+            );
+        }
+        assert_eq!(
+            graph.sparks.len(),
+            real_tools.len(),
+            "passive pulses must not spawn tool sparks"
+        );
+    }
+
+    #[test]
+    fn subagent_tool_call_and_verify_tokens_anchor_to_pod_or_petal() {
+        let mut graph = SwarmGraph::default();
+        // Parent Pod
+        graph.ingest_event(
+            &sample_dispatch("pod-r1", "local", "Coder-32B", None, Some("GUI Engineer")),
+            None,
+        );
+        // Child Petal
+        graph.ingest_event(
+            &sample_dispatch("pet-r2", "local", "Coder-32B", Some("pod-r1"), Some("Verifier")),
+            None,
+        );
+        let pod_id = pod_key_for_core("antigravity", "local", "Coder-32B");
+
+        graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: 200,
+                request_id: "pod-r1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B".to_string(),
+                token_kind: SwarmTokenKind::ToolCall,
+                text: "Bash(cargo test)".to_string(),
+                decode_tps: 80.0,
+            },
+            None,
+        );
+        graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: 210,
+                request_id: "pet-r2".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B".to_string(),
+                token_kind: SwarmTokenKind::ToolCall,
+                text: "Read(router.rs)".to_string(),
+                decode_tps: 90.0,
+            },
+            None,
+        );
+        graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: 220,
+                request_id: "pet-r2".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B".to_string(),
+                token_kind: SwarmTokenKind::ToolCall,
+                text: "verify_pass(cargo test)".to_string(),
+                decode_tps: 95.0,
+            },
+            None,
+        );
+
+        assert!(graph.sparks.values().any(|s| {
+            s.anchor == SparkAnchor::Pod(pod_id.clone())
+                && s.kind == SparkKind::Tool
+                && s.label.contains("Bash")
+        }));
+        assert!(graph.sparks.values().any(|s| {
+            s.anchor == SparkAnchor::Petal("pet-r2".to_string())
+                && s.kind == SparkKind::Tool
+                && s.label.contains("Read")
+        }));
+        assert!(graph.sparks.values().any(|s| {
+            s.anchor == SparkAnchor::Petal("pet-r2".to_string())
+                && s.kind == SparkKind::VerifyPass
+                && s.label == "✓ verify"
+        }));
+    }
+
+    #[test]
+    fn multihop_cross_vendor_chain_creates_pod_parent_and_resolves_deepseek_color() {
+        let mut graph = SwarmGraph::default();
+        // Level 2: Gemini Subagent Pod
+        graph.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: 1000,
+                request_id: "gem-sub".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("GUI Engineer".to_string()),
+                node: "google".to_string(),
+                backend: BackendKind::Remote,
+                model: "gemini-2.5-pro".to_string(),
+                asked_model: "google/gemini-2.5-pro".to_string(),
+                task_type: Some("subagent".to_string()),
+                route_reason: None,
+                attempt: Some(1),
+                prompt_preview: "Upgrade swarm".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+        // Level 3: Nous DeepSeek Grandchild Petal spawned by Gemini Pod
+        graph.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: 1050,
+                request_id: "ds-child".to_string(),
+                correlation_id: None,
+                parent_request_id: Some("gem-sub".to_string()),
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("DeepSeek Worker".to_string()),
+                node: "nous".to_string(),
+                backend: BackendKind::Remote,
+                model: "deepseek/deepseek-v4-flash".to_string(),
+                asked_model: "nous/deepseek/deepseek-v4-flash".to_string(),
+                task_type: Some("code".to_string()),
+                route_reason: None,
+                attempt: Some(1),
+                prompt_preview: "Write helpers".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+
+        let gem_pod_id = pod_key_for_core("antigravity", "google", "gemini-2.5-pro");
+        let ds_petal = graph.petals.get("ds-child").expect("grandchild petal missing");
+        assert_eq!(
+            ds_petal.parent,
+            PetalParent::Pod(gem_pod_id),
+            "grandchild must link to Gemini Pod"
+        );
+
+        let resolved = graph.lookup_node_color(
+            "nous",
+            "deepseek/deepseek-v4-flash",
+            BackendKind::Remote,
+        );
+        let expected_deepseek = BrandTextureAtlas::infer_model_only("deepseek/deepseek-v4-flash")
+            .and_then(BrandIconKey::signature_color)
+            .expect("deepseek signature color");
+        assert_eq!(
+            resolved.to_hex(),
+            expected_deepseek.to_hex(),
+            "lookup_node_color must return DeepSeek brand color, not generic Nous color"
+        );
+    }

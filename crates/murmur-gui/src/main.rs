@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use murmur_core::AppConfig;
+use murmur_gui::cli::{parse_cli, run_cli};
 use murmur_gui::{MurmurApp, decode_murmur_logo_rgba};
 use rust_glass::{Options, WindowIcon, run};
 
@@ -107,6 +108,19 @@ fn ensure_local_daemon(cfg: &AppConfig) -> AutoDaemonGuard {
 }
 
 fn main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(cli_result) = parse_cli(&args[1..]) {
+        let cli_args = cli_result?;
+        let default_url = AppConfig::load_or_default(None)
+            .map(|c| format!("http://127.0.0.1:{}", c.port))
+            .unwrap_or_else(|_| murmur_gui::cli::DEFAULT_DAEMON_URL.to_string());
+        if let Err(err) = run_cli(cli_args, &default_url) {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -123,7 +137,6 @@ fn main() -> Result<(), String> {
     };
 
     let mut no_autostart = false;
-    let args: Vec<String> = std::env::args().collect();
     for arg in &args[1..] {
         if arg == "--no-autostart" {
             no_autostart = true;

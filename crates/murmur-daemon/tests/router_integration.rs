@@ -4351,7 +4351,25 @@ async fn mcp_server_hooks_secrets_engines_and_csrf_guard_end_to_end() {
         .json()
         .await
         .expect("json");
-    assert_eq!(list_tools["result"]["tools"].as_array().unwrap().len(), 4);
+    let tools_arr = list_tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools_arr.len(), 9);
+    let tool_names: Vec<&str> = tools_arr
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "list_fleet",
+        "delegate",
+        "delegate_parallel",
+        "report_status",
+        "route_task",
+        "orchestrate_file",
+        "orchestrate_batch",
+        "orchestrator_mode",
+        "profile_model",
+    ] {
+        assert!(tool_names.contains(&expected), "missing MCP tool {expected}");
+    }
 
     let fleet_res: Value = client
         .post(format!("{daemon_url}/mcp"))

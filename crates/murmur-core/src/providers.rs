@@ -74,12 +74,31 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
     vec![
         ProviderPreset {
             id: "kimi".to_string(),
-            label: "Kimi Coding".to_string(),
+            label: "Kimi Code (Moonshot subscription & API)".to_string(),
             default_url: "https://api.kimi.ai/coding/v1".to_string(),
             protocol: RemoteProtocol::OpenAi,
             env_keys: vec!["KIMI_API_KEY".to_string()],
             category: "Frontier".to_string(),
-            description: "Kimi Coding Plan (OpenAI-compatible chat completions)".to_string(),
+            description: "Kimi Code (Moonshot subscription & API), OpenAI-compatible chat completions"
+                .to_string(),
+        },
+        ProviderPreset {
+            id: "zhipu-coding".to_string(),
+            label: "Zhipu GLM Coding Plan".to_string(),
+            default_url: "https://open.bigmodel.cn/api/coding/paas/v4".to_string(),
+            protocol: RemoteProtocol::OpenAi,
+            env_keys: vec!["ZHIPU_API_KEY".to_string()],
+            category: "Frontier".to_string(),
+            description: "OpenAI-compatible flat-rate monthly GLM Coding Plan".to_string(),
+        },
+        ProviderPreset {
+            id: "minimax-coding".to_string(),
+            label: "MiniMax Coding Plan".to_string(),
+            default_url: "https://api.minimax.io/v1".to_string(),
+            protocol: RemoteProtocol::OpenAi,
+            env_keys: vec!["MINIMAX_API_KEY".to_string()],
+            category: "Frontier".to_string(),
+            description: "OpenAI-compatible flat-rate monthly MiniMax Coding Plan".to_string(),
         },
         ProviderPreset {
             id: "moonshot".to_string(),
@@ -471,5 +490,56 @@ mod tests {
         assert_eq!(gemini.detected_env_key.as_deref(), Some("GOOGLE_API_KEY"));
         assert!(resp.sdk_snippets.len() >= 4);
         assert!(resp.orchestrators.len() >= 6);
+    }
+
+    #[test]
+    fn coding_plan_presets_detect_env_keys_without_exposing_values() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let env_file = dir.path().join("secrets.env");
+        fs::write(
+            &env_file,
+            "ZHIPU_API_KEY=dummy-zhipu-secret\nMINIMAX_API_KEY=dummy-minimax-secret\n",
+        )
+        .expect("write env");
+
+        let cfg = AppConfig {
+            secrets_env_path: env_file,
+            ..Default::default()
+        };
+        let resp = evaluate_provider_statuses(&cfg, "http://127.0.0.1:11435");
+        let json = serde_json::to_string(&resp).expect("serialize");
+        assert!(!json.contains("dummy-zhipu-secret"));
+        assert!(!json.contains("dummy-minimax-secret"));
+
+        let zhipu = resp
+            .providers
+            .iter()
+            .find(|p| p.preset.id == "zhipu-coding")
+            .expect("zhipu-coding preset");
+        assert_eq!(zhipu.preset.label, "Zhipu GLM Coding Plan");
+        assert_eq!(
+            zhipu.preset.default_url,
+            "https://open.bigmodel.cn/api/coding/paas/v4"
+        );
+        assert!(zhipu.key_detected);
+        assert_eq!(zhipu.detected_env_key.as_deref(), Some("ZHIPU_API_KEY"));
+
+        let minimax = resp
+            .providers
+            .iter()
+            .find(|p| p.preset.id == "minimax-coding")
+            .expect("minimax-coding preset");
+        assert_eq!(minimax.preset.label, "MiniMax Coding Plan");
+        assert_eq!(minimax.preset.default_url, "https://api.minimax.io/v1");
+        assert!(minimax.key_detected);
+        assert_eq!(minimax.detected_env_key.as_deref(), Some("MINIMAX_API_KEY"));
+
+        let kimi = resp
+            .providers
+            .iter()
+            .find(|p| p.preset.id == "kimi")
+            .expect("kimi preset");
+        assert_eq!(kimi.preset.label, "Kimi Code (Moonshot subscription & API)");
+        assert_eq!(kimi.preset.default_url, "https://api.kimi.ai/coding/v1");
     }
 }

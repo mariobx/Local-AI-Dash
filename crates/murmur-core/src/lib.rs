@@ -7,6 +7,7 @@ pub mod error;
 pub mod fit;
 pub mod swarm;
 pub mod models;
+pub mod orchestrator;
 pub mod providers;
 pub mod store;
 pub mod telemetry;
@@ -48,6 +49,14 @@ pub use models::{
     ModelRegistryEntry, ModelType, RouteDecision, UnifiedModelInfo, default_registry,
     scan_folder_readiness, scan_folder_readiness_with_threshold,
 };
+pub use orchestrator::{
+    HarnessConnectRequest, HarnessConnectResponse, HarnessKind, HarnessStatus,
+    ModelCapabilityPrior, OrchestrateAttemptSummary, OrchestrateBatchRequest,
+    OrchestrateBatchResponse, OrchestrateFileRequest, OrchestrateFileResponse, OrchestratorMode,
+    OrchestratorModeResponse, OrchestratorModeUpdateRequest, ProfileSetRequest, RouteCandidate,
+    RouteRecommendationResponse, RoutingScope, SubscriptionBridgeKind, SubscriptionBridgeStatus,
+    TaskKind, WorkspacePolicy, canonical_model_key,
+};
 pub use providers::{
     OrchestratorPreset, ProviderPreset, ProviderStatusEntry, ProvidersResponse, SdkConnectSnippet,
     default_orchestrator_presets, default_provider_presets, default_sdk_snippets,
@@ -56,8 +65,8 @@ pub use providers::{
 pub use store::{
     BenchmarkRecord, CodingEvalRecord, CodingEvalSummary, CodingTaskBreakdown, HistoryBucket,
     HistoryWindow, METRIC_COLUMNS, ModelProfileEntry, TelemetrySample, TelemetryStore,
-    append_coding_eval, load_coding_evals_and_profiles, load_model_profiles,
-    normalize_eval_model_key,
+    aggregate_coding_evals_with_profiles, append_coding_eval, load_coding_evals_and_profiles,
+    load_model_profiles, normalize_eval_model_key,
 };
 pub use telemetry::{
     BatteryStatus, HardwareSnapshot, HostProfile, InferenceMetrics, SensorKind, SensorReading,

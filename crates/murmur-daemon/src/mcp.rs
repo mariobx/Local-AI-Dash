@@ -11,8 +11,10 @@ use axum::{
 use futures_util::future::join_all;
 use murmur_core::{
     BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON,
-    MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, SwarmEvent, compose_orchestrator_id,
-    normalize_harness_name, truncate_utf8,
+    MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, OrchestrateBatchRequest,
+    OrchestrateFileRequest, OrchestratorMode, OrchestratorModeResponse,
+    OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope, SwarmEvent, TaskKind,
+    compose_orchestrator_id, normalize_harness_name, truncate_utf8,
 };
 use serde_json::{Value, json};
 
@@ -113,6 +115,96 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }
         }),
+        json!({
+            "name": "route_task",
+            "description": "Recommend the best online model per physical node using Murmur's self-learning First-try pass router.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_type": { "type": "string", "enum": ["code", "fix", "test", "markdown", "architecture", "security"], "default": "code" },
+                    "routing_scope": { "type": "string", "enum": ["local_only", "all", "cloud_only"], "default": "local_only" },
+                    "node": { "type": "string" },
+                    "model": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "orchestrate_file",
+            "description": "Generate or update one workspace file via a routed local/remote/BYOK worker with automatic API signature extraction, verify command, retries, failover, live Swarm sparks, and SQLite First-try pass learning in one action.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "Absolute path to the project workspace root." },
+                    "target": { "type": "string", "description": "Target file path inside workspace." },
+                    "spec": { "type": "string", "description": "Detailed implementation spec for this single file." },
+                    "task_type": { "type": "string", "enum": ["code", "fix", "test", "markdown", "architecture", "security"], "default": "code" },
+                    "routing_scope": { "type": "string", "enum": ["local_only", "all", "cloud_only"] },
+                    "node": { "type": "string" },
+                    "model": { "type": "string" },
+                    "api_from": { "type": "array", "items": { "type": "string" } },
+                    "context_files": { "type": "array", "items": { "type": "string" } },
+                    "verify_cmd": { "type": "string" },
+                    "retries": { "type": "integer", "default": 2 },
+                    "no_think": { "type": "boolean" },
+                    "markdown": { "type": "boolean", "default": false },
+                    "max_tokens": { "type": "integer" },
+                    "orchestrator": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "agent_name": { "type": "string" },
+                    "parent_request_id": { "type": "string" }
+                },
+                "required": ["workspace", "target", "spec"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "orchestrate_batch",
+            "description": "Run multiple file-generation tasks in parallel across distinct physical nodes (at most 1 model per physical node) with live Swarm visualization and verify/retry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "max_parallel": { "type": "integer", "default": 4 },
+                    "tasks": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["workspace", "tasks"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "orchestrator_mode",
+            "description": "Read or update Murmur's per-workspace orchestrator mode (off, orchestrate, triage), silent flag, routing scope (local_only, all, cloud_only), and optional Stop verification gate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["off", "orchestrate", "triage"] },
+                    "silent": { "type": "boolean" },
+                    "routing_scope": { "type": "string", "enum": ["local_only", "all", "cloud_only"] },
+                    "stop_gate": { "type": "boolean" },
+                    "gate_cmd": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "profile_model",
+            "description": "List, set, or delete learned capability priors for any model in Murmur's SQLite router.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "set", "delete"], "default": "list" },
+                    "model_key": { "type": "string" },
+                    "aliases": { "type": "array", "items": { "type": "string" } },
+                    "scores": { "type": "object" },
+                    "prefer_no_think": { "type": "boolean" },
+                    "notes": { "type": "string" },
+                    "source": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
     ]
 }
 
@@ -160,7 +252,17 @@ pub async fn mcp_get_handler(State(state): State<Arc<DaemonState>>) -> impl Into
         "protocolVersion": "2025-03-26",
         "transport": "streamable-http",
         "endpoint": format!("http://127.0.0.1:{}/mcp", state.config.port),
-        "tools": ["list_fleet", "delegate", "delegate_parallel", "report_status"],
+        "tools": [
+            "list_fleet",
+            "delegate",
+            "delegate_parallel",
+            "report_status",
+            "route_task",
+            "orchestrate_file",
+            "orchestrate_batch",
+            "orchestrator_mode",
+            "profile_model"
+        ],
     });
     (StatusCode::OK, Json(body))
 }
@@ -232,6 +334,13 @@ pub async fn mcp_post_handler(
                 "delegate" => wrap_tool_json(handle_delegate(&state, &args).await),
                 "delegate_parallel" => wrap_tool_json(handle_delegate_parallel(&state, &args).await),
                 "report_status" => wrap_tool_json(handle_report_status(&state, &args).await),
+                "route_task" => wrap_tool_json(handle_route_task(&state, &args).await),
+                "orchestrate_file" => wrap_tool_json(handle_orchestrate_file(&state, &args).await),
+                "orchestrate_batch" => {
+                    wrap_tool_json(handle_orchestrate_batch(&state, &args).await)
+                }
+                "orchestrator_mode" => wrap_tool_json(handle_orchestrator_mode(&state, &args)),
+                "profile_model" => wrap_tool_json(handle_profile_model(&state, &args)),
                 _ => json!({
                     "isError": true,
                     "content": [{ "type": "text", "text": format!("Unknown tool: {tool_name}") }]
@@ -751,6 +860,110 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
     })
 }
 
+async fn handle_route_task(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let task_type = args
+        .get("task_type")
+        .and_then(Value::as_str)
+        .and_then(TaskKind::parse)
+        .unwrap_or(TaskKind::Code);
+    let routing_scope = args
+        .get("routing_scope")
+        .and_then(Value::as_str)
+        .and_then(RoutingScope::parse)
+        .unwrap_or(RoutingScope::LocalOnly);
+    let node = args.get("node").and_then(Value::as_str);
+    let model = args.get("model").and_then(Value::as_str);
+    let resp =
+        crate::orchestrator::worker::recommend_for_state(state, task_type, routing_scope, node, model)
+            .await;
+    serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let req: OrchestrateFileRequest = match serde_json::from_value(args.clone()) {
+        Ok(r) => r,
+        Err(e) => return json!({ "ok": false, "error": format!("Invalid orchestrate_file args: {e}") }),
+    };
+    let resp = crate::orchestrator::worker::run_orchestrate_file(Arc::clone(state), req).await;
+    serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let req: OrchestrateBatchRequest = match serde_json::from_value(args.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({ "ok": false, "error": format!("Invalid orchestrate_batch args: {e}") });
+        }
+    };
+    let resp = crate::orchestrator::worker::run_orchestrate_batch(Arc::clone(state), req).await;
+    serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+fn handle_orchestrator_mode(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let has_mutation = args.get("mode").is_some()
+        || args.get("silent").is_some()
+        || args.get("routing_scope").is_some()
+        || args.get("stop_gate").is_some()
+        || args.get("gate_cmd").is_some();
+    let workspace = args
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let policy = if has_mutation {
+        let req = OrchestratorModeUpdateRequest {
+            workspace,
+            mode: args
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(OrchestratorMode::parse),
+            silent: args.get("silent").and_then(Value::as_bool),
+            routing_scope: args
+                .get("routing_scope")
+                .and_then(Value::as_str)
+                .and_then(RoutingScope::parse),
+            stop_gate: args.get("stop_gate").and_then(Value::as_bool),
+            gate_cmd: args
+                .get("gate_cmd")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        };
+        state.update_workspace_policy(&req)
+    } else {
+        state.get_workspace_policy(workspace.as_deref())
+    };
+    let resp = OrchestratorModeResponse {
+        policy,
+        all_policies: state.list_workspace_policies(),
+    };
+    serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+fn handle_profile_model(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("list");
+    match action {
+        "set" => match serde_json::from_value::<ProfileSetRequest>(args.clone()) {
+            Ok(req) if !req.model_key.trim().is_empty() => {
+                let p = state.upsert_orch_profile(&req);
+                json!({ "ok": true, "profile": p })
+            }
+            Ok(_) => json!({ "ok": false, "error": "model_key is required" }),
+            Err(e) => json!({ "ok": false, "error": format!("Invalid profile_model args: {e}") }),
+        },
+        "delete" | "rm" => {
+            let key = args.get("model_key").and_then(Value::as_str).unwrap_or("");
+            if key.trim().is_empty() {
+                return json!({ "ok": false, "error": "model_key is required" });
+            }
+            let deleted = state.delete_orch_profile(key);
+            json!({ "ok": deleted, "model_key": key })
+        }
+        _ => json!({ "ok": true, "profiles": state.list_orch_profiles() }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,7 +1041,7 @@ mod tests {
     #[test]
     fn mcp_tool_definitions_exposes_all_four_core_tools_with_valid_schemas() {
         let tools = mcp_tool_definitions();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 9);
 
         let names: Vec<&str> = tools
             .iter()
@@ -836,7 +1049,17 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["list_fleet", "delegate", "delegate_parallel", "report_status"]
+            vec![
+                "list_fleet",
+                "delegate",
+                "delegate_parallel",
+                "report_status",
+                "route_task",
+                "orchestrate_file",
+                "orchestrate_batch",
+                "orchestrator_mode",
+                "profile_model",
+            ]
         );
 
         for tool in &tools {

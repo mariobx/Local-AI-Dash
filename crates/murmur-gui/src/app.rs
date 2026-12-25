@@ -357,6 +357,9 @@ impl App for MurmurApp {
                 SwarmAction::OpenWizard => {
                     self.wizard_state.open_at(0);
                 }
+                SwarmAction::UpdateOrchMode(req) => {
+                    pending_cmds.push(ClientCommand::UpdateOrchMode(req));
+                }
             }
         } else {
             let scroll_id = match self.selected_tab {
@@ -386,6 +389,7 @@ impl App for MurmurApp {
                             &mut self.appearance,
                             &self.config,
                             &live,
+                            self.swarm_state.is_demo_running(),
                             &mut pending_cmds,
                         ),
                         4 => show_providers_tab(
@@ -761,6 +765,15 @@ impl App for MurmurApp {
         if self.models_state.open_wizard_requested {
             self.models_state.open_wizard_requested = false;
             self.wizard_state.open_at(0);
+        }
+        if self.models_state.test_pulse_requested {
+            self.models_state.test_pulse_requested = false;
+            if self.swarm_state.is_demo_running() {
+                self.swarm_state.stop_test_pulse();
+            } else {
+                self.swarm_state.trigger_test_pulse(live.snapshot.as_ref());
+                self.selected_tab = 1;
+            }
         }
 
         // 4. First-Run / On-Demand 3-Step Apple Dark Liquid Glass Setup Wizard (Order::Modal)

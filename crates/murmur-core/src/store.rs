@@ -376,7 +376,44 @@ impl TelemetryStore {
                 model_id TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 last_tested TEXT NOT NULL DEFAULT ''
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS orch_policies (
+                scope_key TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                silent INTEGER NOT NULL,
+                routing_scope TEXT NOT NULL,
+                stop_gate INTEGER NOT NULL,
+                gate_cmd TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS orch_profiles (
+                model_key TEXT PRIMARY KEY,
+                aliases_json TEXT NOT NULL,
+                scores_json TEXT NOT NULL,
+                prefer_no_think INTEGER NOT NULL,
+                notes TEXT NOT NULL,
+                source TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS orch_coding_evals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                node TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                task_type TEXT NOT NULL,
+                no_think INTEGER NOT NULL,
+                attempts INTEGER NOT NULL,
+                attempt_1_pass INTEGER NOT NULL,
+                final_pass INTEGER NOT NULL,
+                elapsed_s REAL NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                effective_tok_s REAL NOT NULL,
+                verify_cmd TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_orch_coding_evals_model_task
+                ON orch_coding_evals(model_id, task_type);",
         )?;
         crate::traces::init_trace_schema(&conn)?;
 
@@ -718,6 +755,256 @@ impl TelemetryStore {
         fs::write(path, body)?;
         Ok(count)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_orch_policy(
+        &self,
+        scope_key: &str,
+        mode: &str,
+        silent: bool,
+        routing_scope: &str,
+        stop_gate: bool,
+        gate_cmd: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO orch_policies
+                (scope_key, mode, silent, routing_scope, stop_gate, gate_cmd, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                scope_key,
+                mode,
+                i64::from(silent),
+                routing_scope,
+                i64::from(stop_gate),
+                gate_cmd,
+                updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn list_orch_policies(
+        &self,
+    ) -> Result<Vec<(String, String, bool, String, bool, String, i64)>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT scope_key, mode, silent, routing_scope, stop_gate, gate_cmd, updated_at_ms
+             FROM orch_policies
+             ORDER BY scope_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)? != 0,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? != 0,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_orch_profile(
+        &self,
+        model_key: &str,
+        aliases: &[String],
+        scores: &BTreeMap<String, f64>,
+        prefer_no_think: bool,
+        notes: &str,
+        source: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), rusqlite::Error> {
+        let aliases_json = serde_json::to_string(aliases).unwrap_or_else(|_| "[]".to_string());
+        let scores_json = serde_json::to_string(scores).unwrap_or_else(|_| "{}".to_string());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO orch_profiles
+                (model_key, aliases_json, scores_json, prefer_no_think, notes, source, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                model_key,
+                aliases_json,
+                scores_json,
+                i64::from(prefer_no_think),
+                notes,
+                source,
+                updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orch_profile(&self, model_key: &str) -> Result<bool, rusqlite::Error> {
+        let deleted = self.conn.execute(
+            "DELETE FROM orch_profiles WHERE model_key = ?1",
+            params![model_key],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn list_orch_profiles(
+        &self,
+    ) -> Result<
+        Vec<(
+            String,
+            Vec<String>,
+            BTreeMap<String, f64>,
+            bool,
+            String,
+            String,
+            i64,
+        )>,
+        rusqlite::Error,
+    > {
+        let mut stmt = self.conn.prepare(
+            "SELECT model_key, aliases_json, scores_json, prefer_no_think, notes, source, updated_at_ms
+             FROM orch_profiles
+             ORDER BY model_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let model_key: String = row.get(0)?;
+            let aliases_json: String = row.get(1)?;
+            let scores_json: String = row.get(2)?;
+            let prefer_no_think = row.get::<_, i64>(3)? != 0;
+            let notes: String = row.get(4)?;
+            let source: String = row.get(5)?;
+            let updated_at_ms: i64 = row.get(6)?;
+            let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+            let scores: BTreeMap<String, f64> =
+                serde_json::from_str(&scores_json).unwrap_or_default();
+            Ok((
+                model_key,
+                aliases,
+                scores,
+                prefer_no_think,
+                notes,
+                source,
+                updated_at_ms,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    pub fn insert_coding_eval(&self, rec: &CodingEvalRecord) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO orch_coding_evals
+                (ts, node, model_id, backend, task_type, no_think, attempts,
+                 attempt_1_pass, final_pass, elapsed_s, prompt_tokens,
+                 completion_tokens, effective_tok_s, verify_cmd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                rec.ts,
+                rec.node,
+                rec.model_id,
+                rec.backend,
+                rec.task_type,
+                i64::from(rec.no_think),
+                i64::from(rec.attempts),
+                i64::from(rec.attempt_1_pass),
+                i64::from(rec.final_pass),
+                rec.elapsed_s,
+                rec.prompt_tokens as i64,
+                rec.completion_tokens as i64,
+                rec.effective_tok_s,
+                rec.verify_cmd
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_coding_evals(&self) -> Result<usize, rusqlite::Error> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM orch_coding_evals", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn load_coding_evals_from_db(&self) -> Result<Vec<CodingEvalRecord>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ts, node, model_id, backend, task_type, no_think, attempts,
+                    attempt_1_pass, final_pass, elapsed_s, prompt_tokens,
+                    completion_tokens, effective_tok_s, verify_cmd
+             FROM orch_coding_evals
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CodingEvalRecord {
+                ts: row.get(0)?,
+                node: row.get(1)?,
+                model_id: row.get(2)?,
+                backend: row.get(3)?,
+                task_type: row.get(4)?,
+                no_think: row.get::<_, i64>(5)? != 0,
+                attempts: row.get::<_, i64>(6)?.max(0) as u32,
+                attempt_1_pass: row.get::<_, i64>(7)? != 0,
+                final_pass: row.get::<_, i64>(8)? != 0,
+                elapsed_s: row.get(9)?,
+                prompt_tokens: row.get::<_, i64>(10)?.max(0) as u64,
+                completion_tokens: row.get::<_, i64>(11)?.max(0) as u64,
+                effective_tok_s: row.get(12)?,
+                verify_cmd: row.get(13)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn import_legacy_orch_files_if_empty(
+        &self,
+        evals_jsonl: &Path,
+        profiles_json: &Path,
+    ) -> (usize, usize) {
+        let mut imported_evals = 0usize;
+        if self.count_coding_evals().unwrap_or(1) == 0
+            && let Ok(raw) = fs::read_to_string(evals_jsonl)
+        {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(rec) = serde_json::from_str::<CodingEvalRecord>(trimmed)
+                    && !rec.model_id.trim().is_empty()
+                    && self.insert_coding_eval(&rec).is_ok()
+                {
+                    imported_evals += 1;
+                }
+            }
+        }
+
+        let mut imported_profiles = 0usize;
+        let profiles_empty = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM orch_profiles", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|c| c == 0)
+            .unwrap_or(false);
+        if profiles_empty {
+            let profiles = load_model_profiles(profiles_json);
+            for (model_key, entry) in profiles {
+                if self
+                    .upsert_orch_profile(
+                        &model_key,
+                        &entry.aliases,
+                        &entry.scores,
+                        entry.prefer_no_think,
+                        &entry.notes,
+                        &entry.source,
+                        0,
+                    )
+                    .is_ok()
+                {
+                    imported_profiles += 1;
+                }
+            }
+        }
+
+        (imported_evals, imported_profiles)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -882,17 +1169,6 @@ pub fn load_coding_evals_and_profiles(
 ) -> (Vec<CodingEvalSummary>, usize) {
     let profiles = load_model_profiles(profiles_path);
 
-    let mut alias_to_canonical: BTreeMap<String, String> = BTreeMap::new();
-    for (canonical, entry) in &profiles {
-        alias_to_canonical.insert(canonical_lookup_token(canonical), canonical.clone());
-        for alias in &entry.aliases {
-            let tok = canonical_lookup_token(alias);
-            if !tok.is_empty() {
-                alias_to_canonical.insert(tok, canonical.clone());
-            }
-        }
-    }
-
     let mut records: Vec<CodingEvalRecord> = Vec::new();
     if let Ok(raw) = fs::read_to_string(evals_path) {
         for line in raw.lines() {
@@ -908,6 +1184,26 @@ pub fn load_coding_evals_and_profiles(
         }
     }
     let total_records = records.len();
+    let summaries = aggregate_coding_evals_with_profiles(&records, &profiles);
+    (summaries, total_records)
+}
+
+/// Aggregates in-memory `CodingEvalRecord` rows (from SQLite or JSONL) alongside learned
+/// model profiles into per-model `CodingEvalSummary` scorecards.
+pub fn aggregate_coding_evals_with_profiles(
+    records: &[CodingEvalRecord],
+    profiles: &BTreeMap<String, ModelProfileEntry>,
+) -> Vec<CodingEvalSummary> {
+    let mut alias_to_canonical: BTreeMap<String, String> = BTreeMap::new();
+    for (canonical, entry) in profiles {
+        alias_to_canonical.insert(canonical_lookup_token(canonical), canonical.clone());
+        for alias in &entry.aliases {
+            let tok = canonical_lookup_token(alias);
+            if !tok.is_empty() {
+                alias_to_canonical.insert(tok, canonical.clone());
+            }
+        }
+    }
 
     #[derive(Default)]
     struct TaskAccum {
@@ -934,7 +1230,7 @@ pub fn load_coding_evals_and_profiles(
     }
 
     let mut accums: BTreeMap<String, ModelAccum> = BTreeMap::new();
-    for rec in &records {
+    for rec in records {
         let norm = normalize_eval_model_key(&rec.model_id);
         let tok = canonical_lookup_token(&norm);
         let canonical = alias_to_canonical
@@ -1110,7 +1406,7 @@ pub fn load_coding_evals_and_profiles(
             .then_with(|| a.model_id.cmp(&b.model_id))
     });
 
-    (summaries, total_records)
+    summaries
 }
 
 #[cfg(test)]
@@ -1397,5 +1693,131 @@ mod tests {
         assert_eq!(beta.runs, 0);
         assert_eq!(beta.prefer_no_think, Some(true));
         assert_eq!(beta.by_task["markdown"].profile_score, Some(0.84));
+    }
+
+    #[test]
+    fn orch_policies_profiles_and_evals_crud_roundtrip() {
+        let store = TelemetryStore::open_in_memory().unwrap();
+
+        store
+            .upsert_orch_policy(
+                "workspace:/tmp/demo",
+                "orchestrate",
+                true,
+                "local",
+                true,
+                "cargo test",
+                123456,
+            )
+            .unwrap();
+        let policies = store.list_orch_policies().unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].0, "workspace:/tmp/demo");
+        assert_eq!(policies[0].1, "orchestrate");
+        assert!(policies[0].2);
+        assert_eq!(policies[0].3, "local");
+        assert!(policies[0].4);
+        assert_eq!(policies[0].5, "cargo test");
+        assert_eq!(policies[0].6, 123456);
+
+        let mut scores = BTreeMap::new();
+        scores.insert("fix".to_string(), 0.91);
+        store
+            .upsert_orch_profile(
+                "DemoModel",
+                &["demo-alias".to_string()],
+                &scores,
+                true,
+                "Fast helper",
+                "empirical",
+                999,
+            )
+            .unwrap();
+        let profiles = store.list_orch_profiles().unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].0, "DemoModel");
+        assert_eq!(profiles[0].1, vec!["demo-alias".to_string()]);
+        assert_eq!(profiles[0].2.get("fix"), Some(&0.91));
+        assert!(profiles[0].3);
+        assert_eq!(profiles[0].4, "Fast helper");
+        assert_eq!(profiles[0].5, "empirical");
+        assert_eq!(profiles[0].6, 999);
+        assert!(store.delete_orch_profile("DemoModel").unwrap());
+        assert!(!store.delete_orch_profile("DemoModel").unwrap());
+        assert!(store.list_orch_profiles().unwrap().is_empty());
+
+        let rec = CodingEvalRecord {
+            ts: "2026-12-25T10:00:00Z".to_string(),
+            node: "node-a".to_string(),
+            model_id: "DemoModel".to_string(),
+            backend: "strata".to_string(),
+            task_type: "fix".to_string(),
+            no_think: true,
+            attempts: 1,
+            attempt_1_pass: true,
+            final_pass: true,
+            elapsed_s: 3.5,
+            prompt_tokens: 120,
+            completion_tokens: 80,
+            effective_tok_s: 22.8,
+            verify_cmd: "cargo test".to_string(),
+        };
+        store.insert_coding_eval(&rec).unwrap();
+        assert_eq!(store.count_coding_evals().unwrap(), 1);
+        let loaded = store.load_coding_evals_from_db().unwrap();
+        assert_eq!(loaded, vec![rec]);
+    }
+
+    #[test]
+    fn import_legacy_orch_files_if_empty_is_idempotent_and_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let evals_path = dir.path().join("coding_evals.jsonl");
+        let profiles_path = dir.path().join("model_profiles.json");
+        let store = TelemetryStore::open_in_memory().unwrap();
+
+        // Missing files are a safe no-op.
+        assert_eq!(
+            store.import_legacy_orch_files_if_empty(&evals_path, &profiles_path),
+            (0, 0)
+        );
+
+        let rec = CodingEvalRecord {
+            ts: "2026-12-25T12:00:00Z".to_string(),
+            node: "node-b".to_string(),
+            model_id: "Legacy-7B".to_string(),
+            backend: "ollama".to_string(),
+            task_type: "code".to_string(),
+            no_think: false,
+            attempts: 2,
+            attempt_1_pass: false,
+            final_pass: true,
+            elapsed_s: 5.0,
+            prompt_tokens: 200,
+            completion_tokens: 150,
+            effective_tok_s: 30.0,
+            verify_cmd: "pytest".to_string(),
+        };
+        append_coding_eval(&evals_path, &rec).unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(&evals_path).unwrap();
+        use std::io::Write;
+        writeln!(f, "{{corrupt").unwrap();
+
+        fs::write(
+            &profiles_path,
+            r#"{"Legacy-7B":{"aliases":["l7b"],"notes":"imported","prefer_no_think":true,"scores":{"code":0.88},"source":"legacy","updated_at":"2026-12-25T00:00:00Z"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.import_legacy_orch_files_if_empty(&evals_path, &profiles_path),
+            (1, 1)
+        );
+        // Second call is a no-op because tables are already populated.
+        assert_eq!(
+            store.import_legacy_orch_files_if_empty(&evals_path, &profiles_path),
+            (0, 0)
+        );
+        assert_eq!(store.count_coding_evals().unwrap(), 1);
+        assert_eq!(store.list_orch_profiles().unwrap().len(), 1);
     }
 }

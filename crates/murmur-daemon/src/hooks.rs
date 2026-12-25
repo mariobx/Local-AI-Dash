@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
@@ -7,45 +8,787 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use murmur_core::{
-    BackendKind, SwarmEvent, SwarmTokenKind, compose_orchestrator_id, truncate_utf8,
-    workspace_basename,
+    BackendKind, OrchestratorMode, SwarmEvent, SwarmTokenKind, compose_orchestrator_id,
+    truncate_utf8, workspace_basename,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::state::{DaemonState, now_epoch_ms};
+use crate::state::{
+    DaemonState, ExternalSubagentEntry, PendingSubagentLaunch, now_epoch_ms,
+};
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_workspace_path_from_payload(payload: &Value) -> Option<String> {
+    if let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    for key in ["cwd", "workingDirectory", "workspace", "workspace_root"] {
+        if let Some(s) = non_empty_str(payload.get(key)) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn extract_workspace_from_payload(payload: &Value) -> Option<String> {
+    if let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && let Some(ws) = workspace_basename(s)
+            {
+                return Some(ws);
+            }
+        }
+    }
+    for key in ["workspace", "project", "cwd", "workingDirectory", "workspace_root"] {
+        if let Some(s) = non_empty_str(payload.get(key))
+            && let Some(ws) = workspace_basename(&s)
+        {
+            return Some(ws);
+        }
+    }
+    None
+}
+
+fn looks_like_verify_cmd(cmd: &str) -> bool {
+    let l = cmd.to_ascii_lowercase();
+    l.contains("cargo test")
+        || l.contains("cargo clippy")
+        || l.contains("cargo check")
+        || l.contains("pytest")
+        || l.contains("ruff")
+        || l.contains("vitest")
+        || l.contains("jest")
+        || l.contains("npm test")
+        || l.contains("go test")
+}
+
+/// Maps a subagent model identifier onto its vendor node so Pods & Petals get the exact
+/// company logo and signature brand color (e.g. `Gemini Helium (Low)` -> `"google"`).
+fn infer_subagent_node(default_node: &str, model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    let tail = m.rsplit('/').next().unwrap_or(&m);
+    if m.contains("gemini") || m.contains("google") {
+        "google".to_string()
+    } else if m.contains("claude") || m.contains("anthropic") {
+        "anthropic".to_string()
+    } else if m.contains("kimi") || m.contains("moonshot") {
+        "kimi".to_string()
+    } else if m.contains("deepseek") {
+        "deepseek".to_string()
+    } else if m.contains("grok") || m.contains("xai") || m.contains("x-ai/") {
+        "xai".to_string()
+    } else if m.contains("mistral")
+        || m.contains("codestral")
+        || m.contains("devstral")
+        || m.contains("mixtral")
+    {
+        "mistral".to_string()
+    } else if m.contains("hermes") || m.contains("nous") {
+        "nous".to_string()
+    } else if m.contains("codex")
+        || m.contains("openai")
+        || m.contains("chatgpt")
+        || tail.starts_with("gpt-")
+        || tail.starts_with("o1")
+        || tail.starts_with("o3")
+        || tail.starts_with("o4")
+    {
+        "openai".to_string()
+    } else {
+        default_node.to_string()
+    }
+}
+
+/// Formats any tool or MCP invocation cleanly for Swarm spark pills.
+/// - `call_mcp_tool` with `{ServerName, ToolName}` -> `mcp:<server>.<tool>`
+/// - `mcp__server__tool` -> `mcp:<server>.<tool>`
+/// - Standard tools (`Bash`, `Read`, `run_command`, `apply_patch`, etc.) preserved crisply.
+fn format_tool_label(tool_name: &str, args: Option<&Value>) -> String {
+    let trimmed = tool_name.trim();
+    if trimmed.eq_ignore_ascii_case("call_mcp_tool") {
+        let server = non_empty_str(args.and_then(|a| a.get("ServerName")))
+            .or_else(|| non_empty_str(args.and_then(|a| a.get("server_name"))))
+            .or_else(|| non_empty_str(args.and_then(|a| a.get("server"))));
+        let tool = non_empty_str(args.and_then(|a| a.get("ToolName")))
+            .or_else(|| non_empty_str(args.and_then(|a| a.get("tool_name"))))
+            .or_else(|| non_empty_str(args.and_then(|a| a.get("tool"))));
+        return match (server, tool) {
+            (Some(s), Some(t)) => format!("mcp:{s}.{t}"),
+            (None, Some(t)) => format!("mcp:{t}"),
+            (Some(s), None) => format!("mcp:{s}"),
+            (None, None) => "mcp".to_string(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        if let Some((srv, tool)) = rest.split_once("__") {
+            return format!("mcp:{srv}.{tool}");
+        }
+        return format!("mcp:{rest}");
+    }
+    trimmed.to_string()
+}
+
+fn extract_tool_detail(args: Option<&Value>, payload: &Value) -> Option<String> {
+    if let Some(a) = args {
+        for key in [
+            "toolSummary",
+            "CommandLine",
+            "command",
+            "cmd",
+            "Path",
+            "file_path",
+            "path",
+            "TargetFile",
+            "pattern",
+            "query",
+            "url",
+            "description",
+            "ToolName",
+            "prompt",
+        ] {
+            if let Some(s) = non_empty_str(a.get(key)) {
+                return Some(truncate_utf8(&s, 140));
+            }
+        }
+    }
+    for key in ["command", "file_path", "path", "detail", "description", "prompt"] {
+        if let Some(s) = non_empty_str(payload.get(key)) {
+            return Some(truncate_utf8(&s, 140));
+        }
+    }
+    None
+}
+
+fn is_shell_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "run_command" | "bash" | "shell" | "exec" | "terminal" | "run_shell_command"
+    )
+}
+
+fn is_write_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    )
+}
+
+fn is_allowed_orchestrate_write(
+    target: &std::path::Path,
+    ws_root: &std::path::Path,
+    artifact_dir: Option<&std::path::Path>,
+) -> bool {
+    let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if let Some(art) = artifact_dir {
+        let art_res = std::fs::canonicalize(art).unwrap_or_else(|_| art.to_path_buf());
+        if resolved.starts_with(&art_res) {
+            return true;
+        }
+    }
+    let s = resolved.to_string_lossy();
+    if s.contains("/.gemini/") && s.contains("/scratch/") {
+        return true;
+    }
+    let ws_res = std::fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    if !resolved.starts_with(&ws_res) {
+        return true;
+    }
+    if resolved.starts_with(ws_res.join("milestones"))
+        && resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_antigravity_subagent_tool(tool_name: &str, args: Option<&Value>) -> bool {
+    tool_name == "invoke_subagent"
+        || tool_name == "run_workflow"
+        || (tool_name == "swarm"
+            && non_empty_str(args.and_then(|a| a.get("action"))).as_deref() == Some("add"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_antigravity_subagent_launches(
+    payload: &Value,
+    tool_name: &str,
+    tool_id: Option<&str>,
+    args: Option<&Value>,
+    parent_conv_id: Option<&str>,
+    parent_request_id: Option<&str>,
+    orchestrator: &str,
+    workspace: Option<&str>,
+    now_ms: i64,
+) -> (Vec<PendingSubagentLaunch>, Vec<SwarmEvent>) {
+    let model_name = non_empty_str(payload.get("modelName"));
+    let goal = non_empty_str(payload.get("lastUserInput")).map(|s| truncate_utf8(&s, 180));
+    let raw_model = non_empty_str(args.and_then(|a| a.get("Model")))
+        .or_else(|| non_empty_str(args.and_then(|a| a.get("model"))))
+        .or(model_name);
+    let model = match raw_model.as_deref() {
+        None | Some("inherit") | Some("auto") | Some("") => "Antigravity Subagent".to_string(),
+        Some(m) => m.to_string(),
+    };
+    let node = infer_subagent_node("antigravity", &model);
+    let base_suffix = tool_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{now_ms}"));
+
+    let mut launches = Vec::new();
+    let mut events = Vec::new();
+
+    // Handle `swarm(action="add")` with sharded `tasks` array or `n > 1` copies!
+    let mut workers: Vec<(String, String, String)> = Vec::new();
+    if tool_name == "swarm" {
+        let base_name = non_empty_str(args.and_then(|a| a.get("name")))
+            .unwrap_or_else(|| "worker".to_string());
+        let brief = non_empty_str(args.and_then(|a| a.get("brief"))).unwrap_or_default();
+        if let Some(tasks) = args.and_then(|a| a.get("tasks")).and_then(Value::as_array)
+            && !tasks.is_empty()
+        {
+            for (i, t) in tasks.iter().enumerate() {
+                let target = t.as_str().unwrap_or("").trim();
+                let role = format!("{base_name}-{}", i + 1);
+                let prompt = if target.is_empty() {
+                    brief.clone()
+                } else {
+                    format!("{target}: {brief}")
+                };
+                workers.push((format!("{base_suffix}-{}", i + 1), role, prompt));
+            }
+        } else {
+            let count = args
+                .and_then(|a| a.get("n"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 16) as usize;
+            if count > 1 {
+                for i in 0..count {
+                    workers.push((
+                        format!("{base_suffix}-{}", i + 1),
+                        format!("{base_name}-{}", i + 1),
+                        brief.clone(),
+                    ));
+                }
+            } else {
+                workers.push((base_suffix.clone(), base_name, brief));
+            }
+        }
+    } else if tool_name == "run_workflow" {
+        let desc = non_empty_str(args.and_then(|a| a.get("Description")))
+            .unwrap_or_else(|| "Workflow".to_string());
+        workers.push((base_suffix.clone(), "Workflow".to_string(), desc));
+    } else {
+        let role = non_empty_str(args.and_then(|a| a.get("Role")))
+            .or_else(|| non_empty_str(args.and_then(|a| a.get("TypeName"))))
+            .unwrap_or_else(|| "subagent".to_string());
+        let prompt = non_empty_str(args.and_then(|a| a.get("Prompt"))).unwrap_or_default();
+        workers.push((base_suffix.clone(), role, prompt));
+    }
+
+    for (suffix, role, prompt) in workers {
+        let req_id = format!("agy-sub-{suffix}");
+        launches.push(PendingSubagentLaunch {
+            tool_id: tool_id.unwrap_or(&suffix).to_string(),
+            request_id: req_id.clone(),
+            parent_conv_id: parent_conv_id.map(str::to_string),
+            parent_request_id: parent_request_id.map(str::to_string),
+            parent_orch: orchestrator.to_string(),
+            workspace: workspace.map(str::to_string),
+            node: node.clone(),
+            model: model.clone(),
+            role: role.clone(),
+            prompt_prefix: truncate_utf8(&prompt, 240),
+            started_at_ms: now_ms,
+        });
+
+        if parent_request_id.is_none() {
+            events.push(SwarmEvent::OrchestratorPulse {
+                ts_ms: now_ms,
+                orchestrator: orchestrator.to_string(),
+                goal: goal.clone(),
+                status: "active".to_string(),
+                active_task: Some(format!("Spawned {role}")),
+                detail: (!prompt.is_empty()).then(|| truncate_utf8(&prompt, 160)),
+                session_id: parent_conv_id.map(str::to_string),
+            });
+        }
+        events.push(SwarmEvent::Dispatch {
+            ts_ms: now_ms,
+            request_id: req_id,
+            correlation_id: None,
+            parent_request_id: parent_request_id.map(str::to_string),
+            orchestrator: orchestrator.to_string(),
+            agent_name: Some(role),
+            node: node.clone(),
+            backend: BackendKind::Remote,
+            model: model.clone(),
+            asked_model: model.clone(),
+            task_type: Some("subagent".to_string()),
+            route_reason: Some(match tool_name {
+                "swarm" => "Antigravity swarm worker".to_string(),
+                "run_workflow" => "Antigravity workflow".to_string(),
+                _ => "Antigravity subagent".to_string(),
+            }),
+            attempt: Some(1),
+            prompt_preview: truncate_utf8(&prompt, 1024),
+            system_preview: None,
+            stream: true,
+            trace_id: parent_conv_id.map(str::to_string),
+            span_id: tool_id.map(str::to_string),
+        });
+    }
+
+    (launches, events)
+}
 
 /// `POST /api/v1/hooks/antigravity`
 ///
-/// Receives Antigravity lifecycle hook payloads (`SessionStart`, `PreInvocation`,
-/// `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) and maps them into live
-/// Swarm Core status updates, tool sparks, and branded subagent petals.
-///
-/// Always returns `200 OK` with `{}` so hooks remain strictly fail-open.
+/// Unified Antigravity lifecycle hook:
+/// - Tracks background `invoke_subagent`, `swarm(action="add")`, and `run_workflow` launches by
+///   pairing each spawned subagent's own `conversationId` via workspace + `lastUserInput`/FIFO
+///   (since Antigravity `PostToolUse` does not receive `toolResult`).
+/// - Routes every subagent tool call (`run_command`, `read_file`, `edit_file`, `call_mcp_tool`,
+///   etc.) directly onto that subagent's Pod/Petal as live flint sparks until its own `Stop` hook.
+/// - Supports multi-hop subagent -> sub-subagent nesting via `parent_request_id`.
+/// - Enforces optional per-workspace Murmur Stage 1 edit guardrails and `PreInvocation` reminders.
+/// - Always returns `200 OK` (default `{}`) so hooks remain fail-open.
 pub async fn antigravity_hook(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    let hook_event = payload
+        .get("hookEventName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let conv_id = non_empty_str(payload.get("conversationId"));
+    let ws_path = extract_workspace_path_from_payload(&payload);
+    let workspace = extract_workspace_from_payload(&payload);
+    let last_user_input = non_empty_str(payload.get("lastUserInput"));
+    let model_name = non_empty_str(payload.get("modelName"));
+    let tc = payload.get("toolCall");
+    let tool_name = non_empty_str(tc.and_then(|t| t.get("name"))).unwrap_or_default();
+    let tool_id = non_empty_str(tc.and_then(|t| t.get("id")));
+    let args = tc.and_then(|t| t.get("args"));
+
+    // 1. Check whether this `conversationId` belongs to an active or newly spawned background
+    //    Antigravity subagent!
+    if let Some(ref cid) = conv_id {
+        let bound = state.touch_subagent_conversation(cid, now_ms).or_else(|| {
+            if matches!(
+                hook_event,
+                "SessionStart" | "PreInvocation" | "PreToolUse" | "PostToolUse" | "Stop"
+            ) {
+                state.try_bind_subagent_conversation(
+                    cid,
+                    workspace.as_deref(),
+                    last_user_input.as_deref(),
+                    model_name.as_deref(),
+                    now_ms,
+                )
+            } else {
+                None
+            }
+        });
+
+        if let Some(sub) = bound {
+            match hook_event {
+                "PreToolUse" if is_antigravity_subagent_tool(&tool_name, args) => {
+                    // Multi-hop: a background subagent is spawning its own child subagent!
+                    let (launches, events) = build_antigravity_subagent_launches(
+                        &payload,
+                        &tool_name,
+                        tool_id.as_deref(),
+                        args,
+                        Some(cid.as_str()),
+                        Some(&sub.request_id),
+                        &sub.parent_orch,
+                        sub.workspace.as_deref().or(workspace.as_deref()),
+                        now_ms,
+                    );
+                    for launch in launches {
+                        state.register_pending_subagent_launch(launch);
+                    }
+                    for ev in events {
+                        state.record_swarm_event(ev);
+                    }
+                }
+                "PreToolUse" if !tool_name.is_empty() => {
+                    let label = format_tool_label(&tool_name, args);
+                    let detail = extract_tool_detail(args, &payload).unwrap_or_default();
+                    state.record_swarm_event(SwarmEvent::Token {
+                        ts_ms: now_ms,
+                        request_id: sub.request_id,
+                        correlation_id: None,
+                        node: sub.node,
+                        model: sub.model,
+                        token_kind: SwarmTokenKind::ToolCall,
+                        text: format!("{label}({detail})"),
+                        decode_tps: 0.0,
+                    });
+                }
+                "PostToolUse" => {
+                    let error = non_empty_str(payload.get("error"));
+                    if is_antigravity_subagent_tool(&tool_name, args) {
+                        if let Some(err_msg) = error
+                            && let Some(ref tid) = tool_id
+                            && let Some(cancelled) = state.cancel_pending_subagent_launch(tid)
+                        {
+                            state.record_swarm_event(SwarmEvent::Complete {
+                                ts_ms: now_ms,
+                                request_id: cancelled.request_id,
+                                correlation_id: None,
+                                node: cancelled.node,
+                                model: cancelled.model,
+                                ok: false,
+                                status_code: 500,
+                                latency_ms: (now_ms - cancelled.started_at_ms).max(0) as f64,
+                                ttft_ms: None,
+                                decode_tps: 0.0,
+                                prompt_tokens: 0,
+                                completion_tokens: 0,
+                                reasoning_tokens: 0,
+                                error: Some(truncate_utf8(&err_msg, 512)),
+                                trace_id: Some(cid.clone()),
+                            });
+                        }
+                    } else if is_shell_tool(&tool_name) {
+                        let cmd = non_empty_str(args.and_then(|a| a.get("CommandLine")))
+                            .or_else(|| non_empty_str(args.and_then(|a| a.get("command"))))
+                            .unwrap_or_default();
+                        if looks_like_verify_cmd(&cmd) {
+                            let tag = if error.is_none() {
+                                "verify_pass"
+                            } else {
+                                "verify_fail"
+                            };
+                            state.record_swarm_event(SwarmEvent::Token {
+                                ts_ms: now_ms,
+                                request_id: sub.request_id,
+                                correlation_id: None,
+                                node: sub.node,
+                                model: sub.model,
+                                token_kind: SwarmTokenKind::ToolCall,
+                                text: format!("{tag}({})", truncate_utf8(&cmd, 120)),
+                                decode_tps: 0.0,
+                            });
+                        }
+                    } else if let Some(err) = error {
+                        state.record_swarm_event(SwarmEvent::Token {
+                            ts_ms: now_ms,
+                            request_id: sub.request_id,
+                            correlation_id: None,
+                            node: sub.node,
+                            model: sub.model,
+                            token_kind: SwarmTokenKind::ToolCall,
+                            text: format!("verify_fail({})", truncate_utf8(&err, 120)),
+                            decode_tps: 0.0,
+                        });
+                    }
+                }
+                "Stop" => {
+                    if let Some(done) = state.complete_subagent_conversation(cid) {
+                        state.record_swarm_event(SwarmEvent::Complete {
+                            ts_ms: now_ms,
+                            request_id: done.request_id,
+                            correlation_id: None,
+                            node: done.node,
+                            model: done.model,
+                            ok: true,
+                            status_code: 200,
+                            latency_ms: (now_ms - done.started_at_ms).max(0) as f64,
+                            ttft_ms: None,
+                            decode_tps: 0.0,
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                            reasoning_tokens: 0,
+                            error: None,
+                            trace_id: Some(cid.clone()),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            return (StatusCode::OK, Json(json!({})));
+        }
+
+        // Known normal parent conversation: record it so a second tab in the same workspace
+        // never steals a pending subagent launch.
+        state.note_parent_conversation(cid, now_ms);
+    }
+
+    let orchestrator = compose_orchestrator_id("Antigravity", workspace.as_deref(), None);
+
+    // 2. Parent launching a background subagent / swarm / workflow: register pending launches
+    //    and emit immediate Dispatches (staying alive past PostToolUse until child Stop!).
+    if hook_event == "PreToolUse" && is_antigravity_subagent_tool(&tool_name, args) {
+        let (launches, events) = build_antigravity_subagent_launches(
+            &payload,
+            &tool_name,
+            tool_id.as_deref(),
+            args,
+            conv_id.as_deref(),
+            None,
+            &orchestrator,
+            workspace.as_deref(),
+            now_ms,
+        );
+        for launch in launches {
+            state.register_pending_subagent_launch(launch);
+        }
+        for ev in events {
+            state.record_swarm_event(ev);
+        }
+        return (StatusCode::OK, Json(json!({})));
+    }
+
+    if hook_event == "PostToolUse" && is_antigravity_subagent_tool(&tool_name, args) {
+        if let Some(err_msg) = non_empty_str(payload.get("error"))
+            && let Some(ref tid) = tool_id
+        {
+            let cancelled = state.cancel_pending_subagent_launch(tid);
+            let (req_id, node, model, started) = cancelled
+                .map(|c| (c.request_id, c.node, c.model, c.started_at_ms))
+                .unwrap_or_else(|| {
+                    (
+                        format!("agy-sub-{tid}"),
+                        "antigravity".to_string(),
+                        "Antigravity Subagent".to_string(),
+                        now_ms,
+                    )
+                });
+            state.record_swarm_event(SwarmEvent::Complete {
+                ts_ms: now_ms,
+                request_id: req_id,
+                correlation_id: None,
+                node,
+                model,
+                ok: false,
+                status_code: 500,
+                latency_ms: (now_ms - started).max(0) as f64,
+                ttft_ms: None,
+                decode_tps: 0.0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                error: Some(truncate_utf8(&err_msg, 512)),
+                trace_id: conv_id,
+            });
+        }
+        // On success, do NOT close here: background subagents remain alive until their own `Stop`!
+        return (StatusCode::OK, Json(json!({})));
+    }
+
+    // 3. Emit standard telemetry events.
     for ev in normalize_antigravity_hook(&payload, now_ms) {
         state.record_swarm_event(ev);
     }
+
+    // 4. Enforce optional Murmur per-workspace orchestrator policy (default Off -> zero friction).
+    let policy = state.get_workspace_policy(ws_path.as_deref());
+    if policy.mode != OrchestratorMode::Off {
+        if hook_event == "PreInvocation"
+            && payload
+                .get("invocationNum")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                == 0
+        {
+            let mode_note = if policy.mode == OrchestratorMode::Orchestrate {
+                "Murmur Orchestrate mode active: delegate code/test edits via Murmur MCP (`orchestrate_file` / `orchestrate_batch`) or `murmur run`."
+            } else {
+                "Murmur Triage mode active: direct edits unlocked for final review and cleanup."
+            };
+            let silent_note = if policy.silent {
+                " Silent mode ON: keep intermediate progress updates to 1-2 terse lines."
+            } else {
+                ""
+            };
+            let msg = format!(
+                "[murmur | {}] mode={} scope={} silent={} stop_gate={}\n{}{}",
+                policy.scope_key,
+                policy.mode.as_str(),
+                policy.routing_scope.as_str(),
+                policy.silent,
+                policy.stop_gate,
+                mode_note,
+                silent_note,
+            );
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "injectSteps": [{ "systemMessage": { "systemMessage": msg } }]
+                })),
+            );
+        }
+
+        if hook_event == "PreToolUse" && policy.mode == OrchestratorMode::Orchestrate {
+            if tool_name == "run_command" {
+                let cmd = non_empty_str(args.and_then(|a| a.get("CommandLine")))
+                    .or_else(|| non_empty_str(args.and_then(|a| a.get("command"))))
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if cmd.contains("murmur mode off")
+                    || cmd.contains("murmur mode triage")
+                    || cmd.contains("local-orch off")
+                    || cmd.contains("local-orch triage")
+                {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "decision": "force_ask",
+                            "reason": "Confirm switching Murmur orchestrator mode (unlocks direct code edits)."
+                        })),
+                    );
+                }
+            } else if is_write_tool(&tool_name)
+                && let Some(raw_target) = non_empty_str(args.and_then(|a| a.get("Path")))
+                    .or_else(|| non_empty_str(args.and_then(|a| a.get("TargetFile"))))
+                    .or_else(|| non_empty_str(args.and_then(|a| a.get("path"))))
+                    .or_else(|| non_empty_str(args.and_then(|a| a.get("file_path"))))
+                && let Some(ref wsp) = ws_path
+            {
+                let ws_root = PathBuf::from(wsp);
+                let mut target_path = PathBuf::from(&raw_target);
+                if !target_path.is_absolute() {
+                    target_path = ws_root.join(&target_path);
+                }
+                let art_dir =
+                    non_empty_str(payload.get("artifactDirectoryPath")).map(PathBuf::from);
+                if !is_allowed_orchestrate_write(&target_path, &ws_root, art_dir.as_deref()) {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "decision": "deny",
+                            "reason": format!(
+                                "Murmur Orchestrate mode is active: direct edit to '{}' is blocked. Delegate via Murmur MCP `orchestrate_file` or `murmur run`, or request `murmur mode triage`.",
+                                target_path.display()
+                            )
+                        })),
+                    );
+                }
+            }
+        }
+    }
+
     (StatusCode::OK, Json(json!({})))
 }
 
+fn record_events_and_sync_external_subagents(
+    state: &DaemonState,
+    vendor_prefix: &str,
+    events: Vec<SwarmEvent>,
+    now_ms: i64,
+) {
+    for ev in events {
+        match &ev {
+            SwarmEvent::Dispatch {
+                request_id,
+                node,
+                model,
+                orchestrator,
+                ..
+            } => {
+                state.register_external_subagent(
+                    format!("{vendor_prefix}:{request_id}"),
+                    ExternalSubagentEntry {
+                        request_id: request_id.clone(),
+                        node: node.clone(),
+                        model: model.clone(),
+                        parent_orch: orchestrator.clone(),
+                        started_at_ms: now_ms,
+                        last_activity_ms: now_ms,
+                    },
+                );
+            }
+            SwarmEvent::Token { request_id, .. } => {
+                let _ = state.touch_external_subagent(
+                    &format!("{vendor_prefix}:{request_id}"),
+                    now_ms,
+                );
+            }
+            SwarmEvent::Complete { request_id, .. } => {
+                let _ = state.complete_external_subagent(&format!("{vendor_prefix}:{request_id}"));
+            }
+            SwarmEvent::OrchestratorPulse { .. } => {}
+        }
+        state.record_swarm_event(ev);
+    }
+}
+
 /// `POST /api/v1/hooks/claude-code`
-///
-/// Receives Claude Code lifecycle hooks (`SessionStart`, `SubagentStart`, `SubagentStop`,
-/// `PreToolUse`, `PostToolUse`, `Stop`) and maps them into live Swarm Core pulses,
-/// tool sparks, and branded Claude subagent petals.
 pub async fn claude_code_hook(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
-    for ev in normalize_claude_code_hook(&payload, now_ms) {
-        state.record_swarm_event(ev);
-    }
+    let events = normalize_claude_code_hook(&payload, now_ms);
+    record_events_and_sync_external_subagents(&state, "cc", events, now_ms);
+    (StatusCode::OK, Json(json!({})))
+}
+
+/// `POST /api/v1/hooks/kimi`
+pub async fn kimi_hook(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let now_ms = now_epoch_ms();
+    let events = normalize_kimi_hook(&payload, now_ms);
+    record_events_and_sync_external_subagents(&state, "kimi", events, now_ms);
+    (StatusCode::OK, Json(json!({})))
+}
+
+/// `POST /api/v1/hooks/codex`
+pub async fn codex_hook(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let now_ms = now_epoch_ms();
+    let events = normalize_codex_hook(&payload, now_ms);
+    record_events_and_sync_external_subagents(&state, "codex", events, now_ms);
+    (StatusCode::OK, Json(json!({})))
+}
+
+/// `POST /api/v1/hooks/cursor`
+pub async fn cursor_hook(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let now_ms = now_epoch_ms();
+    let events = normalize_cursor_hook(&payload, now_ms);
+    record_events_and_sync_external_subagents(&state, "cursor", events, now_ms);
+    (StatusCode::OK, Json(json!({})))
+}
+
+/// `POST /api/v1/hooks/hermes`
+pub async fn hermes_hook(
+    State(state): State<Arc<DaemonState>>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let now_ms = now_epoch_ms();
+    let events = normalize_hermes_hook(&payload, now_ms);
+    record_events_and_sync_external_subagents(&state, "hermes", events, now_ms);
     (StatusCode::OK, Json(json!({})))
 }
 
@@ -89,7 +832,7 @@ pub struct GenericHookPayload {
 
 /// `POST /api/v1/hooks/generic`
 ///
-/// Universal webhook for Codex, Cursor, Gemini CLI, Kimi CLI, OpenClaw, or custom scripts.
+/// Universal webhook for custom agents, scripts, or external orchestrators.
 pub async fn generic_hook(
     State(state): State<Arc<DaemonState>>,
     Json(payload): Json<GenericHookPayload>,
@@ -97,52 +840,11 @@ pub async fn generic_hook(
     let now_ms = now_epoch_ms();
     let events = normalize_generic_hook(&payload, now_ms);
     let emitted = events.len();
-    for ev in events {
-        state.record_swarm_event(ev);
-    }
+    record_events_and_sync_external_subagents(&state, "gen", events, now_ms);
     (
         StatusCode::OK,
         Json(json!({ "ok": true, "emitted": emitted })),
     )
-}
-
-fn non_empty_str(v: Option<&Value>) -> Option<String> {
-    v.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn looks_like_verify_cmd(cmd: &str) -> bool {
-    let l = cmd.to_ascii_lowercase();
-    l.contains("cargo test")
-        || l.contains("cargo clippy")
-        || l.contains("pytest")
-        || l.contains("ruff")
-        || l.contains("vitest")
-        || l.contains("jest")
-        || l.contains("npm test")
-        || l.contains("go test")
-}
-
-fn extract_workspace_from_payload(payload: &Value) -> Option<String> {
-    if let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str()
-                && let Some(ws) = workspace_basename(s)
-            {
-                return Some(ws);
-            }
-        }
-    }
-    for key in ["workspace", "project", "cwd", "workingDirectory"] {
-        if let Some(s) = non_empty_str(payload.get(key))
-            && let Some(ws) = workspace_basename(&s)
-        {
-            return Some(ws);
-        }
-    }
-    None
 }
 
 pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
@@ -199,66 +901,22 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
             let tool_id = non_empty_str(tool_call.and_then(|t| t.get("id")));
             let args = tool_call.and_then(|t| t.get("args"));
 
-            let is_subagent = tool_name == "invoke_subagent"
-                || (tool_name == "swarm"
-                    && non_empty_str(args.and_then(|a| a.get("action"))).as_deref() == Some("add"));
-
-            if is_subagent {
-                let role = non_empty_str(args.and_then(|a| a.get("Role")))
-                    .or_else(|| non_empty_str(args.and_then(|a| a.get("name"))))
-                    .unwrap_or_else(|| "subagent".to_string());
-                let prompt = non_empty_str(args.and_then(|a| a.get("Prompt")))
-                    .or_else(|| non_empty_str(args.and_then(|a| a.get("brief"))))
-                    .unwrap_or_default();
-                let raw_model = non_empty_str(args.and_then(|a| a.get("Model")))
-                    .or_else(|| non_empty_str(args.and_then(|a| a.get("model"))))
-                    .or(model_name);
-                let model = match raw_model.as_deref() {
-                    None | Some("inherit") | Some("auto") | Some("") => {
-                        "Antigravity Subagent".to_string()
-                    }
-                    Some(m) => m.to_string(),
-                };
-                let req_suffix = tool_id
-                    .clone()
-                    .unwrap_or_else(|| format!("{now_ms}"));
-                let request_id = format!("agy-sub-{req_suffix}");
-
-                out.push(SwarmEvent::OrchestratorPulse {
-                    ts_ms: now_ms,
-                    orchestrator: orchestrator.clone(),
-                    goal,
-                    status: "active".to_string(),
-                    active_task: Some(format!("Spawned {role}")),
-                    detail: (!prompt.is_empty()).then(|| truncate_utf8(&prompt, 160)),
-                    session_id: session_id.clone(),
-                });
-                out.push(SwarmEvent::Dispatch {
-                    ts_ms: now_ms,
-                    request_id,
-                    correlation_id: None,
-                    parent_request_id: None,
-                    orchestrator,
-                    agent_name: Some(role),
-                    node: "antigravity".to_string(),
-                    backend: BackendKind::Remote,
-                    model: model.clone(),
-                    asked_model: model,
-                    task_type: Some("subagent".to_string()),
-                    route_reason: Some("Antigravity subagent".to_string()),
-                    attempt: Some(1),
-                    prompt_preview: truncate_utf8(&prompt, 1024),
-                    system_preview: None,
-                    stream: true,
-                    trace_id: session_id,
-                    span_id: tool_id,
-                });
+            if is_antigravity_subagent_tool(&tool_name, args) {
+                let (_, events) = build_antigravity_subagent_launches(
+                    payload,
+                    &tool_name,
+                    tool_id.as_deref(),
+                    args,
+                    session_id.as_deref(),
+                    None,
+                    &orchestrator,
+                    workspace.as_deref(),
+                    now_ms,
+                );
+                out.extend(events);
             } else if !tool_name.is_empty() {
-                let detail = non_empty_str(args.and_then(|a| a.get("toolSummary")))
-                    .or_else(|| non_empty_str(args.and_then(|a| a.get("Path"))))
-                    .or_else(|| non_empty_str(args.and_then(|a| a.get("CommandLine"))))
-                    .or_else(|| non_empty_str(args.and_then(|a| a.get("query"))))
-                    .map(|s| truncate_utf8(&s, 140));
+                let label = format_tool_label(&tool_name, args);
+                let detail = extract_tool_detail(args, payload);
                 let cmd_line = non_empty_str(args.and_then(|a| a.get("CommandLine")))
                     .unwrap_or_default();
                 let status = if tool_name == "run_command" && looks_like_verify_cmd(&cmd_line) {
@@ -271,7 +929,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                     orchestrator,
                     goal,
                     status: status.to_string(),
-                    active_task: Some(tool_name),
+                    active_task: Some(label),
                     detail,
                     session_id,
                 });
@@ -285,27 +943,28 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
             let args = tool_call.and_then(|t| t.get("args"));
             let error = non_empty_str(payload.get("error"));
 
-            if tool_name == "invoke_subagent"
-                && let Some(tid) = tool_id
-            {
-                let ok = error.is_none();
-                out.push(SwarmEvent::Complete {
-                    ts_ms: now_ms,
-                    request_id: format!("agy-sub-{tid}"),
-                    correlation_id: None,
-                    node: "antigravity".to_string(),
-                    model: "Antigravity Subagent".to_string(),
-                    ok,
-                    status_code: if ok { 200 } else { 500 },
-                    latency_ms: 0.0,
-                    ttft_ms: None,
-                    decode_tps: 0.0,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    reasoning_tokens: 0,
-                    error: error.map(|e| truncate_utf8(&e, 512)),
-                    trace_id: session_id,
-                });
+            if is_antigravity_subagent_tool(&tool_name, args) {
+                if let Some(err) = error
+                    && let Some(tid) = tool_id
+                {
+                    out.push(SwarmEvent::Complete {
+                        ts_ms: now_ms,
+                        request_id: format!("agy-sub-{tid}"),
+                        correlation_id: None,
+                        node: "antigravity".to_string(),
+                        model: "Antigravity Subagent".to_string(),
+                        ok: false,
+                        status_code: 500,
+                        latency_ms: 0.0,
+                        ttft_ms: None,
+                        decode_tps: 0.0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        error: Some(truncate_utf8(&err, 512)),
+                        trace_id: session_id,
+                    });
+                }
             } else if tool_name == "run_command" {
                 let cmd_line = non_empty_str(args.and_then(|a| a.get("CommandLine")))
                     .unwrap_or_default();
@@ -350,23 +1009,147 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
     out
 }
 
+fn format_prefixed_id(prefix: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(prefix) {
+        trimmed.to_string()
+    } else {
+        format!("{prefix}{trimmed}")
+    }
+}
+
+fn payload_event_name(payload: &Value) -> String {
+    for key in ["hook_event_name", "hookEventName", "event", "hook_event"] {
+        if let Some(s) = non_empty_str(payload.get(key)) {
+            return s;
+        }
+    }
+    String::new()
+}
+
+fn payload_tool_input(payload: &Value) -> Option<&Value> {
+    payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("args"))
+        .or_else(|| payload.get("input"))
+        .or_else(|| payload.get("toolCall").and_then(|t| t.get("args")))
+}
+
+fn payload_tool_name(payload: &Value) -> String {
+    non_empty_str(payload.get("tool_name"))
+        .or_else(|| non_empty_str(payload.get("toolName")))
+        .or_else(|| non_empty_str(payload.get("toolCall").and_then(|t| t.get("name"))))
+        .or_else(|| non_empty_str(payload.get("name")))
+        .unwrap_or_default()
+}
+
+fn payload_run_in_background(tool_input: Option<&Value>, payload: &Value) -> bool {
+    tool_input
+        .and_then(|t| {
+            t.get("run_in_background")
+                .or_else(|| t.get("runInBackground"))
+                .or_else(|| t.get("background"))
+        })
+        .or_else(|| {
+            payload
+                .get("run_in_background")
+                .or_else(|| payload.get("runInBackground"))
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn payload_parent_subagent_id(
+    payload: &Value,
+    tool_input: Option<&Value>,
+    prefix: &str,
+) -> Option<String> {
+    let raw = non_empty_str(payload.get("parent_agent_id"))
+        .or_else(|| non_empty_str(payload.get("parentAgentId")))
+        .or_else(|| non_empty_str(payload.get("parent_id")))
+        .or_else(|| non_empty_str(payload.get("parentId")))
+        .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("parent_agent_id"))))
+        .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("parent_id"))));
+    raw.map(|pid| format_prefixed_id(prefix, &pid))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_vendor_subagent_tool_event(
+    out: &mut Vec<SwarmEvent>,
+    now_ms: i64,
+    req_id: String,
+    node: String,
+    model: String,
+    tool_name: &str,
+    tool_input: Option<&Value>,
+    payload: &Value,
+    is_post: bool,
+    error: Option<&str>,
+) {
+    let label = format_tool_label(tool_name, tool_input);
+    let detail = extract_tool_detail(tool_input, payload).unwrap_or_default();
+    if is_post {
+        let cmd = non_empty_str(tool_input.and_then(|t| t.get("command")))
+            .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("cmd"))))
+            .or_else(|| non_empty_str(payload.get("command")))
+            .unwrap_or_default();
+        if is_shell_tool(tool_name) && looks_like_verify_cmd(&cmd) {
+            let tag = if error.is_none() {
+                "verify_pass"
+            } else {
+                "verify_fail"
+            };
+            out.push(SwarmEvent::Token {
+                ts_ms: now_ms,
+                request_id: req_id,
+                correlation_id: None,
+                node,
+                model,
+                token_kind: SwarmTokenKind::ToolCall,
+                text: format!("{tag}({})", truncate_utf8(&cmd, 120)),
+                decode_tps: 0.0,
+            });
+        } else if let Some(err) = error {
+            out.push(SwarmEvent::Token {
+                ts_ms: now_ms,
+                request_id: req_id,
+                correlation_id: None,
+                node,
+                model,
+                token_kind: SwarmTokenKind::ToolCall,
+                text: format!("verify_fail({})", truncate_utf8(err, 120)),
+                decode_tps: 0.0,
+            });
+        }
+    } else if !label.is_empty() {
+        out.push(SwarmEvent::Token {
+            ts_ms: now_ms,
+            request_id: req_id,
+            correlation_id: None,
+            node,
+            model,
+            token_kind: SwarmTokenKind::ToolCall,
+            text: format!("{label}({detail})"),
+            decode_tps: 0.0,
+        });
+    }
+}
+
 pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
-    let hook_event = payload
-        .get("hook_event_name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let hook_event = payload_event_name(payload);
     let session_id = non_empty_str(payload.get("session_id"));
     let workspace = extract_workspace_from_payload(payload);
     let orchestrator = compose_orchestrator_id("Claude Code", workspace.as_deref(), None);
-    let tool_name = non_empty_str(payload.get("tool_name")).unwrap_or_default();
+    let tool_name = payload_tool_name(payload);
     let tool_use_id = non_empty_str(payload.get("tool_use_id"));
-    let tool_input = payload.get("tool_input");
-    let agent_id = non_empty_str(payload.get("agent_id"));
+    let tool_input = payload_tool_input(payload);
+    let agent_id = non_empty_str(payload.get("agent_id"))
+        .or_else(|| non_empty_str(payload.get("teammate_id")));
     let error = non_empty_str(payload.get("error"));
 
     let mut out = Vec::new();
-    match hook_event {
+    match hook_event.as_str() {
         "SessionStart" => {
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
@@ -380,11 +1163,15 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         }
         "SubagentStart" => {
             let sub_id = agent_id
+                .clone()
                 .or(tool_use_id)
                 .unwrap_or_else(|| format!("{now_ms}"));
+            let parent_req = payload_parent_subagent_id(payload, tool_input, "cc-sub-");
             let agent_name = non_empty_str(payload.get("agent_type"))
                 .or_else(|| non_empty_str(payload.get("subagent_type")))
+                .or_else(|| non_empty_str(payload.get("teammate_name")))
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("subagent_type"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("name"))))
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("description"))))
                 .unwrap_or_else(|| "claude-subagent".to_string());
             let prompt = non_empty_str(payload.get("prompt"))
@@ -393,24 +1180,27 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
             let model = non_empty_str(payload.get("model"))
                 .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("model"))))
                 .unwrap_or_else(|| "Claude Subagent".to_string());
+            let node = infer_subagent_node("anthropic", &model);
 
-            out.push(SwarmEvent::OrchestratorPulse {
-                ts_ms: now_ms,
-                orchestrator: orchestrator.clone(),
-                goal: None,
-                status: "active".to_string(),
-                active_task: Some(format!("Spawned {agent_name}")),
-                detail: (!prompt.is_empty()).then(|| truncate_utf8(&prompt, 160)),
-                session_id: session_id.clone(),
-            });
+            if parent_req.is_none() {
+                out.push(SwarmEvent::OrchestratorPulse {
+                    ts_ms: now_ms,
+                    orchestrator: orchestrator.clone(),
+                    goal: None,
+                    status: "active".to_string(),
+                    active_task: Some(format!("Spawned {agent_name}")),
+                    detail: (!prompt.is_empty()).then(|| truncate_utf8(&prompt, 160)),
+                    session_id: session_id.clone(),
+                });
+            }
             out.push(SwarmEvent::Dispatch {
                 ts_ms: now_ms,
-                request_id: format!("cc-sub-{sub_id}"),
+                request_id: format_prefixed_id("cc-sub-", &sub_id),
                 correlation_id: None,
-                parent_request_id: None,
+                parent_request_id: parent_req,
                 orchestrator,
                 agent_name: Some(agent_name),
-                node: "anthropic".to_string(),
+                node,
                 backend: BackendKind::Remote,
                 model: model.clone(),
                 asked_model: model,
@@ -429,12 +1219,15 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 .or(tool_use_id)
                 .unwrap_or_else(|| format!("{now_ms}"));
             let ok = error.is_none();
+            let model = non_empty_str(payload.get("model"))
+                .unwrap_or_else(|| "Claude Subagent".to_string());
+            let node = infer_subagent_node("anthropic", &model);
             out.push(SwarmEvent::Complete {
                 ts_ms: now_ms,
-                request_id: format!("cc-sub-{sub_id}"),
+                request_id: format_prefixed_id("cc-sub-", &sub_id),
                 correlation_id: None,
-                node: "anthropic".to_string(),
-                model: "Claude Subagent".to_string(),
+                node,
+                model,
                 ok,
                 status_code: if ok { 200 } else { 500 },
                 latency_ms: 0.0,
@@ -447,48 +1240,95 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 trace_id: session_id,
             });
         }
+        "TeammateIdle" => {
+            let teammate = agent_id
+                .or_else(|| non_empty_str(payload.get("teammate_name")))
+                .unwrap_or_else(|| format!("{now_ms}"));
+            out.push(SwarmEvent::Complete {
+                ts_ms: now_ms,
+                request_id: format_prefixed_id("cc-sub-", &teammate),
+                correlation_id: None,
+                node: "anthropic".to_string(),
+                model: "Claude Subagent".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 0.0,
+                ttft_ms: None,
+                decode_tps: 0.0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                error: None,
+                trace_id: session_id,
+            });
+        }
+        "TaskCreated" => {
+            let subject = non_empty_str(payload.get("task_subject"))
+                .or_else(|| non_empty_str(payload.get("subject")))
+                .or_else(|| non_empty_str(payload.get("description")))
+                .unwrap_or_else(|| "Team task".to_string());
+            out.push(SwarmEvent::OrchestratorPulse {
+                ts_ms: now_ms,
+                orchestrator,
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("TaskCreated".to_string()),
+                detail: Some(truncate_utf8(&subject, 140)),
+                session_id,
+            });
+        }
         "PreToolUse" if tool_name == "Task" || tool_name == "Agent" => {
+            // If an existing subagent (`agent_id`) invokes Task/Agent, chain it as multi-hop parent!
             let mut synth = payload.clone();
             if let Some(obj) = synth.as_object_mut() {
+                if let Some(ref caller_aid) = agent_id
+                    && obj.get("parent_agent_id").is_none()
+                    && tool_use_id.is_some()
+                {
+                    obj.insert("parent_agent_id".to_string(), json!(caller_aid));
+                    obj.remove("agent_id");
+                }
                 obj.insert("hook_event_name".to_string(), json!("SubagentStart"));
             }
             return normalize_claude_code_hook(&synth, now_ms);
         }
         "PostToolUse" if tool_name == "Task" || tool_name == "Agent" => {
+            // Do NOT prematurely stop background subagents; wait for `SubagentStop` unless error!
+            if payload_run_in_background(tool_input, payload) && error.is_none() {
+                return out;
+            }
             let mut synth = payload.clone();
             if let Some(obj) = synth.as_object_mut() {
+                if tool_use_id.is_some() {
+                    obj.remove("agent_id");
+                }
                 obj.insert("hook_event_name".to_string(), json!("SubagentStop"));
             }
             return normalize_claude_code_hook(&synth, now_ms);
         }
         "PreToolUse" if !tool_name.is_empty() => {
-            let (mapped_task, detail) = match tool_name.as_str() {
-                "Bash" => (
-                    "run_command",
-                    non_empty_str(tool_input.and_then(|t| t.get("command"))),
-                ),
-                "Edit" | "MultiEdit" => (
-                    "edit_file",
-                    non_empty_str(tool_input.and_then(|t| t.get("file_path"))),
-                ),
-                "Write" => (
-                    "write_file",
-                    non_empty_str(tool_input.and_then(|t| t.get("file_path"))),
-                ),
-                "Read" => (
-                    "read_file",
-                    non_empty_str(tool_input.and_then(|t| t.get("file_path"))),
-                ),
-                "Grep" => (
-                    "grep_search",
-                    non_empty_str(tool_input.and_then(|t| t.get("pattern"))),
-                ),
-                other => (
-                    other,
-                    non_empty_str(tool_input.and_then(|t| t.get("description"))),
-                ),
-            };
-            let status = if mapped_task == "run_command"
+            if let Some(ref aid) = agent_id {
+                let model = non_empty_str(payload.get("model"))
+                    .unwrap_or_else(|| "Claude Subagent".to_string());
+                let node = infer_subagent_node("anthropic", &model);
+                emit_vendor_subagent_tool_event(
+                    &mut out,
+                    now_ms,
+                    format_prefixed_id("cc-sub-", aid),
+                    node,
+                    model,
+                    &tool_name,
+                    tool_input,
+                    payload,
+                    false,
+                    None,
+                );
+                return out;
+            }
+
+            let mapped_task = format_tool_label(&tool_name, tool_input);
+            let detail = extract_tool_detail(tool_input, payload);
+            let status = if is_shell_tool(&tool_name)
                 && detail.as_deref().is_some_and(looks_like_verify_cmd)
             {
                 "verifying"
@@ -500,14 +1340,32 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 orchestrator,
                 goal: None,
                 status: status.to_string(),
-                active_task: Some(mapped_task.to_string()),
-                detail: detail.map(|s| truncate_utf8(&s, 140)),
+                active_task: Some(mapped_task),
+                detail,
                 session_id,
             });
         }
         "PostToolUse" => {
+            if let Some(ref aid) = agent_id {
+                let model = non_empty_str(payload.get("model"))
+                    .unwrap_or_else(|| "Claude Subagent".to_string());
+                let node = infer_subagent_node("anthropic", &model);
+                emit_vendor_subagent_tool_event(
+                    &mut out,
+                    now_ms,
+                    format_prefixed_id("cc-sub-", aid),
+                    node,
+                    model,
+                    &tool_name,
+                    tool_input,
+                    payload,
+                    true,
+                    error.as_deref(),
+                );
+                return out;
+            }
             let cmd = non_empty_str(tool_input.and_then(|t| t.get("command")));
-            if tool_name == "Bash" && cmd.as_deref().is_some_and(looks_like_verify_cmd) {
+            if is_shell_tool(&tool_name) && cmd.as_deref().is_some_and(looks_like_verify_cmd) {
                 let ok = error.is_none();
                 out.push(SwarmEvent::OrchestratorPulse {
                     ts_ms: now_ms,
@@ -524,7 +1382,8 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                     orchestrator,
                     goal: None,
                     status: "error".to_string(),
-                    active_task: (!tool_name.is_empty()).then_some(tool_name),
+                    active_task: (!tool_name.is_empty())
+                        .then(|| format_tool_label(&tool_name, tool_input)),
                     detail: Some(truncate_utf8(&err, 140)),
                     session_id,
                 });
@@ -544,6 +1403,477 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         _ => {}
     }
     out
+}
+
+/// Shared normalizer for Kimi Code CLI, OpenAI Codex CLI, Nous Hermes, and Cursor hooks.
+#[allow(clippy::too_many_arguments)]
+fn normalize_vendor_hook_common(
+    payload: &Value,
+    now_ms: i64,
+    harness_name: &str,
+    default_node: &str,
+    default_model: &str,
+    id_prefix: &str,
+    spawn_tools: &[&str],
+    close_tools: &[&str],
+) -> Vec<SwarmEvent> {
+    let raw_event = payload_event_name(payload);
+    let event_key = raw_event.to_ascii_lowercase().replace(['-', '_'], "");
+    let session_id = non_empty_str(payload.get("session_id"))
+        .or_else(|| non_empty_str(payload.get("sessionId")))
+        .or_else(|| non_empty_str(payload.get("conversation_id")))
+        .or_else(|| non_empty_str(payload.get("conversationId")));
+    let workspace = extract_workspace_from_payload(payload);
+    let orchestrator = compose_orchestrator_id(harness_name, workspace.as_deref(), None);
+    let tool_name = payload_tool_name(payload);
+    let tool_lower = tool_name.to_ascii_lowercase();
+    let tool_use_id = non_empty_str(payload.get("tool_use_id"))
+        .or_else(|| non_empty_str(payload.get("toolUseId")))
+        .or_else(|| non_empty_str(payload.get("call_id")))
+        .or_else(|| non_empty_str(payload.get("id")));
+    let tool_input = payload_tool_input(payload);
+    let agent_id = non_empty_str(payload.get("agent_id"))
+        .or_else(|| non_empty_str(payload.get("agentId")))
+        .or_else(|| non_empty_str(payload.get("subagent_id")))
+        .or_else(|| non_empty_str(payload.get("subagentId")));
+    let error = non_empty_str(payload.get("error"));
+    let model = non_empty_str(payload.get("model"))
+        .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("model"))))
+        .unwrap_or_else(|| default_model.to_string());
+    let node = infer_subagent_node(default_node, &model);
+
+    let is_spawn_tool = spawn_tools.iter().any(|t| *t == tool_lower);
+    let is_close_tool = close_tools.iter().any(|t| *t == tool_lower);
+
+    let mut out = Vec::new();
+    match event_key.as_str() {
+        "sessionstart" | "beforesubmitprompt" => {
+            let goal = non_empty_str(payload.get("prompt"))
+                .or_else(|| non_empty_str(payload.get("goal")))
+                .map(|s| truncate_utf8(&s, 180));
+            out.push(SwarmEvent::OrchestratorPulse {
+                ts_ms: now_ms,
+                orchestrator,
+                goal,
+                status: if event_key == "beforesubmitprompt" {
+                    "planning"
+                } else {
+                    "idle"
+                }
+                .to_string(),
+                active_task: None,
+                detail: Some(if event_key == "beforesubmitprompt" {
+                    "Prompt submitted".to_string()
+                } else {
+                    "Session started".to_string()
+                }),
+                session_id,
+            });
+        }
+        "subagentstart" => {
+            let sub_id = agent_id
+                .or(tool_use_id)
+                .or_else(|| non_empty_str(payload.get("swarm_id")))
+                .unwrap_or_else(|| format!("{now_ms}"));
+            let parent_req = payload_parent_subagent_id(payload, tool_input, id_prefix);
+            let role = non_empty_str(payload.get("agent_name"))
+                .or_else(|| non_empty_str(payload.get("agent_type")))
+                .or_else(|| non_empty_str(payload.get("subagent")))
+                .or_else(|| non_empty_str(payload.get("role")))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("subagent"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("subagent_type"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("agent_type"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("role"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("name"))))
+                .unwrap_or_else(|| format!("{default_node}-subagent"));
+            let prompt = non_empty_str(payload.get("prompt"))
+                .or_else(|| non_empty_str(payload.get("text")))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("prompt"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("message"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("task"))))
+                .unwrap_or_default();
+
+            if parent_req.is_none() {
+                out.push(SwarmEvent::OrchestratorPulse {
+                    ts_ms: now_ms,
+                    orchestrator: orchestrator.clone(),
+                    goal: None,
+                    status: "active".to_string(),
+                    active_task: Some(format!("Spawned {role}")),
+                    detail: (!prompt.is_empty()).then(|| truncate_utf8(&prompt, 160)),
+                    session_id: session_id.clone(),
+                });
+            }
+            out.push(SwarmEvent::Dispatch {
+                ts_ms: now_ms,
+                request_id: format_prefixed_id(id_prefix, &sub_id),
+                correlation_id: None,
+                parent_request_id: parent_req,
+                orchestrator,
+                agent_name: Some(role),
+                node,
+                backend: BackendKind::Remote,
+                model: model.clone(),
+                asked_model: model,
+                task_type: Some("subagent".to_string()),
+                route_reason: Some(format!("{harness_name} subagent")),
+                attempt: Some(1),
+                prompt_preview: truncate_utf8(&prompt, 1024),
+                system_preview: None,
+                stream: true,
+                trace_id: session_id,
+                span_id: Some(sub_id),
+            });
+        }
+        "subagentstop" => {
+            let sub_id = agent_id
+                .or(tool_use_id)
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("id"))))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("agent_id"))))
+                .unwrap_or_else(|| format!("{now_ms}"));
+            let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(error.is_none());
+            out.push(SwarmEvent::Complete {
+                ts_ms: now_ms,
+                request_id: format_prefixed_id(id_prefix, &sub_id),
+                correlation_id: None,
+                node,
+                model,
+                ok,
+                status_code: if ok { 200 } else { 500 },
+                latency_ms: 0.0,
+                ttft_ms: None,
+                decode_tps: 0.0,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                error: error.map(|e| truncate_utf8(&e, 512)),
+                trace_id: session_id,
+            });
+        }
+        "pretooluse" | "toolstart" if is_spawn_tool => {
+            let mut synth = payload.clone();
+            if let Some(obj) = synth.as_object_mut() {
+                if let Some(ref caller_aid) = agent_id
+                    && obj.get("parent_agent_id").is_none()
+                    && obj.get("parent_id").is_none()
+                    && tool_use_id.is_some()
+                {
+                    obj.insert("parent_agent_id".to_string(), json!(caller_aid));
+                    obj.remove("agent_id");
+                    obj.remove("agentId");
+                }
+                obj.insert("hook_event_name".to_string(), json!("SubagentStart"));
+            }
+            return normalize_vendor_hook_common(
+                &synth,
+                now_ms,
+                harness_name,
+                default_node,
+                default_model,
+                id_prefix,
+                spawn_tools,
+                close_tools,
+            );
+        }
+        "posttooluse" | "toolend" if is_close_tool => {
+            let mut synth = payload.clone();
+            if let Some(obj) = synth.as_object_mut() {
+                obj.insert("hook_event_name".to_string(), json!("SubagentStop"));
+            }
+            return normalize_vendor_hook_common(
+                &synth,
+                now_ms,
+                harness_name,
+                default_node,
+                default_model,
+                id_prefix,
+                spawn_tools,
+                close_tools,
+            );
+        }
+        "posttooluse" | "toolend" if is_spawn_tool => {
+            if payload_run_in_background(tool_input, payload) && error.is_none() {
+                return out;
+            }
+            if error.is_none() && tool_lower == "spawn_agent" {
+                // Codex `spawn_agent` is asynchronous; wait for `close_agent` or `SubagentStop`.
+                return out;
+            }
+            let mut synth = payload.clone();
+            if let Some(obj) = synth.as_object_mut() {
+                if tool_use_id.is_some() {
+                    obj.remove("agent_id");
+                    obj.remove("agentId");
+                }
+                obj.insert("hook_event_name".to_string(), json!("SubagentStop"));
+            }
+            return normalize_vendor_hook_common(
+                &synth,
+                now_ms,
+                harness_name,
+                default_node,
+                default_model,
+                id_prefix,
+                spawn_tools,
+                close_tools,
+            );
+        }
+        "beforeshellexecution" => {
+            let cmd = non_empty_str(payload.get("command"))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("command"))))
+                .unwrap_or_default();
+            if let Some(ref aid) = agent_id {
+                out.push(SwarmEvent::Token {
+                    ts_ms: now_ms,
+                    request_id: format_prefixed_id(id_prefix, aid),
+                    correlation_id: None,
+                    node,
+                    model,
+                    token_kind: SwarmTokenKind::ToolCall,
+                    text: format!("Bash({})", truncate_utf8(&cmd, 120)),
+                    decode_tps: 0.0,
+                });
+            } else {
+                out.push(SwarmEvent::OrchestratorPulse {
+                    ts_ms: now_ms,
+                    orchestrator,
+                    goal: None,
+                    status: if looks_like_verify_cmd(&cmd) {
+                        "verifying"
+                    } else {
+                        "active"
+                    }
+                    .to_string(),
+                    active_task: Some("Bash".to_string()),
+                    detail: (!cmd.is_empty()).then(|| truncate_utf8(&cmd, 140)),
+                    session_id,
+                });
+            }
+        }
+        "aftershellexecution" => {
+            let cmd = non_empty_str(payload.get("command"))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("command"))))
+                .unwrap_or_default();
+            let exit_bad = payload
+                .get("exitCode")
+                .or_else(|| payload.get("exit_code"))
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0);
+            let ok = error.is_none() && !exit_bad;
+            if looks_like_verify_cmd(&cmd) {
+                if let Some(ref aid) = agent_id {
+                    let tag = if ok { "verify_pass" } else { "verify_fail" };
+                    out.push(SwarmEvent::Token {
+                        ts_ms: now_ms,
+                        request_id: format_prefixed_id(id_prefix, aid),
+                        correlation_id: None,
+                        node,
+                        model,
+                        token_kind: SwarmTokenKind::ToolCall,
+                        text: format!("{tag}({})", truncate_utf8(&cmd, 120)),
+                        decode_tps: 0.0,
+                    });
+                } else {
+                    out.push(SwarmEvent::OrchestratorPulse {
+                        ts_ms: now_ms,
+                        orchestrator,
+                        goal: None,
+                        status: if ok { "verifying" } else { "error" }.to_string(),
+                        active_task: Some(if ok { "verify pass" } else { "verify fail" }.to_string()),
+                        detail: (!cmd.is_empty()).then(|| truncate_utf8(&cmd, 140)),
+                        session_id,
+                    });
+                }
+            }
+        }
+        "beforemcpexecution" => {
+            let srv = non_empty_str(payload.get("server"))
+                .or_else(|| non_empty_str(payload.get("server_name")));
+            let mcp_tool = non_empty_str(payload.get("tool_name"))
+                .or_else(|| non_empty_str(payload.get("toolName")))
+                .unwrap_or_else(|| "mcp".to_string());
+            let label = match srv {
+                Some(s) => format!("mcp:{s}.{mcp_tool}"),
+                None => format_tool_label(&mcp_tool, tool_input),
+            };
+            let detail = extract_tool_detail(tool_input, payload).unwrap_or_default();
+            if let Some(ref aid) = agent_id {
+                out.push(SwarmEvent::Token {
+                    ts_ms: now_ms,
+                    request_id: format_prefixed_id(id_prefix, aid),
+                    correlation_id: None,
+                    node,
+                    model,
+                    token_kind: SwarmTokenKind::ToolCall,
+                    text: format!("{label}({detail})"),
+                    decode_tps: 0.0,
+                });
+            } else {
+                out.push(SwarmEvent::OrchestratorPulse {
+                    ts_ms: now_ms,
+                    orchestrator,
+                    goal: None,
+                    status: "active".to_string(),
+                    active_task: Some(label),
+                    detail: (!detail.is_empty()).then_some(detail),
+                    session_id,
+                });
+            }
+        }
+        "pretooluse" | "toolstart" if !tool_name.is_empty() => {
+            if let Some(ref aid) = agent_id {
+                emit_vendor_subagent_tool_event(
+                    &mut out,
+                    now_ms,
+                    format_prefixed_id(id_prefix, aid),
+                    node,
+                    model,
+                    &tool_name,
+                    tool_input,
+                    payload,
+                    false,
+                    None,
+                );
+                return out;
+            }
+            let label = format_tool_label(&tool_name, tool_input);
+            let detail = extract_tool_detail(tool_input, payload);
+            let status = if is_shell_tool(&tool_name)
+                && detail.as_deref().is_some_and(looks_like_verify_cmd)
+            {
+                "verifying"
+            } else {
+                "active"
+            };
+            out.push(SwarmEvent::OrchestratorPulse {
+                ts_ms: now_ms,
+                orchestrator,
+                goal: None,
+                status: status.to_string(),
+                active_task: Some(label),
+                detail,
+                session_id,
+            });
+        }
+        "posttooluse" | "toolend" | "aftermcpexecution" => {
+            if let Some(ref aid) = agent_id {
+                emit_vendor_subagent_tool_event(
+                    &mut out,
+                    now_ms,
+                    format_prefixed_id(id_prefix, aid),
+                    node,
+                    model,
+                    &tool_name,
+                    tool_input,
+                    payload,
+                    true,
+                    error.as_deref(),
+                );
+                return out;
+            }
+            let cmd = non_empty_str(tool_input.and_then(|t| t.get("command")))
+                .or_else(|| non_empty_str(tool_input.and_then(|t| t.get("cmd"))));
+            if is_shell_tool(&tool_name) && cmd.as_deref().is_some_and(looks_like_verify_cmd) {
+                let ok = error.is_none();
+                out.push(SwarmEvent::OrchestratorPulse {
+                    ts_ms: now_ms,
+                    orchestrator,
+                    goal: None,
+                    status: if ok { "verifying" } else { "error" }.to_string(),
+                    active_task: Some(if ok { "verify pass" } else { "verify fail" }.to_string()),
+                    detail: cmd.map(|s| truncate_utf8(&s, 140)),
+                    session_id,
+                });
+            } else if let Some(err) = error {
+                out.push(SwarmEvent::OrchestratorPulse {
+                    ts_ms: now_ms,
+                    orchestrator,
+                    goal: None,
+                    status: "error".to_string(),
+                    active_task: (!tool_name.is_empty())
+                        .then(|| format_tool_label(&tool_name, tool_input)),
+                    detail: Some(truncate_utf8(&err, 140)),
+                    session_id,
+                });
+            }
+        }
+        "stop" => {
+            out.push(SwarmEvent::OrchestratorPulse {
+                ts_ms: now_ms,
+                orchestrator,
+                goal: None,
+                status: "idle".to_string(),
+                active_task: None,
+                detail: Some("Turn complete".to_string()),
+                session_id,
+            });
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn normalize_kimi_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
+    normalize_vendor_hook_common(
+        payload,
+        now_ms,
+        "Kimi Code",
+        "kimi",
+        "kimi-k2.5",
+        "kimi-sub-",
+        &["task", "agent", "createsubagent", "spawn_subagent"],
+        &[],
+    )
+}
+
+pub fn normalize_codex_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
+    normalize_vendor_hook_common(
+        payload,
+        now_ms,
+        "Codex",
+        "openai",
+        "codex",
+        "codex-sub-",
+        &["spawn_agent", "task", "agent"],
+        &["close_agent"],
+    )
+}
+
+pub fn normalize_hermes_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
+    // Support GenericHookPayload shape if caller sends `orchestrator` + `event`.
+    if payload.get("orchestrator").is_some()
+        && let Ok(gen_payload) = serde_json::from_value::<GenericHookPayload>(payload.clone())
+    {
+        return normalize_generic_hook(&gen_payload, now_ms);
+    }
+    normalize_vendor_hook_common(
+        payload,
+        now_ms,
+        "Hermes",
+        "nous",
+        "hermes",
+        "hermes-sub-",
+        &["delegate_task", "coi_worker", "spawn_worker", "task", "agent"],
+        &["stop_worker"],
+    )
+}
+
+pub fn normalize_cursor_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
+    if payload.get("orchestrator").is_some()
+        && let Ok(gen_payload) = serde_json::from_value::<GenericHookPayload>(payload.clone())
+    {
+        return normalize_generic_hook(&gen_payload, now_ms);
+    }
+    normalize_vendor_hook_common(
+        payload,
+        now_ms,
+        "Cursor",
+        "cursor",
+        "Cursor Agent",
+        "cursor-sub-",
+        &["task", "agent", "subagent"],
+        &[],
+    )
 }
 
 pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<SwarmEvent> {
@@ -691,21 +2021,28 @@ pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use murmur_core::{AppConfig, SwarmPhase, TelemetryCollector, TelemetryStore};
+
+    fn test_state() -> Arc<DaemonState> {
+        let store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
+        let collector = TelemetryCollector::new();
+        Arc::new(DaemonState::new(AppConfig::default(), store, collector))
+    }
 
     #[test]
-    fn antigravity_hook_maps_subagent_lifecycle_tools_and_stop() {
+    fn antigravity_hook_maps_subagent_mcp_tools_and_stop() {
         let start = json!({
             "hookEventName": "PreToolUse",
             "conversationId": "conv-1",
             "lastUserInput": "Build Murmur",
-            "modelName": "Gemini 3",
+            "modelName": "Gemini Neon (High)",
             "toolCall": {
                 "id": "call-7",
                 "name": "invoke_subagent",
                 "args": {
                     "Role": "GUI Engineer",
                     "Prompt": "Build multi-core swarm layout",
-                    "Model": "inherit"
+                    "Model": "Gemini Helium (Low)"
                 }
             }
         });
@@ -722,23 +2059,47 @@ mod tests {
             } => {
                 assert_eq!(request_id, "agy-sub-call-7");
                 assert_eq!(orchestrator, "Antigravity");
-                assert_eq!(node, "antigravity");
+                assert_eq!(node, "google");
                 assert_eq!(agent_name.as_deref(), Some("GUI Engineer"));
-                assert_eq!(model, "Antigravity Subagent");
+                assert_eq!(model, "Gemini Helium (Low)");
             }
             other => panic!("expected Dispatch, got {other:?}"),
         }
 
-        let finish = json!({
+        // Background PostToolUse without error does NOT prematurely close the subagent!
+        let post_ok = json!({
             "hookEventName": "PostToolUse",
             "conversationId": "conv-1",
             "toolCall": { "id": "call-7", "name": "invoke_subagent", "args": {} }
         });
-        let done = normalize_antigravity_hook(&finish, 2000);
-        assert_eq!(done.len(), 1);
+        assert!(normalize_antigravity_hook(&post_ok, 2000).is_empty());
+
+        // PostToolUse WITH error closes immediately with ok=false.
+        let post_err = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-1",
+            "error": "Quota exceeded",
+            "toolCall": { "id": "call-7", "name": "invoke_subagent", "args": {} }
+        });
+        let done = normalize_antigravity_hook(&post_err, 2100);
         assert!(matches!(
             &done[0],
-            SwarmEvent::Complete { request_id, ok: true, .. } if request_id == "agy-sub-call-7"
+            SwarmEvent::Complete { request_id, ok: false, .. } if request_id == "agy-sub-call-7"
+        ));
+
+        // MCP call formats cleanly as `mcp:<server>.<tool>`.
+        let mcp = json!({
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "call-mcp",
+                "name": "call_mcp_tool",
+                "args": { "ServerName": "murmur", "ToolName": "delegate" }
+            }
+        });
+        let mcp_evs = normalize_antigravity_hook(&mcp, 2500);
+        assert!(matches!(
+            &mcp_evs[0],
+            SwarmEvent::OrchestratorPulse { active_task: Some(t), .. } if t == "mcp:murmur.delegate"
         ));
 
         let verify = json!({
@@ -763,8 +2124,153 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn antigravity_background_subagent_pairs_by_workspace_and_routes_nested_sparks() {
+        let state = test_state();
+
+        // Sibling parent tab already known in same workspace must NOT steal pending launch.
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "parent-tab-2",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"]
+            })),
+        )
+        .await;
+
+        // Parent tab 1 spawns a background Gemini Helium (Low) subagent.
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "parent-tab-1",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": {
+                    "id": "call-sub-1",
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Role": "Hooks Auditor",
+                        "Model": "Gemini Helium (Low)",
+                        "Prompt": "Inspect hooks.rs and verify all 6 vendor routes work cleanly"
+                    }
+                }
+            })),
+        )
+        .await;
+
+        // Parent PostToolUse returns without `toolResult` (Antigravity behavior): Pod stays active!
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "parent-tab-1",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": { "id": "call-sub-1", "name": "invoke_subagent", "args": {} }
+            })),
+        )
+        .await;
+
+        // Sibling parent tab firing PreInvocation must NOT steal the launch.
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "parent-tab-2",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"]
+            })),
+        )
+        .await;
+        assert!(state.lookup_subagent_conversation("parent-tab-2").is_none());
+
+        // Spawned subagent starts its own new `conversationId = sub-conv-99`!
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "sub-conv-99",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "lastUserInput": "Inspect hooks.rs and verify all 6 vendor routes work cleanly"
+            })),
+        )
+        .await;
+        assert!(state.lookup_subagent_conversation("sub-conv-99").is_some());
+
+        // Subagent runs a tool -> routed directly onto `agy-sub-call-sub-1`!
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "sub-conv-99",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": {
+                    "id": "sub-tool-1",
+                    "name": "read_file",
+                    "args": { "Path": "crates/murmur-daemon/src/hooks.rs" }
+                }
+            })),
+        )
+        .await;
+
+        // Multi-hop: subagent itself spawns a nested grandchild subagent!
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "sub-conv-99",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"],
+                "toolCall": {
+                    "id": "grandchild-1",
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Role": "Grandchild Worker",
+                        "Model": "Gemini Helium (Low)",
+                        "Prompt": "Check clippy warnings"
+                    }
+                }
+            })),
+        )
+        .await;
+
+        let snap = state.swarm_snapshot();
+        let sub_run = snap
+            .runs
+            .iter()
+            .find(|r| r.request_id == "agy-sub-call-sub-1")
+            .expect("subagent run exists");
+        assert_eq!(sub_run.phase, SwarmPhase::ToolCalling);
+        assert!(sub_run.tool_preview.contains("read_file("));
+        let grand_run = snap
+            .runs
+            .iter()
+            .find(|r| r.request_id == "agy-sub-grandchild-1")
+            .expect("grandchild run exists");
+        assert_eq!(
+            grand_run.parent_request_id.as_deref(),
+            Some("agy-sub-call-sub-1")
+        );
+
+        // Subagent finishes via `Stop` -> Pod transitions to Done cleanly!
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "Stop",
+                "conversationId": "sub-conv-99",
+                "workspacePaths": ["/home/mario/Work/Local-AI-Dash"]
+            })),
+        )
+        .await;
+        let snap2 = state.swarm_snapshot();
+        let finished = snap2
+            .runs
+            .iter()
+            .find(|r| r.request_id == "agy-sub-call-sub-1")
+            .expect("finished run");
+        assert_eq!(finished.phase, SwarmPhase::Done);
+    }
+
     #[test]
-    fn claude_code_hook_maps_subagent_start_stop_and_task_tool() {
+    fn claude_code_hook_supports_background_subagents_teammates_and_tool_sparks() {
         let task = json!({
             "hook_event_name": "PreToolUse",
             "session_id": "cc-1",
@@ -773,35 +2279,166 @@ mod tests {
             "tool_input": {
                 "subagent_type": "Explore",
                 "prompt": "Find MCP routes",
-                "model": "claude-sonnet-4"
+                "model": "claude-sonnet-4",
+                "run_in_background": true
             }
         });
         let evs = normalize_claude_code_hook(&task, 100);
         assert_eq!(evs.len(), 2);
         assert!(matches!(
             &evs[1],
-            SwarmEvent::Dispatch {
-                request_id,
-                orchestrator,
-                node,
-                model,
-                ..
-            } if request_id == "cc-sub-tu-99"
-                && orchestrator == "Claude Code"
-                && node == "anthropic"
-                && model == "claude-sonnet-4"
+            SwarmEvent::Dispatch { request_id, node, model, .. }
+                if request_id == "cc-sub-tu-99" && node == "anthropic" && model == "claude-sonnet-4"
         ));
 
-        let stop = json!({
-            "hook_event_name": "SubagentStop",
+        // Background PostToolUse must NOT close early!
+        let bg_post = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "cc-1",
+            "tool_name": "Task",
+            "tool_use_id": "tu-99",
+            "tool_input": { "run_in_background": true }
+        });
+        assert!(normalize_claude_code_hook(&bg_post, 120).is_empty());
+
+        // Subagent tool call with `agent_id` routes directly onto `cc-sub-tu-99`!
+        let sub_tool = json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "cc-1",
+            "agent_id": "tu-99",
+            "tool_name": "mcp__murmur__delegate",
+            "tool_input": { "prompt": "check" }
+        });
+        let sub_evs = normalize_claude_code_hook(&sub_tool, 150);
+        assert!(matches!(
+            &sub_evs[0],
+            SwarmEvent::Token { request_id, token_kind: SwarmTokenKind::ToolCall, text, .. }
+                if request_id == "cc-sub-tu-99" && text.starts_with("mcp:murmur.delegate(")
+        ));
+
+        // TeammateIdle closes teammate cleanly.
+        let idle = json!({
+            "hook_event_name": "TeammateIdle",
             "session_id": "cc-1",
             "agent_id": "tu-99"
         });
-        let fin = normalize_claude_code_hook(&stop, 200);
         assert!(matches!(
-            &fin[0],
+            &normalize_claude_code_hook(&idle, 200)[0],
             SwarmEvent::Complete { request_id, ok: true, .. } if request_id == "cc-sub-tu-99"
         ));
+    }
+
+    #[test]
+    fn kimi_codex_cursor_hermes_hooks_support_nested_subagents_and_tool_sparks() {
+        // Kimi Code CLI nested subagent + Shell tool spark
+        let kimi_start = json!({
+            "hookEventName": "SubagentStart",
+            "cwd": "/home/mario/Work/Local-AI-Dash",
+            "agent_id": "coder-2",
+            "parent_agent_id": "plan-1",
+            "subagent": "coder",
+            "model": "kimi-k2.5",
+            "prompt": "Implement feature"
+        });
+        let k_evs = normalize_kimi_hook(&kimi_start, 100);
+        assert!(matches!(
+            &k_evs[0],
+            SwarmEvent::Dispatch {
+                request_id,
+                parent_request_id: Some(parent),
+                orchestrator,
+                node,
+                ..
+            } if request_id == "kimi-sub-coder-2"
+                && parent == "kimi-sub-plan-1"
+                && orchestrator == "Kimi Code · Local-AI-Dash"
+                && node == "kimi"
+        ));
+        let kimi_tool = json!({
+            "hookEventName": "PreToolUse",
+            "agent_id": "coder-2",
+            "tool_name": "Shell",
+            "tool_input": { "command": "cargo test" }
+        });
+        assert!(matches!(
+            &normalize_kimi_hook(&kimi_tool, 110)[0],
+            SwarmEvent::Token { request_id, token_kind: SwarmTokenKind::ToolCall, text, .. }
+                if request_id == "kimi-sub-coder-2" && text.starts_with("Shell(")
+        ));
+
+        // Codex CLI spawn_agent + close_agent
+        let codex_spawn = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "spawn_agent",
+            "tool_use_id": "cx-1",
+            "tool_input": { "role": "reviewer", "prompt": "Audit diff" }
+        });
+        let cx_evs = normalize_codex_hook(&codex_spawn, 200);
+        assert!(matches!(
+            &cx_evs[1],
+            SwarmEvent::Dispatch { request_id, node, .. }
+                if request_id == "codex-sub-cx-1" && node == "openai"
+        ));
+        let codex_close = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "close_agent",
+            "tool_input": { "agent_id": "cx-1" }
+        });
+        assert!(matches!(
+            &normalize_codex_hook(&codex_close, 250)[0],
+            SwarmEvent::Complete { request_id, ok: true, .. } if request_id == "codex-sub-cx-1"
+        ));
+
+        // Cursor beforeMCPExecution + subagentStart
+        let cursor_mcp = json!({
+            "event": "beforeMCPExecution",
+            "server": "murmur",
+            "toolName": "list_fleet"
+        });
+        assert!(matches!(
+            &normalize_cursor_hook(&cursor_mcp, 300)[0],
+            SwarmEvent::OrchestratorPulse { active_task: Some(t), .. } if t == "mcp:murmur.list_fleet"
+        ));
+
+        // Hermes delegate_task
+        let hermes_del = json!({
+            "event": "PreToolUse",
+            "tool_name": "delegate_task",
+            "tool_use_id": "h-7",
+            "tool_input": { "role": "re-worker", "prompt": "Analyze binary" }
+        });
+        let h_evs = normalize_hermes_hook(&hermes_del, 400);
+        assert!(matches!(
+            &h_evs[1],
+            SwarmEvent::Dispatch { request_id, node, .. }
+                if request_id == "hermes-sub-h-7" && node == "nous"
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_subagent_watchdog_closes_abandoned_subagents_cleanly() {
+        let state = test_state();
+        let now = now_epoch_ms();
+        let _ = kimi_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "SubagentStart",
+                "agent_id": "9",
+                "subagent": "coder",
+                "model": "kimi-k2.5",
+                "prompt": "Abandoned worker"
+            })),
+        )
+        .await;
+        // Not stale yet at 2 minutes.
+        assert_eq!(state.expire_stale_subagents(now + 120_000, 300_000), 0);
+        // Stale at 6 minutes -> cleanly expires & emits Complete!
+        assert_eq!(state.expire_stale_subagents(now + 360_000, 300_000), 1);
+        let snap = state.swarm_snapshot();
+        assert!(snap
+            .runs
+            .iter()
+            .any(|r| r.request_id == "kimi-sub-9" && r.phase == SwarmPhase::Done));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 pub mod app;
 pub mod brands;
 pub mod charts;
+pub mod cli;
 pub mod client;
 pub mod fleet_strip;
 pub mod tabs;

@@ -3,10 +3,12 @@
 use std::cmp::Ordering;
 
 use murmur_core::{
-    AppConfig, BackendKind, DashboardSnapshot, LocalEngineStatus, MemoryFitStatus, ModelType,
+    AppConfig, BackendKind, CodingEvalSummary, DashboardSnapshot, HarnessConnectRequest,
+    HarnessKind, HarnessStatus, LocalEngineStatus, MemoryFitStatus, ModelType,
     ProviderStatusEntry, ProviderTestRequest, RemoteNode, RemoteNodeStatus, RemoteProtocol,
-    SdkConnectSnippet, UnifiedModelInfo, WakeLockMode, default_local_engine_presets,
-    evaluate_model_fit, evaluate_provider_statuses,
+    SdkConnectSnippet, SubscriptionBridgeStatus, UnifiedModelInfo, WakeLockMode,
+    canonical_model_key, default_local_engine_presets, evaluate_model_fit,
+    evaluate_provider_statuses,
 };
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
@@ -69,6 +71,7 @@ pub struct ModelsSettingsState {
     pub copied_sdk_idx: Option<usize>,
     pub node_action: Option<NodeEditAction>,
     pub open_wizard_requested: bool,
+    pub test_pulse_requested: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +104,7 @@ impl Default for ModelsSettingsState {
             copied_sdk_idx: None,
             node_action: None,
             open_wizard_requested: false,
+            test_pulse_requested: false,
         }
     }
 }
@@ -113,6 +117,7 @@ pub fn show_models_tab(
     appearance: &mut UiAppearanceState,
     config: &AppConfig,
     live: &LiveDataState,
+    demo_running: bool,
     pending_cmds: &mut Vec<ClientCommand>,
 ) {
     let snapshot = live.snapshot.as_ref();
@@ -331,6 +336,22 @@ pub fn show_models_tab(
                 } else {
                     truncate_chars(&model.description, 42)
                 };
+                let eval_match = find_coding_eval(&live.coding_evals, &model.id, &model.upstream_id);
+                let eval_pill = eval_match.filter(|e| e.runs > 0).map(|e| {
+                    let pct = (e.attempt_1_pass_rate * 100.0).round() as i64;
+                    let txt = format!("{pct}% 1st-try · {} runs", e.runs);
+                    let dot = if pct >= 75 {
+                        DOT_OK
+                    } else if pct >= 50 {
+                        SEMANTIC_AMBER
+                    } else {
+                        TEXT_MUTED
+                    };
+                    (txt, dot, pct >= 75)
+                });
+                let eval_lay = eval_pill
+                    .as_ref()
+                    .map(|(txt, _, _)| ui.layout_text(txt, &TextStyle::new(9.5).weight(Weight::Medium).mono()));
                 let b_txt = if is_remote {
                     model
                         .node
@@ -462,6 +483,19 @@ pub fn show_models_tab(
                             },
                         );
                         p.text(vec2(text_x, row_rect.min.y + 26.0), &meta_lay, TEXT_MUTED);
+                        if let (Some(el), Some((_, edot, estrong))) =
+                            (eval_lay.as_ref(), eval_pill.as_ref())
+                        {
+                            let ep_x = text_x + meta_lay.size.x + 8.0;
+                            let ep_w = el.size.x + 18.0;
+                            if ep_x + ep_w <= name_clip.max.x {
+                                let ep_rect = Rect::from_min_size(
+                                    vec2(ep_x, row_rect.min.y + 24.0),
+                                    vec2(ep_w, 16.0),
+                                );
+                                draw_rfc_pill_at(&mut p, ep_rect, el, Some(*edot), *estrong);
+                            }
+                        }
                         p.clip = old;
                     }
 
@@ -552,7 +586,7 @@ pub fn show_models_tab(
 
     ui.space(8.0);
 
-    // 2. Display & Wake Lock Settings (cleanly separated from Providers)
+    // 2. Display, Wake Lock & Diagnostics Settings (cleanly separated from Providers)
     let wide = ui.available_width() >= 960.0;
     if wide {
         ui.grid(2, 14.0, |ui, col| {
@@ -560,12 +594,16 @@ pub fn show_models_tab(
                 draw_appearance_section(ui, appearance, state);
             } else {
                 draw_wakelock_card(ui, state, config, snapshot);
+                ui.space(8.0);
+                draw_diagnostics_card(ui, state, demo_running);
             }
         });
     } else {
         draw_appearance_section(ui, appearance, state);
         ui.space(8.0);
         draw_wakelock_card(ui, state, config, snapshot);
+        ui.space(8.0);
+        draw_diagnostics_card(ui, state, demo_running);
     }
 }
 
@@ -626,7 +664,17 @@ pub fn show_providers_tab(
     }
 
     ui.space(8.0);
-    draw_sdk_connect_section(ui, state, &prov.gateway_base_url, &prov.sdk_snippets);
+    draw_subscriptions_card(ui, &live.subscriptions);
+    ui.space(8.0);
+    draw_sdk_connect_section(
+        ui,
+        state,
+        &prov.gateway_base_url,
+        &prov.sdk_snippets,
+        &live.harnesses,
+        live.harness_connect_msg.as_deref(),
+        pending_cmds,
+    );
 }
 
 fn draw_setting_control_row(
@@ -1844,11 +1892,145 @@ fn draw_protocol_selector(ui: &mut Ui, selected: &mut usize) {
     }
 }
 
+fn find_coding_eval<'a>(
+    evals: &'a [CodingEvalSummary],
+    model_id: &str,
+    upstream_id: &str,
+) -> Option<&'a CodingEvalSummary> {
+    let key_id = canonical_model_key(model_id);
+    let key_up = canonical_model_key(upstream_id);
+    evals.iter().find(|e| {
+        let ek = canonical_model_key(&e.model_id);
+        (!key_id.is_empty() && ek == key_id) || (!key_up.is_empty() && ek == key_up)
+    })
+}
+
+fn draw_diagnostics_card(ui: &mut Ui, state: &mut ModelsSettingsState, demo_running: bool) {
+    rfc_section(ui, "Diagnostics", |ui| {
+        let btn_label = if demo_running {
+            "Stop Test Pulse"
+        } else {
+            "Run Test Pulse"
+        };
+        let btn_dot = if demo_running { DOT_BAD } else { SEMANTIC_TEAL };
+        draw_setting_control_row(
+            ui,
+            "diagnostics_test_pulse_row",
+            Icon::Flash,
+            btn_dot,
+            "Swarm Test Pulse",
+            142.0,
+            |ui| {
+                if rfc_action_button(ui, btn_label, Some(btn_dot), 138.0, true, !demo_running) {
+                    state.test_pulse_requested = true;
+                }
+            },
+        );
+        ui.space(4.0);
+        ui.styled_text(
+            "Triggers a synthetic multi-node burst on the Swarm canvas to verify live layout and animations.",
+            TextStyle::new(11.0),
+            TEXT_MUTED,
+        );
+    });
+}
+
+fn draw_subscriptions_card(ui: &mut Ui, subscriptions: &[SubscriptionBridgeStatus]) {
+    rfc_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.styled_text(
+                "Subscriptions (Official CLI)",
+                TextStyle::new(13.5).weight(Weight::Semibold),
+                TEXT_PRIMARY,
+            );
+            ui.space(6.0);
+            let logged = subscriptions.iter().filter(|s| s.logged_in).count();
+            let badge = format!("{logged}/{} signed in", subscriptions.len().max(2));
+            draw_rfc_pill(
+                ui,
+                &badge,
+                Some(if logged > 0 { DOT_OK } else { DOT_IDLE }),
+                logged > 0,
+            );
+        });
+        ui.space(2.0);
+        ui.styled_text(
+            "Use your existing Claude Pro/Max or ChatGPT Plus/Pro CLI login with zero API key billing.",
+            TextStyle::new(11.0),
+            TEXT_MUTED,
+        );
+        ui.space(6.0);
+
+        if subscriptions.is_empty() {
+            ui.styled_text(
+                "No subscription CLI bridges reported by the daemon yet.",
+                TextStyle::new(11.5),
+                TEXT_SECONDARY,
+            );
+            return;
+        }
+
+        for (idx, sub) in subscriptions.iter().enumerate() {
+            if idx > 0 {
+                draw_rfc_divider(ui);
+                ui.space(6.0);
+            }
+            let (status_txt, status_dot, status_strong) = if sub.logged_in {
+                ("Logged in", DOT_OK, true)
+            } else if sub.installed {
+                ("Installed", SEMANTIC_AMBER, false)
+            } else {
+                ("Not installed", DOT_IDLE, false)
+            };
+            ui.horizontal(|ui| {
+                ui.styled_text(
+                    &sub.display_name,
+                    TextStyle::new(12.5).weight(Weight::Semibold),
+                    TEXT_PRIMARY,
+                );
+                ui.space(6.0);
+                draw_rfc_pill(ui, status_txt, Some(status_dot), status_strong);
+                if let Some(ref hint) = sub.account_hint
+                    && !hint.trim().is_empty()
+                {
+                    ui.space(6.0);
+                    ui.styled_text(hint, TextStyle::new(10.5).mono(), TEXT_MUTED);
+                }
+            });
+            ui.space(3.0);
+            let models_txt = if sub.default_models.is_empty() {
+                "Models detected after sign-in".to_string()
+            } else {
+                format!("Models: {}", sub.default_models.join(", "))
+            };
+            ui.styled_text(&models_txt, TextStyle::new(11.0), TEXT_SECONDARY);
+            ui.space(5.0);
+            ui.horizontal(|ui| {
+                if rfc_action_button(ui, "Install Docs", None, 98.0, true, false) {
+                    open_https_url(&sub.install_url);
+                }
+                ui.space(6.0);
+                if rfc_action_button(ui, "Copy Login Cmd", Some(SEMANTIC_TEAL), 124.0, true, true) {
+                    ui.ctx.copy_text(sub.login_command.clone());
+                    ui.ctx.toast(
+                        Some(Icon::Copy),
+                        format!("Copied: {}", sub.login_command),
+                    );
+                }
+            });
+            ui.space(4.0);
+        }
+    });
+}
+
 fn draw_sdk_connect_section(
     ui: &mut Ui,
     state: &mut ModelsSettingsState,
     gateway_base_url: &str,
     snippets: &[SdkConnectSnippet],
+    harnesses: &[HarnessStatus],
+    connect_msg: Option<&str>,
+    pending_cmds: &mut Vec<ClientCommand>,
 ) {
     rfc_card(ui, |ui| {
         let avail_w = ui.available_width();
@@ -1887,7 +2069,60 @@ fn draw_sdk_connect_section(
             TextStyle::new(11.0),
             TEXT_MUTED,
         );
-        ui.space(2.0);
+        if !harnesses.is_empty() {
+            ui.space(6.0);
+            ui.styled_text(
+                "DETECTED HARNESSES",
+                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+                TEXT_MUTED,
+            );
+            ui.space(4.0);
+            for (hidx, h) in harnesses.iter().enumerate() {
+                if hidx > 0 {
+                    ui.space(4.0);
+                }
+                let connected = h.mcp_configured && h.hooks_configured;
+                let (h_txt, h_dot, h_strong) = if connected {
+                    ("Connected", DOT_OK, true)
+                } else if h.detected {
+                    ("Detected", SEMANTIC_AMBER, false)
+                } else {
+                    ("Not found", DOT_IDLE, false)
+                };
+                ui.horizontal(|ui| {
+                    ui.styled_text(
+                        &h.display_name,
+                        TextStyle::new(12.0).weight(Weight::Semibold),
+                        TEXT_PRIMARY,
+                    );
+                    ui.space(6.0);
+                    draw_rfc_pill(ui, h_txt, Some(h_dot), h_strong);
+                    ui.space(8.0);
+                    let btn_lbl = if connected { "Reconnect" } else { "Connect" };
+                    if rfc_action_button(
+                        ui,
+                        btn_lbl,
+                        Some(if connected { DOT_OK } else { SEMANTIC_TEAL }),
+                        88.0,
+                        true,
+                        !connected,
+                    ) {
+                        pending_cmds.push(ClientCommand::ConnectHarness(HarnessConnectRequest {
+                            harness: h.kind,
+                            enable_hooks: true,
+                            retire_legacy_local_orch: h.kind == HarnessKind::Antigravity,
+                        }));
+                    }
+                });
+            }
+            if let Some(msg) = connect_msg
+                && !msg.trim().is_empty()
+            {
+                ui.space(4.0);
+                ui.styled_text(msg, TextStyle::new(10.5), DOT_OK);
+            }
+        }
+        ui.space(4.0);
         draw_rfc_divider(ui);
 
         let old_spacing = ui.spacing;
