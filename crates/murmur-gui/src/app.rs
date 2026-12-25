@@ -16,10 +16,9 @@ use rust_glass::prelude::*;
 
 use crate::brands::BrandTextureAtlas;
 use crate::client::{ClientCommand, DaemonClientHandle, LiveDataState, NodeTarget};
-use crate::tabs::benchmarks::{BenchTabState, show_benchmarks_tab};
 use crate::tabs::swarm::{SwarmAction, SwarmCanvasState, show_swarm_fullscreen};
 use crate::tabs::models_settings::{
-    ModelsSettingsState, NodeEditAction, UiAppearanceState, show_models_settings_tab,
+    ModelsSettingsState, NodeEditAction, UiAppearanceState, show_models_tab, show_providers_tab,
 };
 use crate::tabs::performance::{PerfTabState, show_performance_tab};
 use crate::tabs::slots::{SlotsTabState, show_slots_tab};
@@ -44,14 +43,12 @@ struct StatPillSpec {
 pub struct MurmurApp {
     config: AppConfig,
     nodes: Vec<NodeTarget>,
-    selected_node: usize,
     selected_tab: usize,
     appearance: UiAppearanceState,
     perf_state: PerfTabState,
     slots_state: SlotsTabState,
     swarm_state: SwarmCanvasState,
     models_state: ModelsSettingsState,
-    bench_state: BenchTabState,
     traces_state: TracesTabState,
     wizard_state: SetupWizardState,
     logo_id: Option<ImageId>,
@@ -89,14 +86,12 @@ impl MurmurApp {
         Self {
             config,
             nodes,
-            selected_node: 0,
             selected_tab: 1, // Land on live Swarm view by default
             appearance,
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
             swarm_state: SwarmCanvasState::default(),
             models_state: ModelsSettingsState::default(),
-            bench_state: BenchTabState::default(),
             traces_state: TracesTabState::default(),
             wizard_state: SetupWizardState::default(),
             logo_id: None,
@@ -126,14 +121,12 @@ impl MurmurApp {
         Self {
             config,
             nodes,
-            selected_node: 0,
             selected_tab: tab.min(TAB_COUNT - 1),
             appearance: UiAppearanceState::default(),
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
             swarm_state,
             models_state: ModelsSettingsState::default(),
-            bench_state: BenchTabState::default(),
             traces_state: TracesTabState::default(),
             wizard_state: SetupWizardState {
                 auto_prompted: true,
@@ -370,7 +363,7 @@ impl App for MurmurApp {
                 0 => "main_scroll_slots",
                 2 => "main_scroll_perf",
                 3 => "main_scroll_models",
-                4 => "main_scroll_bench",
+                4 => "main_scroll_providers",
                 _ => "main_scroll_traces",
             };
             region(ctx, "main_page", main_rect, |ui| {
@@ -386,19 +379,23 @@ impl App for MurmurApp {
                             &live,
                             &mut pending_window,
                         ),
-                        3 => show_models_settings_tab(
+                        3 => show_models_tab(
                             ui,
                             &self.brands,
                             &mut self.models_state,
                             &mut self.appearance,
                             &self.config,
-                            &self.nodes,
                             &live,
                             &mut pending_cmds,
                         ),
-                        4 => {
-                            show_benchmarks_tab(ui, &mut self.bench_state, &live, &mut pending_cmds)
-                        }
+                        4 => show_providers_tab(
+                            ui,
+                            &self.brands,
+                            &mut self.models_state,
+                            &self.config,
+                            &live,
+                            &mut pending_cmds,
+                        ),
                         5 => show_traces_tab(ui, &mut self.traces_state, &live, &mut pending_cmds),
                         _ => {}
                     });
@@ -409,7 +406,10 @@ impl App for MurmurApp {
         let snap = live.snapshot.as_ref();
         let slots_count = snap.map(|s| s.slots.len()).unwrap_or(0);
         let models_count = snap.map(|s| s.models.len()).unwrap_or(0);
-        let bench_count = live.benchmarks.len();
+        let providers_count = snap
+            .map(|s| s.remote_nodes.len())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| self.config.effective_remote_nodes().len());
         let traces_count = live
             .trace_analytics
             .as_ref()
@@ -421,7 +421,11 @@ impl App for MurmurApp {
             (Icon::Eye, "Swarm", None),
             (Icon::Sliders, "Performance", None),
             (Icon::Layers, "Models", Some(models_count)),
-            (Icon::Star, "Benchmarks", Some(bench_count)),
+            (
+                Icon::Link,
+                "Providers",
+                (providers_count > 0).then_some(providers_count),
+            ),
             (
                 Icon::Search,
                 "Traces",
@@ -462,7 +466,6 @@ impl App for MurmurApp {
 
         let mut tab_changed = false;
         let mut refresh_clicked = false;
-        let node_names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
         let connected = live.connected;
 
         // 3. Top Rounded Liquid Glass Header Bar with Integrated Segmented Navigation
@@ -475,9 +478,8 @@ impl App for MurmurApp {
                 let side_pad = 14.0;
                 let title_st = TextStyle::new(14.0).weight(Weight::Bold);
                 let title_w = ui.layout_text("Murmur", &title_st).size.x;
-                let combo_w = if is_wide { 114.0 } else { 116.0 };
                 let logo_w = if self.logo_id.is_some() { 26.0 } else { 0.0 };
-                let left_w = logo_w + 10.0 + 7.0 + title_w + 10.0 + combo_w;
+                let left_w = logo_w + 10.0 + 7.0 + title_w + 4.0;
                 let tab_w = measure_top_tab_bar_width(ui, &tabs);
 
                 if is_wide {
@@ -534,11 +536,15 @@ impl App for MurmurApp {
                                 value_color: if wl_active { TEXT_PRIMARY } else { TEXT_MUTED },
                             },
                         ];
-                        // Ensure total fits comfortably; drop power pill if font metrics run wide.
+                        // Keep the top tab bar mathematically centered; drop power pill if keeping it
+                        // would collide or push the segmented tab bar off-center.
                         let est_right: f32 = v.iter().map(|s| measure_stat_pill(ui, s)).sum::<f32>()
                             + (v.len().saturating_sub(1) as f32) * 6.0
                             + if show_refresh { 36.0 } else { 0.0 };
-                        if side_pad * 2.0 + left_w + tab_w + est_right + 32.0 > avail.width() {
+                        let right_budget = avail.width() * 0.5 - side_pad - tab_w * 0.5 - 12.0;
+                        if est_right > right_budget
+                            || side_pad * 2.0 + left_w + tab_w + est_right + 32.0 > avail.width()
+                        {
                             v.remove(2);
                         }
                         v
@@ -596,7 +602,7 @@ impl App for MurmurApp {
                     let tab_x = ideal_tab_x.clamp(min_tab_x, max_tab_x);
                     let tab_rect = rect(tab_x, row_y, tab_w, row_h);
 
-                    // Left: embedded Warframe logo + live status dot + brand + Node selector
+                    // Left: embedded Warframe logo + live status dot + brand
                     let logo_img = self.logo_id;
                     ui.row_in_rect("hdr_left", left_rect, |ui| {
                         ui.spacing = 0.0;
@@ -616,17 +622,6 @@ impl App for MurmurApp {
                         draw_status_dot(&mut ui.painter(), dot_r.center(), 3.6, dot_color);
                         ui.space(7.0);
                         ui.styled_text("Murmur", title_st, TEXT_PRIMARY);
-                        ui.space(10.0);
-                        if ComboBox::new(&mut self.selected_node, &node_names)
-                            .width(combo_w)
-                            .show(ui)
-                            && let Some(node) = self.nodes.get(self.selected_node)
-                        {
-                            pending_cmds.push(ClientCommand::SwitchNode {
-                                name: node.name.clone(),
-                                base_url: node.base_url.clone(),
-                            });
-                        }
                     });
 
                     // Center: RFC-LLM recessed segmented navigation
@@ -707,7 +702,7 @@ impl App for MurmurApp {
                         row1_h,
                     );
 
-                    // Row 1: Embedded Warframe logo + Brand + Node ComboBox + right-aligned KPI pills
+                    // Row 1: Embedded Warframe logo + Brand + right-aligned KPI pills
                     let logo_img = self.logo_id;
                     ui.row_in_rect("hdr_c_left", left_rect, |ui| {
                         ui.spacing = 0.0;
@@ -727,17 +722,6 @@ impl App for MurmurApp {
                         draw_status_dot(&mut ui.painter(), dot_r.center(), 3.6, dot_color);
                         ui.space(7.0);
                         ui.styled_text("Murmur", title_st, TEXT_PRIMARY);
-                        ui.space(10.0);
-                        if ComboBox::new(&mut self.selected_node, &node_names)
-                            .width(combo_w)
-                            .show(ui)
-                            && let Some(node) = self.nodes.get(self.selected_node)
-                        {
-                            pending_cmds.push(ClientCommand::SwitchNode {
-                                name: node.name.clone(),
-                                base_url: node.base_url.clone(),
-                            });
-                        }
                     });
 
                     draw_stat_pills_in_rect(
@@ -880,17 +864,6 @@ impl App for MurmurApp {
                         .map(|(i, _)| i)
                     {
                         self.nodes.remove(pos);
-                        if self.selected_node >= self.nodes.len() {
-                            self.selected_node = 0;
-                            if let Some(local) = self.nodes.first() {
-                                pending_cmds.push(ClientCommand::SwitchNode {
-                                    name: local.name.clone(),
-                                    base_url: local.base_url.clone(),
-                                });
-                            }
-                        } else if self.selected_node > pos {
-                            self.selected_node -= 1;
-                        }
                     }
                     if let Some(removed) = removed_cfg {
                         if self.client.is_some() {

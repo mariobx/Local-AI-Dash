@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-pub mod benchmarks;
 pub mod swarm;
 pub mod models_settings;
 pub mod performance;

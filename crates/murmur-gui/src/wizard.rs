@@ -91,6 +91,61 @@ pub fn open_https_url(url: &str) -> bool {
         .is_ok()
 }
 
+/// Reads plain text from the system clipboard across Wayland, X11, macOS, and Windows.
+/// Tries `arboard` first (with `wayland-data-control` on Linux), then falls back to `wl-paste`.
+pub fn read_system_clipboard() -> Option<String> {
+    if let Ok(mut cb) = arboard::Clipboard::new()
+        && let Ok(text) = cb.get_text()
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for (bin, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--output"][..]),
+        ] {
+            if let Ok(out) = std::process::Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                && out.status.success()
+                && let Ok(s) = String::from_utf8(out.stdout)
+                && !s.is_empty()
+            {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Formats a safe, unmistakable preview pill confirming an API key was pasted or typed
+/// (never exposing the full secret).
+pub fn mask_key_preview(raw: &str) -> String {
+    let t = raw.trim();
+    let count = t.chars().count();
+    if count == 0 {
+        return String::new();
+    }
+    if count >= 10 {
+        let tail: String = t
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("Key ready ({count} chars, ends in ...{tail})")
+    } else {
+        format!("Key ready ({count} chars)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SetupWizardState {
     pub open: bool,
@@ -101,6 +156,7 @@ pub struct SetupWizardState {
     pub protocol_idx: usize,
     pub env_key: String,
     pub secret_input: String,
+    pub show_secret: bool,
     pub ephemeral: bool,
     pub custom_mode: bool,
     pub selected_orch_idx: usize,
@@ -118,6 +174,7 @@ impl Default for SetupWizardState {
             protocol_idx: 0,
             env_key: "NOUS_API_KEY".to_string(),
             secret_input: String::new(),
+            show_secret: false,
             ephemeral: true,
             custom_mode: false,
             selected_orch_idx: 0,
@@ -237,11 +294,11 @@ pub fn show_setup_wizard(
                 let hdr_w = ui.available_width();
                 let hdr_r = ui.allocate(vec2(hdr_w, 42.0));
                 let title_lay = ui.layout_text(
-                    "Murmur · Connect Your Stack",
+                    "Murmur Setup",
                     &TextStyle::new(16.0).weight(Weight::Bold),
                 );
                 let sub_lay = ui.layout_text(
-                    "Model-agnostic AI swarm gateway & visualizer — plug in any local engine, cloud BYOK, or orchestrator.",
+                    "Connect local engines, cloud providers, or your coding tools.",
                     &TextStyle::new(11.0),
                 );
                 {
@@ -588,11 +645,11 @@ pub(crate) fn draw_google_colab_companion_card(
         let hdr_w = ui.available_width();
         let hdr_r = ui.allocate(vec2(hdr_w, 22.0));
         let title_lay = ui.layout_text(
-            "Google Cloud, Gemini & Colab GPU Companion",
+            "Google Cloud & Colab",
             &TextStyle::new(12.0).weight(Weight::Semibold),
         );
         let badge_lay = ui.layout_text(
-            "OFFICIAL OAUTH · ZERO SCRAPING",
+            "GOOGLE OAUTH",
             &TextStyle::new(9.0).weight(Weight::Medium).mono(),
         );
         {
@@ -616,12 +673,25 @@ pub(crate) fn draw_google_colab_companion_card(
         ui.space(6.0);
 
         // Row 1: Official Google Cloud (`gcloud` ADC -> Vertex AI / Colab Enterprise)
+        let compact_card = ui.available_width() < 610.0;
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             let status_txt = if gs.authenticated {
                 let acct = gs.account.as_deref().unwrap_or("Signed in");
                 let proj = gs.project_id.as_deref().unwrap_or("no project");
-                format!("ADC: {} · {}", truncate_chars(acct, 18), truncate_chars(proj, 14))
+                if compact_card {
+                    format!(
+                        "ADC: {} · {}",
+                        truncate_chars(acct, 13),
+                        truncate_chars(proj, 10)
+                    )
+                } else {
+                    format!(
+                        "ADC: {} · {}",
+                        truncate_chars(acct, 18),
+                        truncate_chars(proj, 14)
+                    )
+                }
             } else if gs.gcloud_installed {
                 "gcloud installed · not signed in".to_string()
             } else {
@@ -642,22 +712,34 @@ pub(crate) fn draw_google_colab_companion_card(
 
             if gs.gcloud_installed {
                 let btn_lbl = if gs.authenticated {
-                    "Re-auth Google"
+                    if compact_card { "Re-auth" } else { "Re-auth Google" }
                 } else {
                     "Sign in with Google"
+                };
+                let auth_w = if gs.authenticated && compact_card {
+                    78.0
+                } else {
+                    136.0
                 };
                 if wizard_button(
                     ui,
                     btn_lbl,
                     Some(Color::hex(0x4E8CFF)),
-                    136.0,
+                    auth_w,
                     true,
                     !gs.authenticated,
                 ) {
                     pending_cmds.push(ClientCommand::TriggerGoogleLogin);
                 }
                 if let Some(ref vurl) = gs.vertex_openai_url
-                    && wizard_button(ui, "Add Vertex AI", Some(DOT_OK), 110.0, true, true)
+                    && wizard_button(
+                        ui,
+                        if compact_card { "Add Vertex" } else { "Add Vertex AI" },
+                        Some(DOT_OK),
+                        if compact_card { 94.0 } else { 110.0 },
+                        true,
+                        true,
+                    )
                 {
                     pending_cmds.push(ClientCommand::SaveRemoteNode(RemoteNode {
                         name: "vertex".to_string(),
@@ -685,7 +767,9 @@ pub(crate) fn draw_google_colab_companion_card(
             if wizard_button(
                 ui,
                 if gs.ai_studio_key_set {
-                    "AI Studio Key ✓"
+                    if compact_card { "AI Studio ✓" } else { "AI Studio Key ✓" }
+                } else if compact_card {
+                    "Gemini Key →"
                 } else {
                     "Get Gemini Key →"
                 },
@@ -694,7 +778,7 @@ pub(crate) fn draw_google_colab_companion_card(
                 } else {
                     SEMANTIC_PURPLE
                 }),
-                128.0,
+                if compact_card { 104.0 } else { 128.0 },
                 true,
                 false,
             ) && open_https_url(&gs.ai_studio_key_url)
@@ -705,7 +789,7 @@ pub(crate) fn draw_google_colab_companion_card(
 
         ui.space(6.0);
 
-        // Row 2: 1-Click Official Google Colab GPU Companion Notebook + :8000 Auto-Detect
+        // Row 2: Official Google Colab GPU Companion Notebook + :8000 Auto-Detect
         ui.horizontal(|ui| {
             ui.spacing = 6.0;
             let colab_txt = if gs.colab_local_online {
@@ -788,12 +872,12 @@ fn draw_step2_cloud_byok(
     ui.space(10.0);
 
     ui.styled_text(
-        "BYOK Cloud Vendors & Custom Inference Links",
+        "Vendor Presets & Custom Endpoints",
         TextStyle::new(13.0).weight(Weight::Semibold),
         TEXT_PRIMARY,
     );
     ui.styled_text(
-        "Click any vendor preset (Nous Research, OpenRouter, Kimi, Claude, Gemini, Vertex, Colab…) or '+ Custom Endpoint'. API keys are stored locally with chmod 0600 and never logged.",
+        "Pick a vendor preset (Nous Research, OpenRouter, Kimi, Claude, Gemini, Vertex, Colab) or add a custom endpoint. API keys stay saved locally on this machine.",
         TextStyle::new(11.0),
         TEXT_MUTED,
     );
@@ -1047,27 +1131,65 @@ fn draw_step2_cloud_byok(
         });
 
         ui.space(6.0);
-        // Row 3: Masked API Key input + Save Key (0600)
+        // Row 3: API Key input + Paste + Show/Hide + Save Key
         ui.horizontal(|ui| {
-            ui.spacing = 8.0;
+            ui.spacing = 6.0;
             let aw = ui.available_width();
-            let save_w = 128.0;
-            let key_w = (aw - save_w - 8.0).max(140.0);
-            ui.add(
-                TextEdit::new(&mut state.secret_input)
-                    .password()
-                    .hint("Paste API key — saved to ~/.config/murmur/secrets.env (chmod 0600)")
-                    .width(key_w),
-            );
+            let paste_w = 56.0;
+            let show_w = 50.0;
+            let save_w = 82.0;
+            let key_w = (aw - paste_w - show_w - save_w - 18.0).max(120.0);
+            let field = TextEdit::new(&mut state.secret_input)
+                .hint("API key")
+                .width(key_w);
+            if state.show_secret {
+                ui.add(field);
+            } else {
+                ui.add(field.password());
+            }
+            if wizard_button(ui, "Paste", Some(SEMANTIC_TEAL), paste_w, true, false) {
+                if let Some(clip) = read_system_clipboard() {
+                    let cleaned = clip.trim().to_string();
+                    let n = cleaned.chars().count();
+                    if n > 0 {
+                        state.secret_input = cleaned;
+                        ui.ctx.toast(Some(Icon::Check), format!("Pasted key ({n} chars)"));
+                    } else {
+                        ui.ctx.toast(None, "Clipboard is empty");
+                    }
+                } else {
+                    ui.ctx.toast(None, "Could not read clipboard");
+                }
+            }
+            if wizard_button(
+                ui,
+                if state.show_secret { "Hide" } else { "Show" },
+                None,
+                show_w,
+                !state.secret_input.is_empty(),
+                state.show_secret,
+            ) {
+                state.show_secret = !state.show_secret;
+            }
             let can_save = !state.env_key.trim().is_empty() && !state.secret_input.trim().is_empty();
-            if wizard_button(ui, "Save Key (0600)", Some(DOT_OK), save_w, can_save, can_save) {
+            if wizard_button(ui, "Save Key", Some(DOT_OK), save_w, can_save, can_save) {
                 pending_cmds.push(ClientCommand::SaveSecret {
                     env_key: state.env_key.trim().to_string(),
                     value: state.secret_input.trim().to_string(),
                 });
                 state.secret_input.clear();
+                state.show_secret = false;
             }
         });
+        if !state.secret_input.trim().is_empty() {
+            ui.space(4.0);
+            draw_rfc_pill(
+                ui,
+                &mask_key_preview(&state.secret_input),
+                Some(DOT_OK),
+                true,
+            );
+        }
 
         ui.space(8.0);
         // Row 4: Test Connection + Add to Fleet + live test result pill

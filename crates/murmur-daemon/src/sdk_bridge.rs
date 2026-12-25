@@ -12,9 +12,8 @@ use axum::response::{IntoResponse, Json, Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use murmur_core::{
-    AppConfig, BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_CORRELATION, MURMUR_HDR_GOAL,
-    MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_TASK, SwarmEvent,
-    SwarmTokenKind, OpenAiErrorBody, OpenAiErrorResponse, RemoteNode, RemoteProtocol, RouteDecision,
+    AppConfig, BackendKind, SwarmEvent, SwarmTokenKind, OpenAiErrorBody, OpenAiErrorResponse,
+    RemoteNode, RemoteProtocol, RouteDecision,
 };
 use serde_json::{Map, Value, json};
 use tracing::{debug, warn};
@@ -479,7 +478,13 @@ fn record_offline_swarm_events(
         now_ms,
         req_seq,
     )
-    .with_smart_correlation(state);
+    .with_smart_correlation(
+        state,
+        "local",
+        target_model,
+        &prompt_preview,
+        system_preview.as_deref(),
+    );
     swarm_hdrs.emit_goal_pulse_if_set(state, now_ms);
     state.record_swarm_event(SwarmEvent::Dispatch {
         ts_ms: now_ms,
@@ -2819,7 +2824,13 @@ impl BridgeObs {
             dispatch_now_ms,
             req_seq,
         )
-        .with_smart_correlation(&state);
+        .with_smart_correlation(
+            &state,
+            &trace_node,
+            &target_model,
+            &prompt_preview,
+            system_preview.as_deref(),
+        );
         let trace_id = Some(tracer.trace_id_hex());
         let span_id = Some(tracer.span_id_hex());
         swarm_hdrs.emit_goal_pulse_if_set(&state, dispatch_now_ms);
@@ -2878,48 +2889,13 @@ impl BridgeObs {
 
     fn apply_peer_swarm_headers(
         &self,
-        mut req: reqwest::RequestBuilder,
+        req: reqwest::RequestBuilder,
         target_url: &str,
     ) -> reqwest::RequestBuilder {
         if target_url.to_ascii_lowercase().starts_with("http://")
             && let Some(ref hdrs) = self.swarm_hdrs_for_peer
         {
-            req = req.header(
-                HeaderName::from_static(MURMUR_HDR_CORRELATION),
-                hdrs.correlation_id.as_str(),
-            );
-            if let Some(ref orch) = hdrs.explicit_orchestrator {
-                req = req.header(
-                    HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
-                    orch.as_str(),
-                );
-            } else if hdrs.orchestrator != "Orchestrator" {
-                req = req.header(
-                    HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
-                    hdrs.orchestrator.as_str(),
-                );
-            }
-            if let Some(ref agent) = hdrs.agent_name {
-                req = req.header(HeaderName::from_static(MURMUR_HDR_AGENT), agent.as_str());
-            }
-            if let Some(ref parent) = hdrs.parent_request_id {
-                req = req.header(HeaderName::from_static(MURMUR_HDR_PARENT), parent.as_str());
-            }
-            if let Some(ref task) = hdrs.task_type {
-                req = req.header(HeaderName::from_static(MURMUR_HDR_TASK), task.as_str());
-            }
-            if let Some(ref goal) = hdrs.goal {
-                req = req.header(HeaderName::from_static(MURMUR_HDR_GOAL), goal.as_str());
-            }
-            if let Some(ref reason) = hdrs.route_reason {
-                req = req.header(HeaderName::from_static(MURMUR_HDR_REASON), reason.as_str());
-            }
-            if let Some(attempt) = hdrs.attempt {
-                req = req.header(
-                    HeaderName::from_static(MURMUR_HDR_ATTEMPT),
-                    attempt.to_string(),
-                );
-            }
+            return hdrs.apply_peer_headers(req);
         }
         req
     }

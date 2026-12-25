@@ -153,8 +153,10 @@ fn main() -> Result<(), String> {
                 "slots" | "0" => app.set_tab(0),
                 "swarm" | "murmur" | "swarm-view" | "peek" | "1" => app.set_tab(1),
                 "performance" | "perf" | "2" => app.set_tab(2),
-                "models" | "settings" | "providers" | "3" => app.set_tab(3),
-                "benchmarks" | "bench" | "4" => app.set_tab(4),
+                "models" | "settings" | "3" => app.set_tab(3),
+                "providers" | "connectors" | "vendors" | "benchmarks" | "bench" | "4" => {
+                    app.set_tab(4)
+                }
                 "traces" | "5" => app.set_tab(5),
                 _ => {}
             }

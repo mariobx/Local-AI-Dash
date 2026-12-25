@@ -451,25 +451,60 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
 
     let mut req = state.client.post(&url).json(&body);
     if let Some(ref orch) = orchestrator {
-        req = req.header(MURMUR_HDR_ORCHESTRATOR, orch);
+        req = crate::router::with_sanitized_header(
+            req,
+            axum::http::HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
+            orch,
+            128,
+        );
     }
     if let Some(ref ws) = workspace {
-        req = req.header(MURMUR_HDR_WORKSPACE, ws);
+        req = crate::router::with_sanitized_header(
+            req,
+            axum::http::HeaderName::from_static(MURMUR_HDR_WORKSPACE),
+            ws,
+            128,
+        );
     }
     if let Some(ref sid) = session_id {
-        req = req.header(MURMUR_HDR_SESSION, sid);
+        req = crate::router::with_sanitized_header(
+            req,
+            axum::http::HeaderName::from_static(MURMUR_HDR_SESSION),
+            sid,
+            128,
+        );
     }
     if let Some(ref agent) = agent_name {
-        req = req.header(MURMUR_HDR_AGENT, agent);
+        req = crate::router::with_sanitized_header(
+            req,
+            axum::http::HeaderName::from_static(MURMUR_HDR_AGENT),
+            agent,
+            128,
+        );
     }
     if let Some(ref parent) = parent_request_id {
-        req = req.header(MURMUR_HDR_PARENT, parent);
+        req = crate::router::with_sanitized_header(
+            req,
+            axum::http::HeaderName::from_static(MURMUR_HDR_PARENT),
+            parent,
+            128,
+        );
     }
     if let Some(ref task) = task_type {
-        req = req.header(MURMUR_HDR_TASK, task);
+        req = crate::router::with_sanitized_header(
+            req,
+            axum::http::HeaderName::from_static(MURMUR_HDR_TASK),
+            task,
+            128,
+        );
     }
     if let Some(ref reason) = route_reason {
-        req = req.header(MURMUR_HDR_REASON, reason);
+        req = crate::router::with_sanitized_header(
+            req,
+            axum::http::HeaderName::from_static(MURMUR_HDR_REASON),
+            reason,
+            256,
+        );
     }
 
     match req.send().await {

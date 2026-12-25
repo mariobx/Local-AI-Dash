@@ -11,9 +11,11 @@ use murmur_core::{
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
 
-use crate::brands::BrandTextureAtlas;
-use crate::client::{ClientCommand, LiveDataState, NodeTarget};
-use crate::wizard::{draw_google_colab_companion_card, open_https_url};
+use crate::brands::{BrandTextureAtlas, draw_brand_texture_medallion};
+use crate::client::{ClientCommand, LiveDataState};
+use crate::wizard::{
+    draw_google_colab_companion_card, mask_key_preview, open_https_url, read_system_clipboard,
+};
 use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_BLACK, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
     BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_PURPLE,
@@ -62,6 +64,7 @@ pub struct ModelsSettingsState {
     pub new_node_ephemeral: bool,
     pub new_node_api_key_env: String,
     pub new_node_secret_value: String,
+    pub show_secret: bool,
     pub new_node_protocol_idx: usize,
     pub copied_sdk_idx: Option<usize>,
     pub node_action: Option<NodeEditAction>,
@@ -93,6 +96,7 @@ impl Default for ModelsSettingsState {
             new_node_ephemeral: false,
             new_node_api_key_env: String::new(),
             new_node_secret_value: String::new(),
+            show_secret: false,
             new_node_protocol_idx: 0,
             copied_sdk_idx: None,
             node_action: None,
@@ -102,22 +106,21 @@ impl Default for ModelsSettingsState {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn show_models_settings_tab(
+pub fn show_models_tab(
     ui: &mut Ui,
     brands: &BrandTextureAtlas,
     state: &mut ModelsSettingsState,
     appearance: &mut UiAppearanceState,
     config: &AppConfig,
-    nodes: &[NodeTarget],
     live: &LiveDataState,
     pending_cmds: &mut Vec<ClientCommand>,
 ) {
     let snapshot = live.snapshot.as_ref();
-    // 1. Model Catalog Card
+    // 1. Available Models Card
     rfc_card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.styled_text(
-                "Model Catalog & Fit Check",
+                "Available Models",
                 TextStyle::new(13.5).weight(Weight::Semibold),
                 TEXT_PRIMARY,
             );
@@ -411,6 +414,12 @@ pub fn show_models_settings_tab(
                     (DOT_IDLE, false)
                 };
 
+                let model_brand_img = brands.image_for(
+                    model.node.as_deref().unwrap_or("local"),
+                    &model.id,
+                    None,
+                    Some(model.backend),
+                );
                 {
                     let mut p = ui.painter();
                     if hov > 0.01 {
@@ -422,16 +431,39 @@ pub fn show_models_settings_tab(
                     }
                     let x0 = row_rect.min.x;
                     let cy = row_rect.center().y;
-                    p.text(
-                        vec2(x0, row_rect.min.y + 8.0),
-                        &name_lay,
-                        if is_idle_ephemeral {
-                            TEXT_SECONDARY
+                    let text_x = if let Some(img) = model_brand_img {
+                        let rim = if is_idle_ephemeral {
+                            DOT_IDLE
+                        } else if is_remote {
+                            SEMANTIC_TEAL
                         } else {
-                            TEXT_PRIMARY
-                        },
-                    );
-                    p.text(vec2(x0, row_rect.min.y + 26.0), &meta_lay, TEXT_MUTED);
+                            BORDER_STRONG
+                        };
+                        draw_brand_texture_medallion(&mut p, vec2(x0 + 13.0, cy), 12.0, img, rim);
+                        x0 + 32.0
+                    } else {
+                        x0
+                    };
+                    let name_clip = Rect {
+                        min: vec2(text_x, row_rect.min.y),
+                        max: vec2((x0 + col_name - 8.0).max(text_x + 24.0), row_rect.max.y),
+                    }
+                    .intersect(p.clip);
+                    if name_clip.is_positive() {
+                        let old = p.clip;
+                        p.clip = name_clip;
+                        p.text(
+                            vec2(text_x, row_rect.min.y + 8.0),
+                            &name_lay,
+                            if is_idle_ephemeral {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_PRIMARY
+                            },
+                        );
+                        p.text(vec2(text_x, row_rect.min.y + 26.0), &meta_lay, TEXT_MUTED);
+                        p.clip = old;
+                    }
 
                     let b_extra = if is_remote { 24.0 } else { 16.0 };
                     let b_rect = Rect::from_min_size(
@@ -518,22 +550,44 @@ pub fn show_models_settings_tab(
         }
     });
 
-    ui.space(6.0);
+    ui.space(8.0);
 
-    let _ = nodes;
-    let gateway_base_url = format!("http://127.0.0.1:{}", config.port);
-    let fallback_prov = evaluate_provider_statuses(config, &gateway_base_url);
-    let prov = live.providers.as_ref().unwrap_or(&fallback_prov);
-
-    // 2. Settings Deck (Left: Appearance + Wake-Lock & 8 Local Engines | Right: Remote/Cloud BYOK & Custom Endpoints)
+    // 2. Display & Wake Lock Settings (cleanly separated from Providers)
     let wide = ui.available_width() >= 960.0;
     if wide {
         ui.grid(2, 14.0, |ui, col| {
             if col == 0 {
                 draw_appearance_section(ui, appearance, state);
-                ui.space(8.0);
-                draw_backends_section(ui, state, config, snapshot, pending_cmds);
             } else {
+                draw_wakelock_card(ui, state, config, snapshot);
+            }
+        });
+    } else {
+        draw_appearance_section(ui, appearance, state);
+        ui.space(8.0);
+        draw_wakelock_card(ui, state, config, snapshot);
+    }
+}
+
+/// Dedicated Providers tab: vendor presets, API keys, custom endpoints, Google Cloud / Colab,
+/// local engines, and copyable SDK / app connection snippets.
+pub fn show_providers_tab(
+    ui: &mut Ui,
+    brands: &BrandTextureAtlas,
+    state: &mut ModelsSettingsState,
+    config: &AppConfig,
+    live: &LiveDataState,
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    let snapshot = live.snapshot.as_ref();
+    let gateway_base_url = format!("http://127.0.0.1:{}", config.port);
+    let fallback_prov = evaluate_provider_statuses(config, &gateway_base_url);
+    let prov = live.providers.as_ref().unwrap_or(&fallback_prov);
+
+    let wide = ui.available_width() >= 960.0;
+    if wide {
+        ui.grid(2, 14.0, |ui, col| {
+            if col == 0 {
                 draw_remote_nodes_section(
                     ui,
                     brands,
@@ -544,13 +598,15 @@ pub fn show_models_settings_tab(
                     &prov.providers,
                     pending_cmds,
                 );
+            } else {
+                rfc_card(ui, |ui| {
+                    draw_google_colab_companion_card(ui, brands, live, pending_cmds);
+                });
+                ui.space(8.0);
+                draw_local_engines_section(ui, snapshot, pending_cmds);
             }
         });
     } else {
-        draw_appearance_section(ui, appearance, state);
-        ui.space(8.0);
-        draw_backends_section(ui, state, config, snapshot, pending_cmds);
-        ui.space(8.0);
         draw_remote_nodes_section(
             ui,
             brands,
@@ -561,11 +617,15 @@ pub fn show_models_settings_tab(
             &prov.providers,
             pending_cmds,
         );
+        ui.space(8.0);
+        rfc_card(ui, |ui| {
+            draw_google_colab_companion_card(ui, brands, live, pending_cmds);
+        });
+        ui.space(8.0);
+        draw_local_engines_section(ui, snapshot, pending_cmds);
     }
 
     ui.space(8.0);
-
-    // 3. Connect Any SDK & Orchestrator Card (directly below Remote & Ephemeral Nodes)
     draw_sdk_connect_section(ui, state, &prov.gateway_base_url, &prov.sdk_snippets);
 }
 
@@ -603,17 +663,16 @@ fn draw_appearance_section(
     appearance: &mut UiAppearanceState,
     state: &mut ModelsSettingsState,
 ) {
-    rfc_section(ui, "Appearance & Quick Setup", |ui| {
+    rfc_section(ui, "Appearance", |ui| {
         draw_setting_control_row(
             ui,
             "open_wizard_row",
             Icon::Link,
             SEMANTIC_TEAL,
-            "Connect Stack Wizard",
-            148.0,
+            "Guided Setup",
+            126.0,
             |ui| {
-                if rfc_action_button(ui, "Open Setup Wizard", Some(SEMANTIC_TEAL), 144.0, true, true)
-                {
+                if rfc_action_button(ui, "Setup Wizard", Some(SEMANTIC_TEAL), 122.0, true, true) {
                     state.open_wizard_requested = true;
                 }
             },
@@ -689,31 +748,13 @@ fn draw_appearance_section(
     });
 }
 
-fn draw_backends_section(
+fn draw_wakelock_card(
     ui: &mut Ui,
     state: &mut ModelsSettingsState,
     config: &AppConfig,
     snapshot: Option<&DashboardSnapshot>,
-    pending_cmds: &mut Vec<ClientCommand>,
 ) {
-    rfc_card(ui, |ui| {
-        let hdr_w = ui.available_width();
-        let hdr_r = ui.allocate(vec2(hdr_w, 28.0));
-        ui.row_in_rect("local_eng_hdr", hdr_r, |ui| {
-            ui.spacing = 0.0;
-            ui.styled_text(
-                "Wake-Lock & Local Engines (8 Auto-Probed)",
-                TextStyle::new(13.5).weight(Weight::Semibold),
-                TEXT_PRIMARY,
-            );
-            let btn_w = 80.0;
-            let sp = (ui.available_width() - btn_w).max(6.0);
-            ui.space(sp);
-            if rfc_action_button(ui, "Re-scan", Some(SEMANTIC_TEAL), btn_w, true, false) {
-                pending_cmds.push(ClientCommand::RefreshEngines);
-            }
-        });
-        ui.space(2.0);
+    rfc_section(ui, "Power & Wake Lock", |ui| {
         let wl_active = snapshot.map(|s| s.wake_lock.active).unwrap_or(false);
         let wl_mode_str = snapshot
             .map(|s| s.wake_lock.mode)
@@ -731,7 +772,7 @@ fn draw_backends_section(
             "daemon_wakelock_row",
             Icon::Flash,
             if wl_active { DOT_OK } else { TEXT_SECONDARY },
-            "Wake-Lock",
+            "Wake Lock",
             326.0,
             |ui| {
                 draw_rfc_pill(ui, badge, Some(wl_dot), wl_active);
@@ -743,6 +784,38 @@ fn draw_backends_section(
                 });
             },
         );
+        ui.space(4.0);
+        ui.styled_text(
+            "Keeps this machine awake while local models are actively generating tokens.",
+            TextStyle::new(11.0),
+            TEXT_MUTED,
+        );
+    });
+}
+
+fn draw_local_engines_section(
+    ui: &mut Ui,
+    snapshot: Option<&DashboardSnapshot>,
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    rfc_card(ui, |ui| {
+        let hdr_w = ui.available_width();
+        let hdr_r = ui.allocate(vec2(hdr_w, 28.0));
+        ui.row_in_rect("local_eng_hdr", hdr_r, |ui| {
+            ui.spacing = 0.0;
+            ui.styled_text(
+                "Local Engines",
+                TextStyle::new(13.5).weight(Weight::Semibold),
+                TEXT_PRIMARY,
+            );
+            let btn_w = 80.0;
+            let sp = (ui.available_width() - btn_w).max(6.0);
+            ui.space(sp);
+            if rfc_action_button(ui, "Scan", Some(SEMANTIC_TEAL), btn_w, true, false) {
+                pending_cmds.push(ClientCommand::RefreshEngines);
+            }
+        });
+        ui.space(2.0);
         draw_rfc_divider(ui);
 
         let engines: Vec<LocalEngineStatus> = snapshot
@@ -868,7 +941,7 @@ fn draw_remote_nodes_section(
         let hdr_r = ui.allocate(vec2(hdr_w, 32.0));
         {
             let st = TextStyle::new(13.5).weight(Weight::Semibold);
-            let l = ui.layout_text("Remote & Ephemeral Nodes", &st);
+            let l = ui.layout_text("Connected Providers", &st);
             let mut p = ui.painter();
             let b = Rect::from_center_size(
                 vec2(hdr_r.min.x + 14.0, hdr_r.center().y),
@@ -907,7 +980,7 @@ fn draw_remote_nodes_section(
 
         if display_nodes.is_empty() {
             ui.styled_text(
-                "No remote or cloud BYOK nodes configured yet. Click any preset below to add one in seconds.",
+                "No providers added yet. Pick a vendor preset below or enter any custom URL.",
                 TextStyle::new(11.5),
                 TEXT_MUTED,
             );
@@ -1115,19 +1188,13 @@ fn draw_remote_nodes_section(
             ui.spacing = old_spacing;
         }
 
-        // Official Hybrid Google Cloud (gcloud ADC / Vertex / AI Studio) & Colab Companion
-        ui.space(4.0);
-        draw_rfc_divider(ui);
-        ui.space(6.0);
-        draw_google_colab_companion_card(ui, brands, live, pending_cmds);
-
-        // 1-Click BYOK Provider Preset Strip (with full-color vendor logos!)
+        // Vendor Presets (with full-color vendor logos!)
         ui.space(6.0);
         draw_rfc_divider(ui);
         ui.space(4.0);
         draw_provider_preset_strip(ui, brands, state, providers);
 
-        // 2-Row Add Remote / Custom Node Form + Inline Secret Key Input & Live Test
+        // Add Custom Provider + API Key Form
         ui.space(6.0);
         draw_rfc_divider(ui);
         ui.space(4.0);
@@ -1163,7 +1230,7 @@ fn draw_provider_preset_strip(
     let hdr_r = ui.allocate(vec2(avail_w, 22.0));
     {
         let title_st = TextStyle::new(11.5).weight(Weight::Semibold);
-        let title_lay = ui.layout_text("1-Click BYOK Provider Presets", &title_st);
+        let title_lay = ui.layout_text("Vendor Presets", &title_st);
         let badge_st = TextStyle::new(10.0).weight(Weight::Medium).mono();
         let badge_lay = ui.layout_text(&badge_label, &badge_st);
         let badge_w = badge_lay.size.x + 24.0;
@@ -1205,7 +1272,7 @@ fn draw_provider_preset_strip(
 
     if !ready_env_keys.is_empty() {
         let sub_txt = format!(
-            "{} detected in env — click a green preset to pre-fill",
+            "{} found in env. Click a green preset to fill the form.",
             ready_env_keys.join(", ")
         );
         let wrap_w = (avail_w - 16.0).max(120.0);
@@ -1220,7 +1287,7 @@ fn draw_provider_preset_strip(
         p.text(vec2(sub_r.min.x + 13.0, sub_r.min.y), &sub_lay, TEXT_SECONDARY);
     } else {
         ui.styled_text(
-            "Click any vendor preset (Nous, OpenRouter, Kimi, Claude, Gemini…) to pre-fill, or type any custom URL below.",
+            "Pick a vendor preset (Nous, OpenRouter, Kimi, Claude, Gemini) to fill the form, or enter any custom URL below.",
             TextStyle::new(10.5),
             TEXT_MUTED,
         );
@@ -1356,16 +1423,16 @@ fn draw_provider_preset_strip(
 
         let tip = if let Some(ref key) = entry.detected_env_key {
             if entry.configured {
-                format!("{} · {key} detected (already added)", entry.preset.description)
+                format!("{} ({key} found, already added)", entry.preset.description)
             } else {
                 format!(
-                    "{} · {key} detected in env — click to pre-fill",
+                    "{} ({key} found in env, click to fill)",
                     entry.preset.description
                 )
             }
         } else if let Some(first_key) = entry.preset.env_keys.first() {
             format!(
-                "{} · set {first_key} in env — click to pre-fill",
+                "{} (uses {first_key}, click to fill)",
                 entry.preset.description
             )
         } else {
@@ -1410,7 +1477,7 @@ fn draw_add_remote_node_form(
     let hdr_r = ui.allocate(vec2(avail_w, 22.0));
     {
         let title_st = TextStyle::new(11.5).weight(Weight::Semibold);
-        let title_lay = ui.layout_text("Add Remote Node", &title_st);
+        let title_lay = ui.layout_text("Add Provider", &title_st);
         let env_pill_lay = (!env_name.is_empty()).then(|| {
             let status_txt = if env_key_found {
                 format!("{env_name}: Key found")
@@ -1572,19 +1639,47 @@ fn draw_add_remote_node_form(
         });
     }
 
-    // Row 3: Optional Masked API Key input (saved chmod 0600) + Test Connection
+    // Row 3: API Key input + Paste + Show/Hide + Save Key + Test Connection
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
         let aw = ui.available_width();
-        let save_w = 80.0;
-        let test_w = 64.0;
-        let key_w = (aw - save_w - test_w - 12.0).max(110.0);
-        ui.add(
-            TextEdit::new(&mut state.new_node_secret_value)
-                .password()
-                .hint("Paste API key (chmod 0600 secrets.env)")
-                .width(key_w),
-        );
+        let paste_w = 54.0;
+        let show_w = 48.0;
+        let save_w = 72.0;
+        let test_w = 54.0;
+        let key_w = (aw - paste_w - show_w - save_w - test_w - 24.0).max(96.0);
+        let field = TextEdit::new(&mut state.new_node_secret_value)
+            .hint("API key")
+            .width(key_w);
+        if state.show_secret {
+            ui.add(field);
+        } else {
+            ui.add(field.password());
+        }
+        if rfc_action_button(ui, "Paste", Some(SEMANTIC_TEAL), paste_w, true, false) {
+            if let Some(clip) = read_system_clipboard() {
+                let cleaned = clip.trim().to_string();
+                let n = cleaned.chars().count();
+                if n > 0 {
+                    state.new_node_secret_value = cleaned;
+                    ui.ctx.toast(Some(Icon::Check), format!("Pasted key ({n} chars)"));
+                } else {
+                    ui.ctx.toast(None, "Clipboard is empty");
+                }
+            } else {
+                ui.ctx.toast(None, "Could not read clipboard");
+            }
+        }
+        if rfc_action_button(
+            ui,
+            if state.show_secret { "Hide" } else { "Show" },
+            None,
+            show_w,
+            !state.new_node_secret_value.is_empty(),
+            state.show_secret,
+        ) {
+            state.show_secret = !state.show_secret;
+        }
         let can_save_key = !state.new_node_api_key_env.trim().is_empty()
             && !state.new_node_secret_value.trim().is_empty();
         if rfc_action_button(ui, "Save Key", Some(DOT_OK), save_w, can_save_key, can_save_key) {
@@ -1593,6 +1688,7 @@ fn draw_add_remote_node_form(
                 value: state.new_node_secret_value.trim().to_string(),
             });
             state.new_node_secret_value.clear();
+            state.show_secret = false;
         }
         let valid_url = {
             let u = state.new_node_url.trim().to_ascii_lowercase();
@@ -1623,6 +1719,14 @@ fn draw_add_remote_node_form(
             });
         }
     });
+    if !state.new_node_secret_value.trim().is_empty() {
+        draw_rfc_pill(
+            ui,
+            &mask_key_preview(&state.new_node_secret_value),
+            Some(DOT_OK),
+            true,
+        );
+    }
 
     if let Some((ref label, ref res)) = live.provider_test_result {
         let msg = if res.ok {
@@ -1751,7 +1855,7 @@ fn draw_sdk_connect_section(
         let hdr_r = ui.allocate(vec2(avail_w, 32.0));
         {
             let title_st = TextStyle::new(13.5).weight(Weight::Semibold);
-            let title_lay = ui.layout_text("Connect Any SDK & Orchestrator", &title_st);
+            let title_lay = ui.layout_text("Connect Apps & SDKs", &title_st);
             let gw_st = TextStyle::new(10.5).weight(Weight::Medium).mono();
             let gw_lay = ui.layout_text(gateway_base_url, &gw_st);
             let gw_w = gw_lay.size.x + 26.0;

@@ -321,8 +321,115 @@ pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn header_str_any(headers: &HeaderMap, primary: &str, legacy: &str) -> Option<String> {
+    header_str(headers, primary).or_else(|| header_str(headers, legacy))
+}
+
+/// Legacy `local-orchestrator` scripts used `"Antigravity · local-orch"` / `"Antigravity - local-orch"`
+/// as a static fallback without knowing the workspace folder. Treat that sentinel as unattributed
+/// when no workspace header is supplied so smart correlation attaches it to the real project Core.
+fn is_legacy_generic_hive_orchestrator(raw: &str) -> bool {
+    let norm: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        norm.as_str(),
+        "antigravitylocalorch" | "localorch" | "hivemind"
+    )
+}
+
+/// Sanitizes an arbitrary UTF-8 string into a strictly printable ASCII HTTP `HeaderValue`
+/// (`0x20..=0x7E`, single-line, collapsed whitespace, capped at `max_len` bytes).
+///
+/// Common Unicode punctuation (`·`, `–`, `—`, curly quotes, `…`, `→`) is transliterated to
+/// readable ASCII so peer Murmur daemons (e.g. `NYX`) reconstruct `"Antigravity · Workspace"`
+/// cleanly and `reqwest` NEVER fails with a `builder error` (502) on non-ASCII bytes.
+pub(crate) fn sanitize_ascii_header_value(raw: &str, max_len: usize) -> Option<HeaderValue> {
+    if max_len == 0 {
+        return None;
+    }
+    let mut buf = String::with_capacity(raw.len().min(max_len));
+    let mut prev_space = true;
+
+    let push_ascii = |out: &mut String, prev_sp: &mut bool, s: &str| {
+        for b in s.bytes() {
+            if out.len() >= max_len {
+                break;
+            }
+            if b == b' ' {
+                if !*prev_sp {
+                    out.push(' ');
+                    *prev_sp = true;
+                }
+            } else if (0x21..=0x7E).contains(&b) {
+                out.push(b as char);
+                *prev_sp = false;
+            }
+        }
+    };
+
+    for ch in raw.chars() {
+        if buf.len() >= max_len {
+            break;
+        }
+        match ch {
+            '\u{00B7}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => {
+                push_ascii(&mut buf, &mut prev_space, "-");
+            }
+            '\u{2018}' | '\u{2019}' => push_ascii(&mut buf, &mut prev_space, "'"),
+            '\u{201C}' | '\u{201D}' => push_ascii(&mut buf, &mut prev_space, "\""),
+            '\u{2026}' => push_ascii(&mut buf, &mut prev_space, "..."),
+            '\u{2192}' => push_ascii(&mut buf, &mut prev_space, "->"),
+            '\r' | '\n' | '\t' | ' ' => push_ascii(&mut buf, &mut prev_space, " "),
+            c if c.is_ascii() && (0x21..=0x7E).contains(&(c as u32)) => {
+                buf.push(c);
+                prev_space = false;
+            }
+            _ => {}
+        }
+    }
+
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(trimmed).ok()
+}
+
+pub(crate) fn with_sanitized_header(
+    req: reqwest::RequestBuilder,
+    name: HeaderName,
+    raw: &str,
+    max_len: usize,
+) -> reqwest::RequestBuilder {
+    if let Some(val) = sanitize_ascii_header_value(raw, max_len) {
+        req.header(name, val)
+    } else {
+        req
+    }
+}
+
+fn explicit_orchestrator_header(headers: &HeaderMap, has_workspace: bool) -> Option<String> {
+    if let Some(primary) = header_str(headers, MURMUR_HDR_ORCHESTRATOR) {
+        if !has_workspace && is_legacy_generic_hive_orchestrator(&primary) {
+            return None;
+        }
+        return Some(primary);
+    }
+    if let Some(legacy) = header_str(headers, "x-hive-orchestrator") {
+        if !has_workspace && is_legacy_generic_hive_orchestrator(&legacy) {
+            return None;
+        }
+        return Some(legacy);
+    }
+    None
+}
+
 fn infer_orchestrator(headers: &HeaderMap, client_ip: Option<SocketAddr>) -> String {
-    if let Some(explicit) = header_str(headers, MURMUR_HDR_ORCHESTRATOR) {
+    let has_ws = header_str_any(headers, MURMUR_HDR_WORKSPACE, "x-hive-workspace").is_some();
+    if let Some(explicit) = explicit_orchestrator_header(headers, has_ws) {
         return truncate_utf8(&explicit, 128);
     }
     if let Some(ua) = header_str(headers, "user-agent") {
@@ -463,47 +570,126 @@ impl SwarmHeaders {
         now_ms: i64,
         req_seq: u64,
     ) -> Self {
-        let explicit_orchestrator = header_str(headers, MURMUR_HDR_ORCHESTRATOR);
-        let workspace = header_str(headers, MURMUR_HDR_WORKSPACE);
-        let session = header_str(headers, MURMUR_HDR_SESSION);
+        let workspace = header_str_any(headers, MURMUR_HDR_WORKSPACE, "x-hive-workspace");
+        let session = header_str_any(headers, MURMUR_HDR_SESSION, "x-hive-session");
+        let explicit_orchestrator = explicit_orchestrator_header(headers, workspace.is_some());
         let raw_orch = infer_orchestrator(headers, client_ip);
         let orchestrator = if explicit_orchestrator.is_some() || workspace.is_some() {
             compose_orchestrator_id(&raw_orch, workspace.as_deref(), session.as_deref())
         } else {
             raw_orch
         };
-        let parent_request_id = header_str(headers, MURMUR_HDR_PARENT)
+        let parent_request_id = header_str_any(headers, MURMUR_HDR_PARENT, "x-hive-parent")
             .or_else(|| parent_span_id.map(str::to_string));
-        let correlation_id = header_str(headers, MURMUR_HDR_CORRELATION)
-            .unwrap_or_else(|| format!("hive-{now_ms}-{req_seq}"));
+        let correlation_id =
+            header_str_any(headers, MURMUR_HDR_CORRELATION, "x-hive-correlation-id")
+                .unwrap_or_else(|| format!("hive-{now_ms}-{req_seq}"));
         Self {
             orchestrator,
             explicit_orchestrator,
-            agent_name: header_str(headers, MURMUR_HDR_AGENT),
+            agent_name: header_str_any(headers, MURMUR_HDR_AGENT, "x-hive-agent"),
             parent_request_id,
-            task_type: header_str(headers, MURMUR_HDR_TASK),
-            goal: header_str(headers, MURMUR_HDR_GOAL),
-            route_reason: header_str(headers, MURMUR_HDR_REASON),
-            attempt: header_str(headers, MURMUR_HDR_ATTEMPT).and_then(|s| s.parse::<u32>().ok()),
+            task_type: header_str_any(headers, MURMUR_HDR_TASK, "x-hive-task"),
+            goal: header_str_any(headers, MURMUR_HDR_GOAL, "x-hive-goal"),
+            route_reason: header_str_any(headers, MURMUR_HDR_REASON, "x-hive-reason"),
+            attempt: header_str_any(headers, MURMUR_HDR_ATTEMPT, "x-hive-attempt")
+                .and_then(|s| s.parse::<u32>().ok()),
             correlation_id,
         }
     }
 
     /// Smart auto-correlation: if the request carried no explicit orchestrator header
     /// and fell back to a generic transport client (`"Local Client"`, `"curl"`,
-    /// `"Orchestrator"`, etc.), attach it to the active/most-recent real Orchestrator Core
-    /// rather than spawning a separate `"curl"` or `"Local Client"` Core!
-    pub(crate) fn with_smart_correlation(mut self, state: &DaemonState) -> Self {
+    /// `"Orchestrator"`, etc.), attach it to the best-matching real Orchestrator Core
+    /// using workspace mentions (prompt/system/goal) and active/recent `(node, model)`
+    /// LLM dispatch ownership so sibling file-editing tabs NEVER steal LLM calls.
+    pub(crate) fn with_smart_correlation(
+        mut self,
+        state: &DaemonState,
+        node: &str,
+        model: &str,
+        prompt_preview: &str,
+        system_preview: Option<&str>,
+    ) -> Self {
         if self.explicit_orchestrator.is_none()
             && crate::state::is_generic_transport_client(&self.orchestrator)
-            && let Some(active) = state.recent_active_orchestrator(15 * 60 * 1_000)
         {
-            if self.agent_name.is_none() && self.orchestrator.eq_ignore_ascii_case("curl") {
-                self.agent_name = Some("curl".to_string());
+            let combined_prompt = if let Some(ref g) = self.goal {
+                format!("{g}\n{prompt_preview}")
+            } else {
+                prompt_preview.to_string()
+            };
+            if let Some(active) = state.correlate_unattributed_orchestrator(
+                15 * 60 * 1_000,
+                node,
+                model,
+                &combined_prompt,
+                system_preview,
+            ) {
+                if self.agent_name.is_none() && self.orchestrator.eq_ignore_ascii_case("curl") {
+                    self.agent_name = Some("curl".to_string());
+                }
+                self.orchestrator = active;
             }
-            self.orchestrator = active;
         }
         self
+    }
+
+    /// Propagates Swarm correlation & metadata headers to remote `http://` peer Murmur
+    /// nodes using strictly printable ASCII values (`0x20..=0x7E`) so non-ASCII bytes in
+    /// orchestrator labels (`·`), goals, or task metadata never cause `reqwest` builder errors (502).
+    pub(crate) fn apply_peer_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        req = with_sanitized_header(
+            req,
+            HeaderName::from_static(MURMUR_HDR_CORRELATION),
+            &self.correlation_id,
+            128,
+        );
+        if self.explicit_orchestrator.is_some() || self.orchestrator != "Orchestrator" {
+            req = with_sanitized_header(
+                req,
+                HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
+                &self.orchestrator,
+                128,
+            );
+        }
+        if let Some(ref agent) = self.agent_name {
+            req = with_sanitized_header(req, HeaderName::from_static(MURMUR_HDR_AGENT), agent, 128);
+        }
+        if let Some(ref parent) = self.parent_request_id {
+            req = with_sanitized_header(
+                req,
+                HeaderName::from_static(MURMUR_HDR_PARENT),
+                parent,
+                128,
+            );
+        }
+        if let Some(ref task) = self.task_type {
+            req = with_sanitized_header(req, HeaderName::from_static(MURMUR_HDR_TASK), task, 128);
+        }
+        if let Some(ref goal) = self.goal {
+            req = with_sanitized_header(req, HeaderName::from_static(MURMUR_HDR_GOAL), goal, 256);
+        }
+        if let Some(ref reason) = self.route_reason {
+            req = with_sanitized_header(
+                req,
+                HeaderName::from_static(MURMUR_HDR_REASON),
+                reason,
+                256,
+            );
+        }
+        if let Some(attempt) = self.attempt {
+            req = with_sanitized_header(
+                req,
+                HeaderName::from_static(MURMUR_HDR_ATTEMPT),
+                &attempt.to_string(),
+                16,
+            );
+        }
+        req
     }
 
     pub(crate) fn emit_goal_pulse_if_set(&self, state: &DaemonState, now_ms: i64) {
@@ -986,7 +1172,13 @@ async fn proxy_openai_request(
                     now_ms,
                     req_seq,
                 )
-                .with_smart_correlation(&state);
+                .with_smart_correlation(
+                    &state,
+                    "local",
+                    &target_model,
+                    &prompt_preview,
+                    system_preview.as_deref(),
+                );
                 swarm_hdrs.emit_goal_pulse_if_set(&state, now_ms);
                 state.record_swarm_event(SwarmEvent::Dispatch {
                     ts_ms: now_ms,
@@ -1116,6 +1308,10 @@ async fn proxy_openai_request(
 
     let req_seq = state.next_request_id();
     let dispatch_now_ms = now_epoch_ms();
+    let corr_node = remote_info
+        .as_ref()
+        .map(|(n, _, _)| n.as_str())
+        .unwrap_or("local");
     let swarm_hdrs = if is_llm_endpoint {
         Some(
             SwarmHeaders::from_request(
@@ -1125,7 +1321,13 @@ async fn proxy_openai_request(
                 dispatch_now_ms,
                 req_seq,
             )
-            .with_smart_correlation(&state),
+            .with_smart_correlation(
+                &state,
+                corr_node,
+                &target_model,
+                &prompt_preview,
+                system_preview.as_deref(),
+            ),
         )
     } else {
         None
@@ -1138,7 +1340,8 @@ async fn proxy_openai_request(
             || lower == "authorization"
             || lower == "content-type"
             || lower == "user-agent"
-            || (is_llm_endpoint && lower.starts_with("x-murmur-"))
+            || (is_llm_endpoint
+                && (lower.starts_with("x-murmur-") || lower.starts_with("x-hive-")))
         {
             continue;
         }
@@ -1155,42 +1358,7 @@ async fn proxy_openai_request(
         && target_url.to_ascii_lowercase().starts_with("http://")
         && let Some(ref hdrs) = swarm_hdrs
     {
-        req_builder = req_builder.header(
-            HeaderName::from_static(MURMUR_HDR_CORRELATION),
-            hdrs.correlation_id.as_str(),
-        );
-        if let Some(ref orch) = hdrs.explicit_orchestrator {
-            req_builder = req_builder.header(
-                HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
-                orch.as_str(),
-            );
-        } else if hdrs.orchestrator != "Orchestrator" {
-            req_builder = req_builder.header(
-                HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
-                hdrs.orchestrator.as_str(),
-            );
-        }
-        if let Some(ref agent) = hdrs.agent_name {
-            req_builder = req_builder.header(HeaderName::from_static(MURMUR_HDR_AGENT), agent.as_str());
-        }
-        if let Some(ref parent) = hdrs.parent_request_id {
-            req_builder = req_builder.header(HeaderName::from_static(MURMUR_HDR_PARENT), parent.as_str());
-        }
-        if let Some(ref task) = hdrs.task_type {
-            req_builder = req_builder.header(HeaderName::from_static(MURMUR_HDR_TASK), task.as_str());
-        }
-        if let Some(ref goal) = hdrs.goal {
-            req_builder = req_builder.header(HeaderName::from_static(MURMUR_HDR_GOAL), goal.as_str());
-        }
-        if let Some(ref reason) = hdrs.route_reason {
-            req_builder = req_builder.header(HeaderName::from_static(MURMUR_HDR_REASON), reason.as_str());
-        }
-        if let Some(attempt) = hdrs.attempt {
-            req_builder = req_builder.header(
-                HeaderName::from_static(MURMUR_HDR_ATTEMPT),
-                attempt.to_string(),
-            );
-        }
+        req_builder = hdrs.apply_peer_headers(req_builder);
     }
 
     if local_target == Some(BackendKind::Unsloth)
@@ -2117,5 +2285,67 @@ mod tests {
         }
         assert_eq!(think, "plan ✨ step 2");
         assert_eq!(out, "pre final answer<th");
+    }
+
+    #[test]
+    fn sanitize_ascii_header_value_strips_utf8_and_preserves_workspace_separator() {
+        let orch = sanitize_ascii_header_value("Antigravity · FuzzerLLM", 128)
+            .expect("sanitized orchestrator");
+        assert_eq!(orch.to_str().unwrap(), "Antigravity - FuzzerLLM");
+        assert_eq!(
+            murmur_core::split_orchestrator_id(orch.to_str().unwrap()),
+            ("Antigravity".to_string(), Some("FuzzerLLM".to_string()))
+        );
+
+        let messy = sanitize_ascii_header_value(
+            "Fix 🚀 “bug” — retry → step 2…\r\nInjected: bad\tline",
+            128,
+        )
+        .expect("sanitized messy goal");
+        let s = messy.to_str().unwrap();
+        assert!(s.bytes().all(|b| (0x20..=0x7E).contains(&b)));
+        assert_eq!(s, "Fix \"bug\" - retry -> step 2... Injected: bad line");
+
+        // Pure non-ASCII / control-only input yields None instead of an invalid header.
+        assert!(sanitize_ascii_header_value("🚀🚀\r\n\t", 64).is_none());
+    }
+
+    #[test]
+    fn legacy_x_hive_headers_fallback_and_ignore_generic_local_orch_sentinel() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("user-agent", HeaderValue::from_static("python-urllib/3.12"));
+        hdrs.insert(
+            HeaderName::from_static("x-hive-orchestrator"),
+            HeaderValue::from_static("Antigravity - local-orch"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-hive-agent"),
+            HeaderValue::from_static("coder-fuzzer"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-hive-task"),
+            HeaderValue::from_static("fix"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-hive-goal"),
+            HeaderValue::from_static("Fix FuzzerLLM harness"),
+        );
+        let parsed = SwarmHeaders::from_request(&hdrs, None, None, 1_000, 7);
+        assert!(
+            parsed.explicit_orchestrator.is_none(),
+            "generic legacy 'Antigravity - local-orch' without workspace must defer to smart correlation"
+        );
+        assert_eq!(parsed.orchestrator, "Local Client");
+        assert_eq!(parsed.agent_name.as_deref(), Some("coder-fuzzer"));
+        assert_eq!(parsed.task_type.as_deref(), Some("fix"));
+        assert_eq!(parsed.goal.as_deref(), Some("Fix FuzzerLLM harness"));
+
+        // With an explicit workspace header, compose canonical project Core.
+        hdrs.insert(
+            HeaderName::from_static("x-hive-workspace"),
+            HeaderValue::from_static("FuzzerLLM"),
+        );
+        let with_ws = SwarmHeaders::from_request(&hdrs, None, None, 1_000, 8);
+        assert_eq!(with_ws.orchestrator, "Antigravity · FuzzerLLM");
     }
 }

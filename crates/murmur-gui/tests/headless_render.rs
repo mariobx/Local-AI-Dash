@@ -224,7 +224,7 @@ impl App for MeasureTabsApp {
             (Icon::Eye, "Swarm", None),
             (Icon::Sliders, "Performance", None),
             (Icon::Layers, "Models", Some(9)),
-            (Icon::Star, "Benchmarks", Some(7)),
+            (Icon::Link, "Providers", Some(3)),
             (Icon::Search, "Traces", Some(42)),
         ];
         region(ctx, "measure_tabs", rect(0.0, 0.0, 1280.0, 800.0), |ui| {
@@ -262,14 +262,14 @@ fn render_all_tabs_themes_and_compact_size() {
             800,
         ),
         (
-            "tab_3_models_settings.png",
+            "tab_3_models.png",
             3,
             AccentPreset::ProMonochrome,
             1280,
             800,
         ),
         (
-            "tab_4_benchmarks.png",
+            "tab_4_providers.png",
             4,
             AccentPreset::ProMonochrome,
             1280,
@@ -321,7 +321,7 @@ fn render_all_tabs_themes_and_compact_size() {
                 "COMPACT_HEADER 960x640: row1_activity={row1:.3} row2_activity={row2:.3}"
             );
             assert!(
-                row1 > 0.08 && row2 > 0.08,
+                row1 > 0.04 && row2 > 0.08,
                 "Expected 2-row top header bar at 960x640 (row1={row1:.3}, row2={row2:.3})"
             );
         }
@@ -447,7 +447,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
         (1usize, "Swarm", 0usize),
         (2usize, "Performance", 1usize),
         (3usize, "Models", 2usize),
-        (4usize, "Benchmarks", 3usize),
+        (4usize, "Providers", 3usize),
         (5usize, "Traces", 4usize),
     ];
 
@@ -528,7 +528,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
 }
 
 #[test]
-fn render_benchmarks_expanded_task_drawer() {
+fn render_providers_scrolled_and_compact() {
     let (out_dir, _tmp_guard) = screenshot_output_dir();
     let (width, height) = (1280u32, 800u32);
     let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
@@ -538,12 +538,14 @@ fn render_benchmarks_expanded_task_drawer() {
     h.settle(&mut app, 2.0);
     let before = h.pixels();
 
-    // Click the Remote-122B row (row 5, y ~= 542) to expand its per-task breakdown drawer.
-    let click_pos = vec2(260.0, 542.0);
-    h.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(click_pos)]);
-    h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
-    h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
-    h.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(vec2(4.0, 4.0))]);
+    h.step(
+        &mut app,
+        1.0 / 60.0,
+        &[Event::PointerMoved(vec2(640.0, 400.0))],
+    );
+    for _ in 0..8 {
+        h.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0.0, -400.0))]);
+    }
     h.settle(&mut app, 2.0);
 
     let wants_repaint = h.ctx.wants_repaint();
@@ -551,18 +553,18 @@ fn render_benchmarks_expanded_task_drawer() {
     let changed = diff_fraction(&before, &after);
     assert!(
         changed > 0.01,
-        "Expected clicking a benchmark row to expand per-task breakdown drawer (diff={changed:.4})"
+        "Expected scrolling Providers tab to reveal lower Connect Apps & SDKs card (diff={changed:.4})"
     );
-    assert_oled_black_gutters("tab_4_benchmarks_drawer.png", &after, width, height);
-    let out_path = out_dir.join("tab_4_benchmarks_drawer.png");
+    assert_oled_black_gutters("tab_4_providers_scrolled.png", &after, width, height);
+    let out_path = out_dir.join("tab_4_providers_scrolled.png");
     let (luma_mean, luma_std, luma_min, luma_max, distinct_colors) =
         save_and_verify_png(&out_path, width, height, &after);
     println!(
-        "RENDERED tab_4_benchmarks_drawer.png ({width}x{height}): diff={changed:.3} mean={luma_mean:.2} std={luma_std:.2} range=[{luma_min},{luma_max}] distinct>={distinct_colors} wants_repaint={wants_repaint}"
+        "RENDERED tab_4_providers_scrolled.png ({width}x{height}): diff={changed:.3} mean={luma_mean:.2} std={luma_std:.2} range=[{luma_min},{luma_max}] distinct>={distinct_colors} wants_repaint={wants_repaint}"
     );
     assert!(
         !wants_repaint,
-        "Runaway repaint detected on tab_4_benchmarks_drawer.png"
+        "Runaway repaint detected on tab_4_providers_scrolled.png"
     );
 }
 

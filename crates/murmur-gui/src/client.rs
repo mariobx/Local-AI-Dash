@@ -827,7 +827,7 @@ async fn save_secret_task(
         .await
     {
         Ok(resp) if resp.status().is_success() => {
-            format!("Saved {env_key} securely (chmod 0600)")
+            format!("Saved {env_key}")
         }
         Ok(resp) => format!("Failed saving {env_key} (HTTP {})", resp.status().as_u16()),
         Err(_) => "Daemon offline while saving secret".to_string(),
@@ -851,7 +851,7 @@ async fn delete_secret_task(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => format!("Removed {env_key} from secrets.env"),
+        Ok(resp) if resp.status().is_success() => format!("Removed {env_key}"),
         Ok(resp) => format!("Delete failed (HTTP {})", resp.status().as_u16()),
         Err(_) => "Daemon offline while removing secret".to_string(),
     };

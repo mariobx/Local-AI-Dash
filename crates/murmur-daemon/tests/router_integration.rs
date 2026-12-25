@@ -4580,3 +4580,131 @@ async fn remote_proxy_overrides_caller_user_agent_with_gateway_header() {
         "caller Python-urllib UA must never leak upstream"
     );
 }
+
+#[tokio::test]
+async fn remote_http_peer_sanitizes_non_ascii_murmur_headers_without_502() {
+    let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_headers);
+    let mock_peer = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+            let cap = Arc::clone(&cap_clone);
+            async move {
+                let mut recorded = cap.lock().expect("lock");
+                for (name, val) in &headers {
+                    if name.as_str().starts_with("x-murmur-") {
+                        recorded.push((
+                            name.as_str().to_string(),
+                            val.to_str().unwrap_or("<non-ascii>").to_string(),
+                        ));
+                    }
+                }
+                Json(json!({
+                    "id": "chatcmpl-peer-ok",
+                    "object": "chat.completion",
+                    "model": "Ornith-1.5-35B-A3B",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "peer ok"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let (mock_url, _mock_h) = spawn_axum(mock_peer).await;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 11435,
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+            ..BackendConfig::default()
+        },
+        remote_nodes: vec![RemoteNode {
+            name: "NYX".to_string(),
+            url: format!("{mock_url}/v1"),
+            ephemeral: false,
+            api_key_env: None,
+            protocol: RemoteProtocol::OpenAi,
+        }],
+        storage: murmur_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    // Seed an active workspace Core containing UTF-8 middle dot `·` (`Antigravity · FuzzerLLM`)
+    // so smart correlation assigns it to the outgoing peer request!
+    state.record_swarm_event(SwarmEvent::OrchestratorPulse {
+        ts_ms: 0,
+        orchestrator: "Antigravity · FuzzerLLM".to_string(),
+        goal: Some("Fix 🚀 parser — retry → step 2…".to_string()),
+        status: "active".to_string(),
+        active_task: Some("local-coder".to_string()),
+        detail: None,
+        session_id: Some("sess-fuzz".to_string()),
+    });
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+
+    // Send raw non-ASCII UTF-8 bytes in x-murmur-goal / x-murmur-reason alongside an
+    // unattributed Python-urllib client that correlates to `Antigravity · FuzzerLLM`!
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(reqwest::header::USER_AGENT, "Python-urllib/3.12")
+        .header(
+            MURMUR_HDR_GOAL,
+            reqwest::header::HeaderValue::from_bytes("Fix 🚀 “bug” — retry → step 2…".as_bytes())
+                .expect("raw utf8 header bytes"),
+        )
+        .header(
+            MURMUR_HDR_REASON,
+            reqwest::header::HeaderValue::from_bytes("route · NYX → Ornith".as_bytes())
+                .expect("raw utf8 reason bytes"),
+        )
+        .json(&json!({
+            "model": "NYX/Ornith-1.5-35B-A3B",
+            "messages": [{"role": "user", "content": "Fix fuzzer_llm/harness.py"}],
+            "max_tokens": 8
+        }))
+        .send()
+        .await
+        .expect("proxy to http peer");
+
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "proxying to http:// peer NYX with UTF-8 middle dot / goal must NEVER fail with 502 builder error"
+    );
+
+    let forwarded = captured_headers.lock().expect("lock").clone();
+    let orch = forwarded
+        .iter()
+        .find(|(k, _)| k == MURMUR_HDR_ORCHESTRATOR)
+        .map(|(_, v)| v.as_str());
+    assert_eq!(orch, Some("Antigravity - FuzzerLLM"));
+    let goal = forwarded
+        .iter()
+        .find(|(k, _)| k == MURMUR_HDR_GOAL)
+        .map(|(_, v)| v.as_str());
+    assert_eq!(goal, Some("Fix \"bug\" - retry -> step 2..."));
+    for (k, v) in &forwarded {
+        assert!(
+            v.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+            "forwarded header {k} must be strictly printable ASCII, got '{v}'"
+        );
+    }
+}

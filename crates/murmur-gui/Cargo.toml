@@ -29,5 +29,12 @@ tracing-subscriber.workspace = true
 chrono.workspace = true
 png.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Unifies with rust-glass's arboard dependency to enable native Wayland Ctrl+V/Ctrl+C clipboard.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3", default-features = false }
+
 [dev-dependencies]
 tempfile.workspace = true

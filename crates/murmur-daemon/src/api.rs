@@ -61,6 +61,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/traces/{trace_id}", get(trace_detail_handler))
         .route("/api/v1/swarm/state", get(swarm_state_handler))
         .route("/api/v1/swarm/events", post(ingest_swarm_event_handler))
+        .route("/api/v1/hive/events", post(ingest_swarm_event_handler))
         .route("/api/v1/models/load", post(load_model_handler))
         .route("/api/v1/models/unload", post(unload_model_handler))
         .route("/api/v1/benchmarks/run", post(run_benchmark_handler))

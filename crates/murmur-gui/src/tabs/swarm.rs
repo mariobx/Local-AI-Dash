@@ -17,7 +17,7 @@ use rust_glass::input::Key;
 use rust_glass::prelude::*;
 use rust_glass::text::TextLayout;
 
-use crate::brands::{BrandTextureAtlas, draw_brand_texture_medallion};
+use crate::brands::{BrandIconKey, BrandTextureAtlas, draw_brand_texture_medallion};
 use crate::client::LiveDataState;
 use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_BLACK, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
@@ -80,16 +80,26 @@ const SWARM_THINK_INK: Color = Color::hex(0xC4B5FD);
 const SWARM_TOOL_INK: Color = Color::hex(0x7DD3FC);
 const SWARM_DOT_GRID: Color = Color::white(0.042);
 
-/// Curated 8-color Apple Dark Mode HIG palette for non-vendor hardware & tunnel endpoints.
+/// Curated 8-color hardware-exclusive palette for local & remote GPU nodes.
+/// Deliberately avoids Kimi cobalt blue (#2563EB) and Claude terracotta orange (#EA723D)
+/// so local/remote hardware boxes NEVER collide with cloud vendor outlines!
 const DISTINCT_NODE_PALETTE: [Color; 8] = [
-    Color::hex(0x30D158), // Apple Emerald
-    Color::hex(0xBF5AF2), // Apple Purple
-    Color::hex(0x5AC8FA), // Apple Teal
-    Color::hex(0xFF9F0A), // Apple Amber
-    Color::hex(0xFF375F), // Apple Coral
-    Color::hex(0x0A84FF), // Apple Blue
-    Color::hex(0x64D2FF), // Apple Cyan
-    Color::hex(0x34D399), // Apple Mint
+    Color::hex(0x30D158), // Hardware Emerald
+    Color::hex(0xD946EF), // Hardware Electric Orchid
+    Color::hex(0xA3E635), // Hardware Acid Lime
+    Color::hex(0xFF375F), // Hardware Neon Coral
+    Color::hex(0x2DD4BF), // Hardware Seafoam Teal
+    Color::hex(0xFACC15), // Hardware Solar Gold
+    Color::hex(0xC084FC), // Hardware Lavender Violet
+    Color::hex(0xFB7185), // Hardware Rose
+];
+
+/// Signature Google 4-color wave palette for Antigravity Core & Gemini highlights.
+const GOOGLE_WAVE_COLORS: [Color; 4] = [
+    Color::hex(0x4285F4), // Google Blue
+    Color::hex(0xEA4335), // Google Red
+    Color::hex(0xFBBC05), // Google Yellow
+    Color::hex(0x34A853), // Google Green
 ];
 
 // ---------------------------------------------------------------------------
@@ -135,11 +145,11 @@ enum EndpointBrand {
 impl EndpointBrand {
     fn vendor_color(self) -> Option<Color> {
         match self {
-            Self::Antigravity => Some(Color::hex(0x818CF8)),
+            Self::Antigravity => Some(Color::hex(0x4285F4)),
             Self::Nous => Some(Color::hex(0xF59E0B)),
             Self::OpenRouter => Some(Color::hex(0x6366F1)),
-            Self::Kimi => Some(Color::hex(0x38BDF8)),
-            Self::Anthropic => Some(Color::hex(0xD97757)),
+            Self::Kimi => Some(Color::hex(0x2563EB)),
+            Self::Anthropic => Some(Color::hex(0xEA723D)),
             Self::Gemini => Some(Color::hex(0x4E8CFF)),
             Self::OpenAi => Some(Color::hex(0x10A37F)),
             Self::Copilot => Some(Color::hex(0x58A6FF)),
@@ -147,6 +157,39 @@ impl EndpointBrand {
             Self::Xai => Some(Color::hex(0xE4E4E7)),
             Self::Mistral => Some(Color::hex(0xFF7000)),
             Self::LocalGpu | Self::CloudTunnel | Self::Generic => None,
+        }
+    }
+
+    /// Secondary highlight sheen paired with `vendor_color()` for dual-tone box rims.
+    fn highlight_color(self, fallback: Color) -> Color {
+        match self {
+            Self::Kimi => Color::hex(0x60A5FA),       // Ice-cobalt highlight over Moonshot black-blue
+            Self::Anthropic => Color::hex(0xFDBA74),  // Warm peach-orange highlight over Anthropic terracotta
+            Self::OpenAi => Color::hex(0x34D399),     // Bright emerald-mint highlight
+            Self::DeepSeek => Color::hex(0x93C5FD),   // Luminous periwinkle highlight
+            Self::Nous => Color::hex(0xFDE68A),       // Warm gold sheen
+            Self::OpenRouter => Color::hex(0xA5B4FC), // Indigo-lavender highlight
+            Self::Mistral => Color::hex(0xFDE047),    // Solar amber highlight
+            Self::Xai => Color::WHITE,                // Titanium highlight
+            Self::Gemini | Self::Antigravity => Color::hex(0x60A5FA),
+            Self::Copilot => Color::hex(0x93C5FD),
+            Self::LocalGpu | Self::CloudTunnel | Self::Generic => {
+                fallback.lerp(Color::WHITE, 0.32)
+            }
+        }
+    }
+
+    /// Subtle signature dark-glass interior tint so Kimi feels like Moonshot black-blue,
+    /// Claude glows warm dark-terracotta, and local GPUs carry a crisp hardware sheen.
+    fn card_glass_tint(self, base: Color) -> Color {
+        match self {
+            Self::Kimi => Color::hex(0x040A18),       // Deep Moonshot black + midnight cobalt
+            Self::Anthropic => Color::hex(0x190B05),  // Deep warm espresso-orange
+            Self::OpenAi => Color::hex(0x051510),     // Deep emerald-obsidian
+            Self::DeepSeek => Color::hex(0x080D20),   // Deep indigo-obsidian
+            Self::Mistral => Color::hex(0x1A0C04),    // Deep blaze-obsidian
+            Self::Nous => Color::hex(0x171005),       // Deep gold-obsidian
+            _ => BG_SURFACE.lerp(base, 0.08),
         }
     }
 
@@ -1250,18 +1293,30 @@ impl SwarmGraph {
         request_id.to_string()
     }
 
-    /// Assigns a guaranteed collision-free color for `node`:
-    /// - Vendor brands (`Kimi`, `Anthropic`, `Gemini`, `OpenAi`, `Copilot`, `DeepSeek`, `Xai`, `Mistral`)
-    ///   keep their iconic brand color.
+    /// Assigns a guaranteed collision-free color for `(node, model)`:
+    /// - Multi-model cloud aggregators (Nous, OpenRouter, Together, Fireworks, Groq, Cerebras)
+    ///   and vendor endpoints inherit the **model company's** official signature color so
+    ///   `nous/deepseek-r1`, `nous/claude-sonnet-4`, `nous/qwen3-coder`, `nous/llama-4`, etc.
+    ///   each pop with their own company's true brand hue AND full-color logo!
     /// - Hardware / remote / custom nodes pick the first unused color from `DISTINCT_NODE_PALETTE`
     ///   so two distinct non-vendor endpoints on screen NEVER collide.
-    fn assign_endpoint_color(&mut self, node: &str, brand: EndpointBrand) -> Color {
+    fn assign_endpoint_color(&mut self, node: &str, model: &str, brand: EndpointBrand) -> Color {
         let norm = node.trim().to_ascii_lowercase();
         let key = if norm.is_empty() {
             "local".to_string()
         } else {
             norm
         };
+        let is_cloud_aggregator = matches!(
+            key.as_str(),
+            "nous" | "openrouter" | "together" | "fireworks" | "groq" | "cerebras"
+        );
+        if is_cloud_aggregator
+            && let Some(model_col) = BrandTextureAtlas::infer_model_only(model)
+                .and_then(BrandIconKey::signature_color)
+        {
+            return model_col;
+        }
         if let Some(vc) = brand.vendor_color() {
             self.node_color_map.insert(key, vc);
             return vc;
@@ -1320,11 +1375,14 @@ impl SwarmGraph {
             .collect();
 
         for (ep_id, brand) in updates {
-            let node_opt = self.pods.get(&ep_id).map(|p| (p.node.clone(), p.brand));
-            if let Some((node, old_brand)) = node_opt
+            let pod_meta = self
+                .pods
+                .get(&ep_id)
+                .map(|p| (p.node.clone(), p.model.clone(), p.brand));
+            if let Some((node, model, old_brand)) = pod_meta
                 && old_brand != brand
             {
-                let new_col = self.assign_endpoint_color(&node, brand);
+                let new_col = self.assign_endpoint_color(&node, &model, brand);
                 if let Some(pod) = self.pods.get_mut(&ep_id) {
                     pod.brand = brand;
                     pod.color = new_col;
@@ -1552,7 +1610,23 @@ impl SwarmGraph {
             return;
         }
 
-        // 2. Core Tool-Call / Command detection (strictly tethered to the owning Core!)
+        // 2. Command / tool / verification spark detection.
+        //    If the pulse comes from a subagent verification run (e.g. `verify:kimi:k3.1-pro`
+        //    from `local-coder`) or explicitly targets an active Pod, anchor the spark directly
+        //    to that Pod so Kimi / Claude / Local pods shoot live flint sparks on their own work!
+        let matched_pod_anchor = self
+            .pods
+            .values()
+            .find(|p| {
+                let n = p.node.to_ascii_lowercase();
+                let m = p.model.to_ascii_lowercase();
+                lower.contains(&format!("{n}/{m}"))
+                    || lower.contains(&format!("{n}:{m}"))
+                    || (task_str.to_ascii_lowercase().starts_with("verify:")
+                        && (lower.contains(&m) || (!n.is_empty() && lower.contains(&n))))
+            })
+            .map(|p| SparkAnchor::Pod(p.id.clone()));
+
         let tool_badge: Option<&str> = if lower.contains("edit_file") {
             Some("✎ edit_file")
         } else if lower.contains("write_file") {
@@ -1569,6 +1643,14 @@ impl SwarmGraph {
             Some("⌕ search_web")
         } else if lower.contains("guarding") {
             Some("⛨ guarding")
+        } else if lower.contains("esbuild") {
+            Some("⌘ esbuild")
+        } else if lower.contains("tsc ") || lower.contains("/tsc") || lower.contains("typecheck") {
+            Some("⌘ tsc")
+        } else if lower.contains("vitest") {
+            Some("⌘ vitest")
+        } else if lower.contains("jest") {
+            Some("⌘ jest")
         } else if lower.contains("cargo ") || lower.starts_with("cargo") {
             Some("⌘ cargo")
         } else if lower.contains("pytest") {
@@ -1579,15 +1661,32 @@ impl SwarmGraph {
             Some("⌘ git")
         } else if lower.contains("bash") || lower.contains("shell") {
             Some("⌘ bash")
+        } else if lower.contains("python") || lower.contains("uv run") {
+            Some("⌘ python")
+        } else if lower.contains("npm ") || lower.contains("pnpm ") || lower.contains("node ") {
+            Some("⌘ node")
         } else if lower.contains("delegate") || lower.contains("mcp") {
             Some("⚙ mcp")
+        } else if task_str.to_ascii_lowercase().starts_with("verify:")
+            || lower.contains("verifying")
+        {
+            Some("⌘ verify")
         } else {
             None
         };
 
         if let Some(badge) = tool_badge {
-            // Preserve the concise command title if active_task is a clean short command
-            let label = if !task_str.is_empty()
+            let is_pod_verify = matched_pod_anchor.is_some()
+                && (task_str.to_ascii_lowercase().starts_with("verify:")
+                    || lower.contains("verifying"));
+            let anchor = if is_pod_verify {
+                matched_pod_anchor.unwrap_or_else(|| SparkAnchor::Core(core_key.to_string()))
+            } else {
+                SparkAnchor::Core(core_key.to_string())
+            };
+            // Preserve the concise command title unless it's a raw `verify:<node>:<model>` key
+            let label = if !is_pod_verify
+                && !task_str.is_empty()
                 && task_str.len() <= 20
                 && !task_str.eq_ignore_ascii_case("active")
             {
@@ -1600,13 +1699,7 @@ impl SwarmGraph {
             } else {
                 badge.to_string()
             };
-            self.spawn_or_refresh_spark(
-                SparkAnchor::Core(core_key.to_string()),
-                SparkKind::Tool,
-                label,
-                combined,
-                ts_ms,
-            );
+            self.spawn_or_refresh_spark(anchor, SparkKind::Tool, label, combined, ts_ms);
         }
     }
 
@@ -1776,7 +1869,8 @@ impl SwarmGraph {
                     remote_url,
                     local_host,
                 );
-                let assigned_color = self.assign_endpoint_color(&clean_node, brand);
+                let assigned_color =
+                    self.assign_endpoint_color(&clean_node, &clean_model, brand);
                 self.core_pulse = Some((0.0, assigned_color));
                 self.orch_quiet_secs = 0.0;
 
@@ -2088,19 +2182,35 @@ impl SwarmGraph {
                             append_bounded_tail(&mut run.output_buf, text, MAX_STREAM_BUF_BYTES);
                         }
                         SwarmTokenKind::ToolCall => {
+                            let buf_was_empty = run.tool_buf.is_empty();
                             run.phase = SwarmPhase::ToolCalling;
                             append_bounded_tail(&mut run.tool_buf, text, MAX_STREAM_BUF_BYTES);
-                            let fn_name = extract_tool_call_label(text);
                             let anchor = if run.is_petal && self.petals.contains_key(&canon_id) {
                                 SparkAnchor::Petal(canon_id.clone())
                             } else {
                                 SparkAnchor::Pod(run.endpoint_id.clone())
                             };
-                            spark_spawn = Some((
-                                anchor,
-                                format!("⚙ {fn_name}"),
-                                truncate_chars(text.trim(), 240),
-                            ));
+                            let detail_preview = truncate_chars(run.tool_buf.trim(), 240);
+                            if let Some(fn_name) =
+                                extract_new_tool_call_name(text, buf_was_empty)
+                            {
+                                spark_spawn = Some((
+                                    anchor,
+                                    format_tool_spark_label(&fn_name),
+                                    detail_preview,
+                                ));
+                            } else if let Some(sp) = self
+                                .sparks
+                                .values_mut()
+                                .rev()
+                                .find(|s| s.anchor == anchor && s.kind == SparkKind::Tool)
+                            {
+                                // Continuation argument chunk: enrich existing Pod/Petal spark
+                                // detail without spawning noisy JSON-fragment sparks!
+                                sp.detail = detail_preview;
+                                sp.cooldown_elapsed = 0.0;
+                                sp.fade_t = 1.0;
+                            }
                         }
                     }
 
@@ -2140,6 +2250,8 @@ impl SwarmGraph {
                 let Some(run) = self.runs.get_mut(&canon_id) else {
                     return;
                 };
+                let was_tool_calling = run.phase == SwarmPhase::ToolCalling;
+                let was_petal = run.is_petal;
                 run.phase = if *ok {
                     SwarmPhase::Done
                 } else {
@@ -2187,6 +2299,26 @@ impl SwarmGraph {
                 }
                 if let Some(pod) = self.pods.get_mut(&ep_id) {
                     pod.flash_t = 1.0;
+                }
+                if was_tool_calling {
+                    let anchor = if was_petal && self.petals.contains_key(&canon_id) {
+                        SparkAnchor::Petal(canon_id.clone())
+                    } else {
+                        SparkAnchor::Pod(ep_id.clone())
+                    };
+                    let tpos = self
+                        .sparks
+                        .values()
+                        .rev()
+                        .find(|s| s.anchor == anchor)
+                        .map(|s| s.pos)
+                        .unwrap_or_else(|| self.spark_anchor_pos(&anchor) + vec2(0.0, -70.0));
+                    let burst_kind = if *ok {
+                        SparkKind::VerifyPass
+                    } else {
+                        SparkKind::VerifyFail
+                    };
+                    self.emit_flint_burst(&anchor, tpos, burst_kind, (*ts_ms as u64) ^ 0x5A5A);
                 }
             }
         }
@@ -6919,18 +7051,51 @@ fn draw_center_core(
             let c = core_rect.center();
             let ring_r = core_rect.width() * 0.52 + 6.5 * z;
             let ring_w = (2.8 * z).max(1.4);
+            let is_antigravity_core = core_brand == EndpointBrand::Antigravity;
 
-            p.arc(
-                c,
-                ring_r,
-                (1.2 * z).max(0.8),
-                0.0,
-                TAU,
-                core_rim_col.alpha(if multi_core { 0.22 } else { 0.07 }),
-                core_rim_col.alpha(if multi_core { 0.22 } else { 0.07 }),
-            );
+            if is_antigravity_core {
+                let wave_speed = if is_active || !active_shares.is_empty() {
+                    0.85
+                } else {
+                    0.35
+                };
+                let wave_phase = -FRAC_PI_2 + state.anim_time * wave_speed + core_idx as f32 * 0.9;
+                let wave_alpha = if is_active || is_selected {
+                    0.96
+                } else {
+                    0.68 + breathe * 0.18
+                };
+                let wave_r = if !active_shares.is_empty() {
+                    ring_r - 2.6 * z
+                } else {
+                    ring_r
+                };
+                draw_google_wave_ring(
+                    &mut p,
+                    c,
+                    wave_r,
+                    (2.3 * z).clamp(1.3, 3.4),
+                    wave_phase,
+                    wave_alpha,
+                );
+            } else {
+                p.arc(
+                    c,
+                    ring_r,
+                    (1.2 * z).max(0.8),
+                    0.0,
+                    TAU,
+                    core_rim_col.alpha(if multi_core { 0.22 } else { 0.07 }),
+                    core_rim_col.alpha(if multi_core { 0.22 } else { 0.07 }),
+                );
+            }
 
             if !active_shares.is_empty() {
+                let share_r = if is_antigravity_core {
+                    ring_r + 3.4 * z
+                } else {
+                    ring_r
+                };
                 let total_w: f32 = active_shares.iter().map(|(_, w)| *w).sum();
                 let gap = if active_shares.len() > 1 { 0.075 } else { 0.0 };
                 let usable_tau = (TAU - gap * active_shares.len() as f32).max(0.2);
@@ -6939,7 +7104,7 @@ fn draw_center_core(
                     let sweep = ((w / total_w.max(1e-3)) * usable_tau).max(0.08);
                     p.arc(
                         c,
-                        ring_r,
+                        share_r,
                         ring_w,
                         cursor,
                         sweep,
@@ -6948,7 +7113,7 @@ fn draw_center_core(
                     );
                     cursor += sweep + gap;
                 }
-            } else {
+            } else if !is_antigravity_core {
                 let idle_alpha = if is_active {
                     0.44 + breathe * 0.24
                 } else {
@@ -7338,7 +7503,17 @@ fn draw_endpoint_pods(
             0.16 + pod.flash_t * 0.40
         };
 
-        let mut g = Glass::new(pod_rect, corner, card_mat)
+        let mut pod_mat = card_mat;
+        if !ui.ctx.theme.reduce_transparency {
+            let tint_col = pod.brand.card_glass_tint(node_col);
+            pod_mat.tint = Some(tint_col.alpha(if pod.brand == EndpointBrand::Kimi {
+                0.86
+            } else {
+                0.78
+            }));
+        }
+
+        let mut g = Glass::new(pod_rect, corner, pod_mat)
             .presence(presence)
             .glow(entry_port, glow_strength);
         ui.ctx.prepare_glass(pod_id, &mut g, false);
@@ -7349,38 +7524,77 @@ fn draw_endpoint_pods(
             p.glass(&g);
 
             let rim_tint = if thermal_warn { DOT_WARN } else { node_col };
-            let bar_inset = (14.0 * z).clamp(6.0, 20.0);
-            if pod_rect.width() > bar_inset * 2.0 + 16.0 {
-                let top_y = pod_rect.min.y + 1.4;
-                p.line(
-                    vec2(pod_rect.min.x + bar_inset, top_y),
-                    vec2(pod_rect.max.x - bar_inset, top_y),
-                    (1.8 * z).clamp(1.1, 2.4),
-                    rim_tint.alpha(if !phase.is_terminal() || is_selected || thermal_warn {
-                        0.78
-                    } else {
-                        0.32
-                    }),
+            let hi_tint = if thermal_warn {
+                DOT_WARN
+            } else {
+                pod.brand.highlight_color(node_col)
+            };
+
+            // Subtle outer vendor halo so Kimi (cobalt black-blue), Claude (orange), and
+            // Local hardware nodes (emerald/orchid/coral/lime) are immediately unmistakable.
+            if !phase.is_terminal() || is_selected || is_hovered {
+                p.stroke(
+                    pod_rect.expand((1.3 * z).clamp(0.8, 2.0)),
+                    corner,
+                    (2.8 * z).clamp(1.6, 3.6),
+                    rim_tint.alpha(if is_selected { 0.30 } else { 0.20 }),
                 );
             }
 
+            let bar_inset = (14.0 * z).clamp(6.0, 20.0);
+            if pod_rect.width() > bar_inset * 2.0 + 16.0 {
+                let top_y = pod_rect.min.y + 1.4;
+                let bar_w = (2.2 * z).clamp(1.3, 2.8);
+                let bar_alpha = if !phase.is_terminal() || is_selected || thermal_warn {
+                    0.94
+                } else {
+                    0.54
+                };
+                if !thermal_warn
+                    && matches!(pod.brand, EndpointBrand::Gemini | EndpointBrand::Antigravity)
+                {
+                    draw_google_wave_bar(
+                        &mut p,
+                        pod_rect.min.x + bar_inset,
+                        pod_rect.max.x - bar_inset,
+                        top_y,
+                        bar_w,
+                        state.anim_time * 0.25,
+                        bar_alpha,
+                    );
+                } else {
+                    // Dual-tone vendor highlight sheen across the top glass edge
+                    let x0 = pod_rect.min.x + bar_inset;
+                    let x1 = pod_rect.max.x - bar_inset;
+                    let xm = (x0 + x1) * 0.5;
+                    p.line(vec2(x0, top_y), vec2(xm, top_y), bar_w, rim_tint.alpha(bar_alpha));
+                    p.line(vec2(xm, top_y), vec2(x1, top_y), bar_w, hi_tint.alpha(bar_alpha));
+                }
+            }
+
             let stroke_col = if thermal_warn {
-                DOT_WARN.alpha(0.88)
+                DOT_WARN.alpha(0.92)
             } else if is_selected {
-                node_col.lerp(TEXT_PRIMARY, 0.35).alpha(0.95)
+                hi_tint.lerp(TEXT_PRIMARY, 0.22).alpha(0.98)
             } else if is_hovered {
-                node_col.lerp(TEXT_PRIMARY, 0.45).alpha(0.76)
+                hi_tint.alpha(0.90)
             } else if phase == SwarmPhase::Error {
-                DOT_BAD.alpha(0.68)
+                DOT_BAD.alpha(0.76)
             } else if !phase.is_terminal() {
-                node_col.alpha(0.48 + pod.flash_t * 0.30)
+                node_col.lerp(hi_tint, 0.20).alpha(0.82 + pod.flash_t * 0.16)
             } else {
-                node_col.alpha(0.24)
+                node_col.alpha(0.50)
             };
             p.stroke(
                 pod_rect,
                 corner,
-                if is_selected || thermal_warn { 1.8 } else { 1.1 },
+                if is_selected || thermal_warn {
+                    2.0
+                } else if !phase.is_terminal() {
+                    1.55
+                } else {
+                    1.25
+                },
                 stroke_col,
             );
         }
@@ -7856,7 +8070,22 @@ fn draw_subagent_petals(
             0.14 + petal.flash_t * 0.32
         };
 
-        let mut g = Glass::new(petal_rect, corner, card_mat)
+        let petal_brand_early = run
+            .map(|r| infer_endpoint_brand(&r.node, &r.model, r.backend, None, None))
+            .or_else(|| graph.pods.get(&petal.endpoint_id).map(|p| p.brand))
+            .unwrap_or(EndpointBrand::Generic);
+        let petal_hi = petal_brand_early.highlight_color(petal_accent);
+        let mut petal_mat = card_mat;
+        if !ui.ctx.theme.reduce_transparency {
+            let tint = petal_brand_early.card_glass_tint(petal_accent);
+            petal_mat.tint = Some(tint.alpha(if petal_brand_early == EndpointBrand::Kimi {
+                0.86
+            } else {
+                0.78
+            }));
+        }
+
+        let mut g = Glass::new(petal_rect, corner, petal_mat)
             .presence(presence)
             .glow(entry_port, glow_strength);
         ui.ctx.prepare_glass(glass_id, &mut g, false);
@@ -7866,34 +8095,50 @@ fn draw_subagent_petals(
             p.opacity = presence;
             p.glass(&g);
 
-            let bar_inset = (12.0 * z).clamp(5.0, 16.0);
-            if petal_rect.width() > bar_inset * 2.0 + 12.0 {
-                let top_y = petal_rect.min.y + 1.2;
-                p.line(
-                    vec2(petal_rect.min.x + bar_inset, top_y),
-                    vec2(petal_rect.max.x - bar_inset, top_y),
-                    (1.4 * z).clamp(0.9, 2.0),
-                    petal_accent.alpha(if !phase.is_terminal() || is_selected {
-                        0.56
-                    } else {
-                        0.24
-                    }),
+            if !phase.is_terminal() || is_selected || is_hovered {
+                p.stroke(
+                    petal_rect.expand((1.1 * z).clamp(0.7, 1.8)),
+                    corner,
+                    (2.3 * z).clamp(1.4, 3.0),
+                    petal_accent.alpha(if is_selected { 0.28 } else { 0.18 }),
                 );
             }
 
+            let bar_inset = (12.0 * z).clamp(5.0, 16.0);
+            if petal_rect.width() > bar_inset * 2.0 + 12.0 {
+                let top_y = petal_rect.min.y + 1.2;
+                let bar_w = (1.8 * z).clamp(1.1, 2.4);
+                let bar_a = if !phase.is_terminal() || is_selected {
+                    0.88
+                } else {
+                    0.46
+                };
+                let x0 = petal_rect.min.x + bar_inset;
+                let x1 = petal_rect.max.x - bar_inset;
+                let xm = (x0 + x1) * 0.5;
+                p.line(vec2(x0, top_y), vec2(xm, top_y), bar_w, petal_accent.alpha(bar_a));
+                p.line(vec2(xm, top_y), vec2(x1, top_y), bar_w, petal_hi.alpha(bar_a));
+            }
+
             let stroke_col = if is_selected {
-                petal_accent.lerp(TEXT_PRIMARY, 0.35).alpha(0.95)
+                petal_hi.lerp(TEXT_PRIMARY, 0.25).alpha(0.98)
             } else if is_hovered {
-                petal_accent.lerp(TEXT_PRIMARY, 0.45).alpha(0.75)
+                petal_hi.alpha(0.88)
             } else if !phase.is_terminal() {
-                petal_accent.alpha(0.44)
+                petal_accent.lerp(petal_hi, 0.18).alpha(0.76)
             } else {
-                petal_accent.alpha(0.22)
+                petal_accent.alpha(0.46)
             };
             p.stroke(
                 petal_rect,
                 corner,
-                if is_selected { 1.65 } else { 1.0 },
+                if is_selected {
+                    1.8
+                } else if !phase.is_terminal() {
+                    1.4
+                } else {
+                    1.15
+                },
                 stroke_col,
             );
         }
@@ -8951,7 +9196,7 @@ fn draw_live_fleet_dock(
             .as_deref()
             .and_then(|pid| state.live_graph.pods.get(pid))
             .map(|p| (p.model.as_str(), Some(p.backend)));
-        let brand_img = brands.image_for(
+        let brand_img = brands.image_for_provider(
             &entry.node_key,
             pod_model.map(|(m, _)| m).unwrap_or(""),
             None,
@@ -13227,16 +13472,56 @@ fn infer_endpoint_brand(
     let n = node.trim().to_ascii_lowercase();
     let m = model.trim().to_ascii_lowercase();
     let u = remote_url.unwrap_or("").trim().to_ascii_lowercase();
-    let hay = format!("{n} {m} {u}");
+    let tail = m.rsplit('/').next().unwrap_or(&m);
+    let is_ide_copilot = n.contains("copilot") || u.contains("githubcopilot");
 
+    // 1. Model family first: calling Claude/DeepSeek/OpenAI/Grok/Mistral/Gemini/Kimi via
+    //    multi-model aggregators like Nous or OpenRouter gets that model's true vendor brand!
+    if m.contains("anthropic") || m.contains("claude") {
+        return EndpointBrand::Anthropic;
+    }
+    if m.contains("gemini") {
+        return EndpointBrand::Gemini;
+    }
+    if m.contains("kimi") || m.contains("moonshot") {
+        return EndpointBrand::Kimi;
+    }
+    if m.contains("deepseek") {
+        return EndpointBrand::DeepSeek;
+    }
+    if m.contains("x-ai/") || m.contains("xai/") || m.contains("grok") {
+        return EndpointBrand::Xai;
+    }
+    if m.contains("mistral")
+        || m.contains("mixtral")
+        || m.contains("codestral")
+        || m.contains("devstral")
+        || m.contains("pixtral")
+    {
+        return EndpointBrand::Mistral;
+    }
+    if m.contains("nous") || m.contains("hermes-3") || m.contains("hermes-4") {
+        return EndpointBrand::Nous;
+    }
+    if !is_ide_copilot
+        && (m.contains("openai")
+            || m.contains("codex")
+            || m.contains("chatgpt")
+            || tail.starts_with("gpt-")
+            || tail.starts_with("o1")
+            || tail.starts_with("o3")
+            || tail.starts_with("o4"))
+    {
+        return EndpointBrand::OpenAi;
+    }
+
+    // 2. Provider / Node / URL fallback
+    let hay = format!("{n} {u}");
     if hay.contains("antigravity") {
         return EndpointBrand::Antigravity;
     }
-    if hay.contains("nous") || hay.contains("hermes-3") || hay.contains("hermes-4") {
-        return EndpointBrand::Nous;
-    }
-    if hay.contains("openrouter") {
-        return EndpointBrand::OpenRouter;
+    if is_ide_copilot {
+        return EndpointBrand::Copilot;
     }
     if hay.contains("kimi") || hay.contains("moonshot") {
         return EndpointBrand::Kimi;
@@ -13247,26 +13532,23 @@ fn infer_endpoint_brand(
     if hay.contains("gemini") || hay.contains("generativelanguage.googleapis") {
         return EndpointBrand::Gemini;
     }
-    if hay.contains("copilot") || hay.contains("githubcopilot") {
-        return EndpointBrand::Copilot;
-    }
-    if hay.contains("openai")
-        || hay.contains("codex")
-        || hay.contains("chatgpt")
-        || m.starts_with("gpt-")
-        || m.starts_with("o3")
-        || m.starts_with("o4")
-    {
-        return EndpointBrand::OpenAi;
-    }
     if hay.contains("deepseek") {
         return EndpointBrand::DeepSeek;
     }
     if hay.contains("xai") || hay.contains("x.ai") || hay.contains("grok") {
         return EndpointBrand::Xai;
     }
-    if hay.contains("mistral") || hay.contains("codestral") || hay.contains("devstral") {
+    if hay.contains("mistral") {
         return EndpointBrand::Mistral;
+    }
+    if hay.contains("nous") {
+        return EndpointBrand::Nous;
+    }
+    if hay.contains("openrouter") {
+        return EndpointBrand::OpenRouter;
+    }
+    if hay.contains("openai") || hay.contains("codex") || hay.contains("chatgpt") {
+        return EndpointBrand::OpenAi;
     }
     if n == "local"
         || local_hostname.is_some_and(|h| !h.is_empty() && n == h.trim().to_ascii_lowercase())
@@ -13350,7 +13632,7 @@ fn pod_micro_footer(
         {
             if brand.is_cloud_vendor() || rn.url.trim().to_ascii_lowercase().starts_with("https://")
             {
-                return ("CLOUD · BYOK".to_string(), false);
+                return ("CLOUD".to_string(), false);
             }
             let kind = if rn.ephemeral { "EPHEMERAL" } else { "REMOTE" };
             if rn.latency_ms > 0.0 {
@@ -13361,7 +13643,7 @@ fn pod_micro_footer(
     }
 
     if brand.is_cloud_vendor() {
-        return ("CLOUD · BYOK".to_string(), false);
+        return ("CLOUD".to_string(), false);
     }
     if node.eq_ignore_ascii_case("local") {
         return ("LOCAL GPU".to_string(), false);
@@ -13647,19 +13929,118 @@ fn build_demo_replay_spans() -> Vec<LlmSpanSummary> {
     ]
 }
 
-fn extract_tool_call_label(text: &str) -> String {
-    let first = text.trim().lines().next().unwrap_or("tool");
-    let before_paren = first.split('(').next().unwrap_or(first).trim();
-    let cleaned = before_paren
-        .split_whitespace()
-        .next()
-        .unwrap_or("tool")
-        .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-    if cleaned.is_empty() {
-        "tool_call".to_string()
-    } else {
-        truncate_chars(cleaned, 13)
+fn draw_google_wave_ring(
+    p: &mut Painter<'_>,
+    center: Vec2,
+    radius: f32,
+    width: f32,
+    phase_rad: f32,
+    alpha: f32,
+) {
+    let seg = TAU * 0.25;
+    for i in 0..4 {
+        let start = phase_rad + i as f32 * seg;
+        let c0 = GOOGLE_WAVE_COLORS[i];
+        let c1 = GOOGLE_WAVE_COLORS[(i + 1) % 4];
+        p.arc(
+            center,
+            radius,
+            width * 2.3,
+            start,
+            seg + 0.02,
+            c0.alpha(0.18 * alpha),
+            c1.alpha(0.18 * alpha),
+        );
+        p.arc(
+            center,
+            radius,
+            width,
+            start,
+            seg + 0.015,
+            c0.lerp(Color::WHITE, 0.10).alpha(0.92 * alpha),
+            c1.lerp(Color::WHITE, 0.10).alpha(0.92 * alpha),
+        );
     }
+}
+
+fn draw_google_wave_bar(
+    p: &mut Painter<'_>,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    width: f32,
+    phase: f32,
+    alpha: f32,
+) {
+    let span = (x1 - x0).max(1.0);
+    let steps = 12usize;
+    let step_w = span / steps as f32;
+    for i in 0..steps {
+        let t = ((i as f32 / steps as f32) + phase) % 1.0;
+        let f = t * 4.0;
+        let idx = (f.floor() as usize) % 4;
+        let frac = f - f.floor();
+        let col = GOOGLE_WAVE_COLORS[idx]
+            .lerp(GOOGLE_WAVE_COLORS[(idx + 1) % 4], frac)
+            .alpha(alpha);
+        let sx = x0 + i as f32 * step_w;
+        p.line(vec2(sx, y), vec2(sx + step_w + 0.6, y), width, col);
+    }
+}
+
+/// Extracts a real tool/function name from a streaming or non-streaming `ToolCall` chunk
+/// while ignoring continuation JSON argument fragments (like `"{\"path\":"` or `"\"foo\"}"`).
+fn extract_new_tool_call_name(text: &str, buf_was_empty: bool) -> Option<String> {
+    let first = text.trim().lines().next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let candidate = if let Some((before, _)) = first.split_once('(') {
+        before.trim()
+    } else if buf_was_empty {
+        first.split_whitespace().next().unwrap_or("")
+    } else {
+        return None;
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let mut chars = candidate.chars();
+    let first_ch = chars.next()?;
+    if !(first_ch.is_ascii_alphabetic() || first_ch == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')) {
+        return None;
+    }
+    Some(truncate_chars(candidate, 13))
+}
+
+fn format_tool_spark_label(fn_name: &str) -> String {
+    let lower = fn_name.to_ascii_lowercase();
+    let sym = if lower.contains("read")
+        || lower.contains("grep")
+        || lower.contains("search")
+        || lower.contains("find")
+        || lower.contains("list")
+    {
+        '⌕'
+    } else if lower.contains("edit") || lower.contains("write") || lower.contains("patch") {
+        '✎'
+    } else if lower.contains("bash")
+        || lower.contains("shell")
+        || lower.contains("cmd")
+        || lower.contains("command")
+        || lower.contains("exec")
+        || lower.contains("run")
+        || lower.contains("test")
+        || lower.contains("build")
+    {
+        '⌘'
+    } else {
+        '⚙'
+    };
+    format!("{sym} {}", truncate_chars(fn_name, 13))
 }
 
 fn swarm_card_glass_material(
@@ -13956,7 +14337,7 @@ fn lookup_node_health_summary(
         {
             if brand.is_cloud_vendor() || rn.url.trim().to_ascii_lowercase().starts_with("https://")
             {
-                return ("CLOUD · BYOK".to_string(), brand.vendor_color().unwrap_or(SEMANTIC_TEAL));
+                return ("CLOUD".to_string(), brand.vendor_color().unwrap_or(SEMANTIC_TEAL));
             }
             if rn.online {
                 let ping = if rn.latency_ms > 0.0 {
@@ -13971,7 +14352,7 @@ fn lookup_node_health_summary(
     }
     if brand.is_cloud_vendor() {
         return (
-            "CLOUD · BYOK".to_string(),
+            "CLOUD".to_string(),
             brand.vendor_color().unwrap_or(SEMANTIC_TEAL),
         );
     }
@@ -15435,6 +15816,121 @@ mod tests {
             state.replay_graph.petals.len(),
             2,
             "genuine 3-way parallel requests must show 1 Pod + 2 Ring-2 Petals"
+        );
+    }
+
+    #[test]
+    fn vendor_outlines_separate_kimi_claude_and_local_and_subagent_sparks_anchor_cleanly() {
+        let mut graph = SwarmGraph::default();
+        let kimi_col = graph.assign_endpoint_color("kimi", "k3.1-pro", EndpointBrand::Kimi);
+        let claude_col =
+            graph.assign_endpoint_color("anthropic", "claude-sonnet-4", EndpointBrand::Anthropic);
+        let local_col =
+            graph.assign_endpoint_color("local", "Qwen3-Coder-32B", EndpointBrand::LocalGpu);
+        let nyx_col =
+            graph.assign_endpoint_color("NYX", "Ornith-1.5-35B-A3B", EndpointBrand::LocalGpu);
+
+        assert_ne!(kimi_col.to_hex(), local_col.to_hex());
+        assert_ne!(kimi_col.to_hex(), nyx_col.to_hex());
+        assert_ne!(claude_col.to_hex(), local_col.to_hex());
+        assert_ne!(claude_col.to_hex(), kimi_col.to_hex());
+        assert_eq!(kimi_col.to_hex(), 0x2563EB);
+        assert_eq!(claude_col.to_hex(), 0xEA723D);
+
+        // Dispatch a Kimi subagent run, stream a native tool call split across chunks,
+        // and verify chunk 1 sparks `⌕ read_file` on Kimi's Pod while JSON argument chunks
+        // refresh detail without spawning garbage sparks!
+        let t0 = 5_000_000_i64;
+        graph.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                agent_name: Some("coder".to_string()),
+                node: "kimi".to_string(),
+                backend: BackendKind::Remote,
+                model: "k3.1-pro".to_string(),
+                asked_model: "kimi/k3.1-pro".to_string(),
+                task_type: Some("fix".to_string()),
+                route_reason: None,
+                attempt: Some(1),
+                prompt_preview: "Fix OverviewView.tsx".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            None,
+        );
+        graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: t0 + 100,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                node: "kimi".to_string(),
+                model: "k3.1-pro".to_string(),
+                token_kind: SwarmTokenKind::ToolCall,
+                text: "read_file(".to_string(),
+                decode_tps: 42.0,
+            },
+            None,
+        );
+        graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: t0 + 150,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                node: "kimi".to_string(),
+                model: "k3.1-pro".to_string(),
+                token_kind: SwarmTokenKind::ToolCall,
+                text: "{\"path\":\"arena/web/src/OverviewView.tsx\"}".to_string(),
+                decode_tps: 45.0,
+            },
+            None,
+        );
+        let pod_sparks: Vec<&ToolSpark> = graph
+            .sparks
+            .values()
+            .filter(|s| matches!(s.anchor, SparkAnchor::Pod(_)))
+            .collect();
+        assert_eq!(
+            pod_sparks.len(),
+            1,
+            "JSON continuation chunks must NOT spawn extra garbage sparks: {:?}",
+            pod_sparks.iter().map(|s| &s.label).collect::<Vec<_>>()
+        );
+        assert_eq!(pod_sparks[0].label, "⌕ read_file");
+        assert!(pod_sparks[0].detail.contains("OverviewView.tsx"));
+
+        // Subagent verify command pulse (`verify:kimi:k3.1-pro` running `esbuild`) must also
+        // anchor a `⌘ esbuild` spark straight onto Kimi's Pod!
+        graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 300,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Fix OverviewView.tsx".to_string()),
+                status: "verifying".to_string(),
+                active_task: Some("verify:kimi:k3.1-pro".to_string()),
+                detail: Some(
+                    "verifying · OverviewView.tsx via `esbuild arena/web/src/OverviewView.tsx` on kimi/k3.1-pro"
+                        .to_string(),
+                ),
+                session_id: None,
+            },
+            None,
+        );
+        assert!(
+            graph.sparks.values().any(|s| {
+                matches!(s.anchor, SparkAnchor::Pod(_)) && s.label == "⌘ esbuild"
+            }),
+            "expected `⌘ esbuild` spark anchored to Kimi's Pod, got: {:?}",
+            graph
+                .sparks
+                .values()
+                .map(|s| (&s.anchor, &s.label))
+                .collect::<Vec<_>>()
         );
     }
 }

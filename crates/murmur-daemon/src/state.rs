@@ -591,6 +591,131 @@ impl SwarmTracker {
         best.map(|o| o.name.clone())
     }
 
+    /// Context-aware correlation for unattributed proxy calls (e.g. `Python-urllib` or legacy
+    /// `local-coder` retries lacking explicit `X-Murmur-Workspace`):
+    /// 1. If the prompt/system/goal mentions an active Core's workspace name (alphanumeric
+    ///    normalized, e.g. `fuzzer_llm` -> `fuzzerllm` matches `Antigravity · FuzzerLLM`),
+    ///    prefer matching Cores first.
+    /// 2. Otherwise prefer whichever Core already owns active or recent (<= 3m) LLM runs on
+    ///    the same `(node, model)`, then same `node`, then any active/recent LLM runs, BEFORE
+    ///    falling back to `updated_at_ms` — so a sibling tab that is only editing files NEVER
+    ///    steals another tab's LLM dispatches or retries.
+    pub fn correlate_unattributed_orchestrator(
+        &self,
+        now_ms: i64,
+        max_age_ms: i64,
+        node: &str,
+        model: &str,
+        prompt_preview: &str,
+        system_preview: Option<&str>,
+    ) -> Option<String> {
+        let candidates: Vec<&SwarmOrchestratorState> = self
+            .orchestrators
+            .values()
+            .filter(|orch| {
+                orch.updated_at_ms > 0
+                    && now_ms.saturating_sub(orch.updated_at_ms) <= max_age_ms
+                    && !is_generic_transport_client(&orch.name)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        const RECENT_LLM_WINDOW_MS: i64 = 3 * 60 * 1_000;
+        let score_llm_ownership = |o: &SwarmOrchestratorState| {
+            let mut active_same_nm = false;
+            let mut active_same_node = false;
+            let mut active_any = false;
+            let mut recent_same_nm_ts: i64 = 0;
+            let mut recent_same_node_ts: i64 = 0;
+            let mut recent_any_ts: i64 = 0;
+
+            for run in self.runs.values() {
+                if !run.orchestrator.eq_ignore_ascii_case(&o.name) {
+                    continue;
+                }
+                let same_node = !node.is_empty() && run.node.eq_ignore_ascii_case(node);
+                let same_model = !model.is_empty() && run.model.eq_ignore_ascii_case(model);
+                let is_active = !run.phase.is_terminal();
+                let run_ts = run.ended_at_ms.unwrap_or(run.started_at_ms);
+                let is_recent = now_ms.saturating_sub(run_ts) <= RECENT_LLM_WINDOW_MS;
+
+                if is_active {
+                    active_any = true;
+                    if same_node {
+                        active_same_node = true;
+                        if same_model {
+                            active_same_nm = true;
+                        }
+                    }
+                }
+                if is_recent {
+                    recent_any_ts = recent_any_ts.max(run_ts);
+                    if same_node {
+                        recent_same_node_ts = recent_same_node_ts.max(run_ts);
+                        if same_model {
+                            recent_same_nm_ts = recent_same_nm_ts.max(run_ts);
+                        }
+                    }
+                }
+            }
+
+            (
+                active_same_nm,
+                active_same_node,
+                recent_same_nm_ts > 0,
+                active_any,
+                recent_same_node_ts > 0,
+                recent_any_ts > 0,
+                recent_same_nm_ts,
+                recent_any_ts,
+                o.workspace.is_some(),
+                !o.status.eq_ignore_ascii_case("idle"),
+                o.updated_at_ms,
+            )
+        };
+
+        // 1. Direct workspace mention inside prompt / system prompt / goal.
+        let mut norm_haystack = String::new();
+        for src in [Some(prompt_preview), system_preview].into_iter().flatten() {
+            for ch in src.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    norm_haystack.push(ch.to_ascii_lowercase());
+                }
+            }
+        }
+        if !norm_haystack.is_empty() {
+            let ws_matches: Vec<&SwarmOrchestratorState> = candidates
+                .iter()
+                .copied()
+                .filter(|o| {
+                    o.workspace.as_deref().is_some_and(|w| {
+                        let nw: String = w
+                            .to_ascii_lowercase()
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric())
+                            .collect();
+                        nw.len() >= 4 && norm_haystack.contains(&nw)
+                    })
+                })
+                .collect();
+            if !ws_matches.is_empty() {
+                return ws_matches
+                    .into_iter()
+                    .max_by_key(|o| score_llm_ownership(o))
+                    .map(|o| o.name.clone());
+            }
+        }
+
+        // 2. Otherwise pick the Core with active/recent LLM ownership (same node/model first),
+        //    falling back to workspace-qualified recency when no Core has active/recent runs.
+        candidates
+            .into_iter()
+            .max_by_key(|o| score_llm_ownership(o))
+            .map(|o| o.name.clone())
+    }
+
     /// Applies a Swarm event and returns the canonicalized event to broadcast over `/api/v1/stream`
     /// (or `None` when suppressing a bare MCP-init phantom pulse).
     pub fn apply(&mut self, event: &SwarmEvent, now_ms: i64) -> Option<SwarmEvent> {
@@ -709,8 +834,21 @@ impl SwarmTracker {
             } => {
                 let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
                 let resolved_orch = if !orchestrator.trim().is_empty() {
+                    let effective_raw = if is_generic_transport_client(orchestrator) {
+                        self.correlate_unattributed_orchestrator(
+                            now_ms,
+                            30 * 60 * 1_000,
+                            node,
+                            model,
+                            prompt_preview,
+                            system_preview.as_deref(),
+                        )
+                        .unwrap_or_else(|| orchestrator.clone())
+                    } else {
+                        orchestrator.clone()
+                    };
                     let (orch_key, clean_name, ws) =
-                        self.resolve_canonical_orch(orchestrator, trace_id.as_deref(), now_ms);
+                        self.resolve_canonical_orch(&effective_raw, trace_id.as_deref(), now_ms);
                     let entry = self
                         .orchestrators
                         .entry(orch_key)
@@ -1243,6 +1381,31 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         tracker.recent_active_orchestrator(now_ms, max_age_ms)
+    }
+
+    /// Context-aware orchestrator correlation for unattributed proxy calls using workspace
+    /// mentions and active/recent `(node, model)` LLM ownership.
+    pub fn correlate_unattributed_orchestrator(
+        &self,
+        max_age_ms: i64,
+        node: &str,
+        model: &str,
+        prompt_preview: &str,
+        system_preview: Option<&str>,
+    ) -> Option<String> {
+        let now_ms = now_epoch_ms();
+        let tracker = self
+            .hive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.correlate_unattributed_orchestrator(
+            now_ms,
+            max_age_ms,
+            node,
+            model,
+            prompt_preview,
+            system_preview,
+        )
     }
 
     /// Returns a snapshot of the orchestrator state and active/recent Swarm runs
@@ -2317,5 +2480,120 @@ mod tests {
         // Legacy `orchestrator` field must NOT mix `active_sessions` from other projects!
         assert_eq!(snap2.orchestrator.name, "Antigravity · FuzzerLLM");
         assert_eq!(snap2.orchestrator.active_sessions, vec!["conv-fuzz".to_string()]);
+    }
+
+    #[test]
+    fn correlate_unattributed_orchestrator_avoids_cross_chat_stealing() {
+        let mut tracker = SwarmTracker::default();
+        let t0 = 2_000_000_i64;
+
+        // Tab B (FuzzerLLM) is active first and dispatches a Kimi call.
+        tracker.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Fuzz parser".to_string()),
+                status: "active".to_string(),
+                active_task: Some("local-coder".to_string()),
+                detail: None,
+                session_id: Some("sess-fuzz".to_string()),
+            },
+            t0,
+        );
+        tracker.apply(
+            &SwarmEvent::Dispatch {
+                ts_ms: t0 + 100,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                parent_request_id: None,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                agent_name: Some("coder".to_string()),
+                node: "kimi".to_string(),
+                backend: BackendKind::Remote,
+                model: "k3.1-pro".to_string(),
+                asked_model: "kimi/k3.1-pro".to_string(),
+                task_type: Some("fix".to_string()),
+                route_reason: None,
+                attempt: Some(1),
+                prompt_preview: "Fix fuzzer_llm/harness.py".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: None,
+                span_id: None,
+            },
+            t0 + 100,
+        );
+        tracker.apply(
+            &SwarmEvent::Complete {
+                ts_ms: t0 + 500,
+                request_id: "kimi/k3.1-pro#1".to_string(),
+                correlation_id: None,
+                node: "kimi".to_string(),
+                model: "k3.1-pro".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 400.0,
+                ttft_ms: Some(120.0),
+                decode_tps: 40.0,
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                reasoning_tokens: 0,
+                error: None,
+                trace_id: None,
+            },
+            t0 + 500,
+        );
+
+        // Tab A (Local-AI-Dash) edits a Rust file MORE RECENTLY (t0 + 1000) with ZERO LLM runs.
+        tracker.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 1_000,
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                goal: Some("Edit GUI".to_string()),
+                status: "active".to_string(),
+                active_task: Some("cargo test".to_string()),
+                detail: None,
+                session_id: Some("sess-dash".to_string()),
+            },
+            t0 + 1_000,
+        );
+
+        // 1. Short retry prompt with NO workspace mention (e.g. "Verification failed: ruff not found")
+        //    on `kimi/k3.1-pro` MUST stay on FuzzerLLM instead of being stolen by Local-AI-Dash!
+        let corr_retry = tracker.correlate_unattributed_orchestrator(
+            t0 + 1_500,
+            15 * 60 * 1_000,
+            "kimi",
+            "k3.1-pro",
+            "Verification failed: /bin/sh: line 1: ruff: command not found",
+            None,
+        );
+        assert_eq!(corr_retry.as_deref(), Some("Antigravity · FuzzerLLM"));
+
+        // 2. Failover retry onto another model on the SAME node (`kimi/k3.2-flash`) also stays on FuzzerLLM!
+        let corr_failover = tracker.correlate_unattributed_orchestrator(
+            t0 + 1_600,
+            15 * 60 * 1_000,
+            "kimi",
+            "k3.2-flash",
+            "Verification failed: ruff not found",
+            None,
+        );
+        assert_eq!(corr_failover.as_deref(), Some("Antigravity · FuzzerLLM"));
+
+        // 3. A prompt mentioning `Local-AI-Dash` explicitly matches `Antigravity · Local-AI-Dash`
+        //    even though FuzzerLLM owns recent Kimi runs!
+        let corr_ws_mention = tracker.correlate_unattributed_orchestrator(
+            t0 + 1_700,
+            15 * 60 * 1_000,
+            "kimi",
+            "k3.1-pro",
+            "Refactor crates in local-ai-dash workspace",
+            None,
+        );
+        assert_eq!(
+            corr_ws_mention.as_deref(),
+            Some("Antigravity · Local-AI-Dash")
+        );
     }
 }
