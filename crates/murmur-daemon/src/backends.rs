@@ -690,6 +690,53 @@ fn remote_probe_ttl(url: &str, online: bool, error: Option<&str>) -> Duration {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct RemoteProbeCacheUpdate {
+    online: bool,
+    latency_ms: f64,
+    models: Vec<String>,
+    error: Option<String>,
+    consecutive_timeouts: u8,
+    ttl: Duration,
+}
+
+fn resolve_remote_probe_cache_update(
+    node_url: &str,
+    ephemeral: bool,
+    prev: Option<&RemoteNodeCacheEntry>,
+    online: bool,
+    latency_ms: f64,
+    models: Vec<String>,
+    error: Option<String>,
+) -> RemoteProbeCacheUpdate {
+    let is_single_timeout_grace = !online
+        && !ephemeral
+        && error.as_deref() == Some("timeout")
+        && prev.is_some_and(|p| p.url == node_url && p.online && p.consecutive_timeouts == 0);
+    if is_single_timeout_grace {
+        let p = prev.expect("checked above");
+        RemoteProbeCacheUpdate {
+            online: true,
+            latency_ms: p.latency_ms,
+            models: p.models.clone(),
+            error: None,
+            consecutive_timeouts: 1,
+            ttl: REMOTE_RETRY_GRACE_TTL,
+        }
+    } else {
+        let consecutive_timeouts = if online { 0 } else { 2 };
+        let ttl = remote_probe_ttl(node_url, online, error.as_deref());
+        RemoteProbeCacheUpdate {
+            online,
+            latency_ms,
+            models,
+            error,
+            consecutive_timeouts,
+            ttl,
+        }
+    }
+}
+
 /// Concurrent, short-timeout prober for configured + dynamic (`nodes.json`) remote and
 /// ephemeral OpenAI-compatible nodes. Uses single-flight deduplication and long cloud TTLs
 /// so UI polls never stall, sockets never stampede, and HTTPS providers are never rate-limited.
@@ -842,37 +889,27 @@ impl RemoteNodeProber {
             let probed_list = join_all(futs).await;
             let finished = Instant::now();
             let mut cache = self.cache.lock().await;
-            for (idx, node, is_dynamic, (mut online, mut latency_ms, mut models, mut error)) in
-                probed_list
-            {
+            for (idx, node, is_dynamic, (online, latency_ms, models, error)) in probed_list {
                 let key = node.name.to_ascii_lowercase();
-                let is_single_timeout_grace = !online
-                    && !node.ephemeral
-                    && error.as_deref() == Some("timeout")
-                    && cache.get(&key).is_some_and(|prev| {
-                        prev.url == node.url && prev.online && prev.consecutive_timeouts == 0
-                    });
-                let (consecutive_timeouts, ttl) = if is_single_timeout_grace {
-                    let prev = cache.get(&key).expect("checked above");
-                    online = true;
-                    latency_ms = prev.latency_ms;
-                    models = prev.models.clone();
-                    error = None;
-                    (1u8, REMOTE_RETRY_GRACE_TTL)
-                } else {
-                    let ct = if online { 0 } else { 2 };
-                    (ct, remote_probe_ttl(&node.url, online, error.as_deref()))
-                };
+                let updated = resolve_remote_probe_cache_update(
+                    &node.url,
+                    node.ephemeral,
+                    cache.get(&key),
+                    online,
+                    latency_ms,
+                    models,
+                    error,
+                );
                 cache.insert(
                     key,
                     RemoteNodeCacheEntry {
                         url: node.url.clone(),
-                        online,
-                        latency_ms,
-                        models: models.clone(),
-                        error: error.clone(),
-                        consecutive_timeouts,
-                        next_probe_after: finished + ttl,
+                        online: updated.online,
+                        latency_ms: updated.latency_ms,
+                        models: updated.models.clone(),
+                        error: updated.error.clone(),
+                        consecutive_timeouts: updated.consecutive_timeouts,
+                        next_probe_after: finished + updated.ttl,
                     },
                 );
                 results[idx] = Some(RemoteNodeStatus {
@@ -880,12 +917,12 @@ impl RemoteNodeProber {
                     url: node.url,
                     ephemeral: node.ephemeral,
                     dynamic: is_dynamic,
-                    online,
-                    latency_ms,
-                    models,
+                    online: updated.online,
+                    latency_ms: updated.latency_ms,
+                    models: updated.models,
                     active_requests: 0,
                     decode_tps: 0.0,
-                    error,
+                    error: updated.error,
                 });
             }
         }
@@ -2020,5 +2057,94 @@ mod tests {
             remote_probe_ttl("https://api.openai.com/v1", false, Some("timeout")),
             REMOTE_CLOUD_ERROR_TTL
         );
+    }
+
+    #[test]
+    fn remote_prober_single_timeout_grace_prevents_nyx_offline_flap() {
+        let nyx_url = "http://100.64.0.10:11435";
+        let now = Instant::now();
+
+        // (a) First probe succeeds -> online = true, consecutive_timeouts = 0
+        let first = resolve_remote_probe_cache_update(
+            nyx_url,
+            false,
+            None,
+            true,
+            12.5,
+            vec!["qwen4".to_string()],
+            None,
+        );
+        assert!(first.online);
+        assert_eq!(first.consecutive_timeouts, 0);
+        assert_eq!(first.models, vec!["qwen4".to_string()]);
+        assert_eq!(first.ttl, REMOTE_CACHE_TTL);
+
+        let entry_online = RemoteNodeCacheEntry {
+            url: nyx_url.to_string(),
+            online: first.online,
+            latency_ms: first.latency_ms,
+            models: first.models.clone(),
+            error: first.error.clone(),
+            consecutive_timeouts: first.consecutive_timeouts,
+            next_probe_after: now + first.ttl,
+        };
+
+        // (b) Non-ephemeral previously-online peer hits 1 "timeout" -> grace keeps online = true,
+        // preserves cached models, sets consecutive_timeouts = 1, ttl = REMOTE_RETRY_GRACE_TTL
+        let single_timeout = resolve_remote_probe_cache_update(
+            nyx_url,
+            false,
+            Some(&entry_online),
+            false,
+            0.0,
+            Vec::new(),
+            Some("timeout".to_string()),
+        );
+        assert!(single_timeout.online);
+        assert_eq!(single_timeout.latency_ms, 12.5);
+        assert_eq!(single_timeout.models, vec!["qwen4".to_string()]);
+        assert_eq!(single_timeout.error, None);
+        assert_eq!(single_timeout.consecutive_timeouts, 1);
+        assert_eq!(single_timeout.ttl, REMOTE_RETRY_GRACE_TTL);
+
+        let entry_grace = RemoteNodeCacheEntry {
+            url: nyx_url.to_string(),
+            online: single_timeout.online,
+            latency_ms: single_timeout.latency_ms,
+            models: single_timeout.models.clone(),
+            error: single_timeout.error.clone(),
+            consecutive_timeouts: single_timeout.consecutive_timeouts,
+            next_probe_after: now + single_timeout.ttl,
+        };
+
+        // (c) Second consecutive "timeout" -> flips online = false, consecutive_timeouts = 2
+        let second_timeout = resolve_remote_probe_cache_update(
+            nyx_url,
+            false,
+            Some(&entry_grace),
+            false,
+            0.0,
+            Vec::new(),
+            Some("timeout".to_string()),
+        );
+        assert!(!second_timeout.online);
+        assert_eq!(second_timeout.consecutive_timeouts, 2);
+        assert_eq!(second_timeout.error.as_deref(), Some("timeout"));
+        assert_eq!(second_timeout.ttl, REMOTE_OFFLINE_TTL);
+
+        // (d) Immediate TCP "offline" on a previously-online peer -> flips online = false immediately
+        let immediate_offline = resolve_remote_probe_cache_update(
+            nyx_url,
+            false,
+            Some(&entry_online),
+            false,
+            0.0,
+            Vec::new(),
+            Some("offline".to_string()),
+        );
+        assert!(!immediate_offline.online);
+        assert_eq!(immediate_offline.consecutive_timeouts, 2);
+        assert_eq!(immediate_offline.error.as_deref(), Some("offline"));
+        assert_eq!(immediate_offline.ttl, REMOTE_OFFLINE_TTL);
     }
 }

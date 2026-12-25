@@ -550,43 +550,96 @@ pub(super) fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
+#[allow(dead_code)]
 pub(super) fn rect_rim_port(center: Vec2, size: Vec2, target: Vec2) -> (Vec2, Vec2) {
-    let d = target - center;
-    let half = size * 0.5;
-    if d.length() < 1e-4 {
-        return (center + vec2(half.x, 0.0), vec2(1.0, 0.0));
-    }
-    let tx = if d.x.abs() > 1e-5 {
-        half.x / d.x.abs()
-    } else {
-        f32::MAX
-    };
-    let ty = if d.y.abs() > 1e-5 {
-        half.y / d.y.abs()
-    } else {
-        f32::MAX
-    };
-    let t = tx.min(ty);
-    let pt = center + d * t;
-    let normal = if tx < ty {
-        vec2(d.x.signum(), 0.0)
-    } else {
-        vec2(0.0, d.y.signum())
-    };
-    let blended = (normal * 0.55 + d.normalized() * 0.45).normalized();
-    (pt, blended)
+    rounded_rect_rim_port(center, size, 0.0, target)
 }
 
+pub(super) fn rounded_rect_rim_port(
+    center: Vec2,
+    size: Vec2,
+    corner_radius: f32,
+    target: Vec2,
+) -> (Vec2, Vec2) {
+    let d = target - center;
+    let half = size * 0.5;
+    let min_half = half.x.min(half.y).max(0.0);
+    let r = corner_radius.clamp(0.0, min_half);
+    let d_len = d.length();
+    if d_len < 1e-4 {
+        return (center + vec2(half.x, 0.0), vec2(1.0, 0.0));
+    }
+    let dir = d / d_len;
+
+    // Exact circle fast path (e.g. circular Orchestrator Core or Capsule with equal half-axes).
+    if (half.x - half.y).abs() < 1e-3 && r >= min_half - 1e-3 {
+        return (center + dir * r, dir);
+    }
+
+    let tx = if dir.x.abs() > 1e-5 {
+        half.x / dir.x.abs()
+    } else {
+        f32::MAX
+    };
+    let ty = if dir.y.abs() > 1e-5 {
+        half.y / dir.y.abs()
+    } else {
+        f32::MAX
+    };
+    let t_rect = tx.min(ty);
+    let rect_pt = dir * t_rect;
+
+    if r <= 1e-4 {
+        let normal = if tx < ty {
+            vec2(dir.x.signum(), 0.0)
+        } else {
+            vec2(0.0, dir.y.signum())
+        };
+        let blended = (normal * 0.55 + dir * 0.45).normalized();
+        return (center + rect_pt, blended);
+    }
+
+    let inner = vec2((half.x - r).max(0.0), (half.y - r).max(0.0));
+    if rect_pt.x.abs() <= inner.x || rect_pt.y.abs() <= inner.y {
+        let normal = if tx < ty {
+            vec2(dir.x.signum(), 0.0)
+        } else {
+            vec2(0.0, dir.y.signum())
+        };
+        let blended = (normal * 0.55 + dir * 0.45).normalized();
+        return (center + rect_pt, blended);
+    }
+
+    let c = vec2(dir.x.signum() * inner.x, dir.y.signum() * inner.y);
+    let proj = dir.dot(c);
+    let c_len_sq = c.dot(c);
+    let disc = (proj * proj - (c_len_sq - r * r)).max(0.0);
+    let t_arc = proj + disc.sqrt();
+    let pt_local = dir * t_arc;
+    let arc_normal = (pt_local - c).normalized();
+    let blended = (arc_normal * 0.55 + dir * 0.45).normalized();
+    (center + pt_local, blended)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_wire_bezier_world(
     from_center: Vec2,
     from_size: Vec2,
+    from_corner_radius: f32,
     to_center: Vec2,
     to_size: Vec2,
+    to_corner_radius: f32,
     is_ring2: bool,
     sway_sign: f32,
 ) -> (Vec2, Vec2, Vec2, Vec2) {
-    let (p0, n0) = rect_rim_port(from_center, from_size, to_center);
-    let (p3, n3) = rect_rim_port(to_center, to_size, from_center);
+    let (raw_p0, n0) =
+        rounded_rect_rim_port(from_center, from_size, from_corner_radius, to_center);
+    let (raw_p3, n3) =
+        rounded_rect_rim_port(to_center, to_size, to_corner_radius, from_center);
+    // Seat wire endpoints 1.5px inside the rim so Pass-2 under-card conduits never show an air gap.
+    let d0 = (to_center - from_center).normalized();
+    let p0 = raw_p0 - d0 * 1.5;
+    let p3 = raw_p3 + d0 * 1.5;
     let span = (p3 - p0).length();
     let tangent = if is_ring2 {
         (span * 0.38).clamp(28.0, 96.0)

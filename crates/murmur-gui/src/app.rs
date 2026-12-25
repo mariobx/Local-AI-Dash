@@ -144,6 +144,37 @@ impl MurmurApp {
         self.swarm_state = SwarmCanvasState::default();
     }
 
+    #[doc(hidden)]
+    pub fn swarm_seed_long_badge_idle(&mut self) {
+        self.swarm_state = SwarmCanvasState::default();
+        if let Some(ref mut live) = self.demo_state {
+            live.orch_policies = vec![murmur_core::WorkspacePolicy {
+                scope_key: "/home/mario/Work/Local-AI-Dash".to_string(),
+                mode: murmur_core::OrchestratorMode::Orchestrate,
+                silent: true,
+                ..Default::default()
+            }];
+            let orch = murmur_core::SwarmOrchestratorState {
+                name: "Antigravity".to_string(),
+                workspace: Some("Local-AI-Dash".to_string()),
+                active_sessions: vec![
+                    "session-1".to_string(),
+                    "session-2".to_string(),
+                    "session-3".to_string(),
+                ],
+                status_report: Some(
+                    "Running long visual invariant verification across headless GPU frames with marquee scrolling enabled."
+                        .to_string(),
+                ),
+                status_report_ts_ms: 1_766_500_000_000,
+                updated_at_ms: 1_766_500_000_000,
+                ..Default::default()
+            };
+            live.swarm_orchestrator = orch.clone();
+            live.swarm_orchestrators = vec![orch];
+        }
+    }
+
     pub fn swarm_seed_demo_burst(&mut self) {
         self.swarm_state.seed_demo_burst();
     }

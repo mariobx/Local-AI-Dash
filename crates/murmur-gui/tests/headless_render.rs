@@ -737,3 +737,174 @@ fn render_swarm_all_states_and_inspectors() {
         );
     }
 }
+
+fn max_band_luma(rgba: &[u8], width: u32, y_start: u32, y_end: u32, x_start: u32, x_end: u32) -> f64 {
+    let mut max_l = 0.0f64;
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            let idx = ((y * width + x) * 4) as usize;
+            let l = pixel_luma(&rgba[idx..idx + 4]);
+            if l > max_l {
+                max_l = l;
+            }
+        }
+    }
+    max_l
+}
+
+fn region_diff_fraction(
+    a: &[u8],
+    b: &[u8],
+    width: u32,
+    y_start: u32,
+    y_end: u32,
+    x_start: u32,
+    x_end: u32,
+) -> f64 {
+    let mut changed = 0usize;
+    let mut total = 0usize;
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            let idx = ((y * width + x) * 4) as usize;
+            let pa = &a[idx..idx + 4];
+            let pb = &b[idx..idx + 4];
+            if pa[0].abs_diff(pb[0]) > 4 || pa[1].abs_diff(pb[1]) > 4 || pa[2].abs_diff(pb[2]) > 4 {
+                changed += 1;
+            }
+            total += 1;
+        }
+    }
+    changed as f64 / total.max(1) as f64
+}
+
+#[test]
+fn render_swarm_visual_invariants_pixel_checks() {
+    let (out_dir, _tmp_guard) = screenshot_output_dir();
+    let (w, h) = (1280u32, 800u32);
+    let cx = w / 2;
+    let cy = h / 2;
+
+    // 1. Core Circle Containment (No Leaking Mode Badge Text) + marquee motion check
+    {
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = MurmurApp::with_demo_data(1);
+        app.swarm_seed_long_badge_idle();
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..10 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let frame_10 = host.pixels();
+        for _ in 0..10 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let frame_20 = host.pixels();
+        assert_oled_black_gutters("swarm_inv_long_badge.png", &frame_20, w, h);
+        let out_path = out_dir.join("swarm_inv_long_badge.png");
+        let (mean, std, min_l, max_l, distinct) = save_and_verify_png(&out_path, w, h, &frame_20);
+        println!(
+            "RENDERED swarm_inv_long_badge.png ({w}x{h}): mean={mean:.2} std={std:.2} range=[{min_l},{max_l}] distinct>={distinct}"
+        );
+
+        // Strictly outside the centered Core's outer Google wave ring (`CORE_SIZE=176`, Auto-Fit ~1.2x
+        // puts the wave ring at ~114px radius) at the badge Y-level.
+        let badge_y0 = cy.saturating_sub(50);
+        let badge_y1 = cy.saturating_add(70);
+        let left_max = max_band_luma(&frame_20, w, badge_y0, badge_y1, 24, cx - 126);
+        let right_max = max_band_luma(&frame_20, w, badge_y0, badge_y1, cx + 126, w - 24);
+        println!(
+            "CORE_CONTAINMENT: left_max_luma={left_max:.2} right_max_luma={right_max:.2}"
+        );
+        assert!(
+            left_max < 18.0,
+            "Long Core badge leaked left of Core rim (max_luma={left_max:.2} >= 18.0)"
+        );
+        assert!(
+            right_max < 18.0,
+            "Long Core badge leaked right of Core rim (max_luma={right_max:.2} >= 18.0)"
+        );
+
+        // Advance to frame 40 and confirm the marquee/pill band animates.
+        for _ in 0..20 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let frame_40 = host.pixels();
+        let pill_diff = region_diff_fraction(&frame_10, &frame_40, w, cy - 60, cy + 80, cx - 95, cx + 95);
+        println!("CORE_MARQUEE_ANIM: pill_diff_f10_vs_f40={pill_diff:.5}");
+        assert!(
+            pill_diff > 0.0,
+            "Expected Core pill/marquee animation between frame 10 and frame 40 (diff={pill_diff:.5})"
+        );
+    }
+
+    // 2. 40% Zoom Spark Pill Visibility (No Bare Disconnected Tether Lines)
+    {
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = MurmurApp::with_demo_data(1);
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..16 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let before = host.pixels();
+        // Zoom out toward ~40% using scroll wheel events at canvas center.
+        host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(vec2(640.0, 440.0))]);
+        for _ in 0..12 {
+            host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0.0, -180.0))]);
+        }
+        for _ in 0..16 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let zoomed_out = host.pixels();
+        assert_oled_black_gutters("swarm_inv_zoom_40pct.png", &zoomed_out, w, h);
+        let out_path = out_dir.join("swarm_inv_zoom_40pct.png");
+        let (mean, std, min_l, max_l, distinct) = save_and_verify_png(&out_path, w, h, &zoomed_out);
+        let d = diff_fraction(&before, &zoomed_out);
+        let center_activity = band_activity(&zoomed_out, w, cy - 160, cy + 160, cx - 260, cx + 260);
+        println!(
+            "RENDERED swarm_inv_zoom_40pct.png ({w}x{h}): diff={d:.4} center_activity={center_activity:.4} mean={mean:.2} std={std:.2} range=[{min_l},{max_l}] distinct>={distinct}"
+        );
+        assert!(
+            d > 0.01 && center_activity > 0.005,
+            "Expected zoomed-out Swarm scene to transform and remain visibly populated (diff={d:.4}, center_activity={center_activity:.4})"
+        );
+    }
+
+    // 3. Multi-Core + Task Cards + Live Animated Motion Verification
+    {
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = MurmurApp::with_demo_data(1);
+        app.swarm_seed_multicore_demo();
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..20 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let frame_a = host.pixels();
+        assert_oled_black_gutters("swarm_inv_multicore.png", &frame_a, w, h);
+        let out_path = out_dir.join("swarm_inv_multicore.png");
+        let (mean, std, min_l, max_l, distinct) = save_and_verify_png(&out_path, w, h, &frame_a);
+        // Verify distinct non-black Liquid Glass pixels and zero viewport clipping on outer side margins.
+        let left_edge_max = max_band_luma(&frame_a, w, 120, h - 80, 0, 8);
+        let right_edge_max = max_band_luma(&frame_a, w, 120, h - 80, w - 8, w);
+        println!(
+            "RENDERED swarm_inv_multicore.png ({w}x{h}): mean={mean:.2} std={std:.2} range=[{min_l},{max_l}] distinct>={distinct} left_edge_max={left_edge_max:.2} right_edge_max={right_edge_max:.2}"
+        );
+        assert!(
+            distinct >= 128 && left_edge_max < 24.0 && right_edge_max < 24.0,
+            "Expected rich multi-core Liquid Glass pixels with unclipped margins (distinct={distinct}, left_edge_max={left_edge_max:.2}, right_edge_max={right_edge_max:.2})"
+        );
+
+        // Tick 20 frames and confirm live animated pixel motion (flowing wires + heartbeat beads).
+        for _ in 0..20 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let frame_b = host.pixels();
+        let motion = diff_fraction(&frame_a, &frame_b);
+        println!("MULTICORE_MOTION: diff_fraction_20_frames={motion:.5}");
+        assert!(
+            motion > 0.001,
+            "Expected live animated pixel motion over 20 frames on multicore demo (diff={motion:.5})"
+        );
+    }
+}

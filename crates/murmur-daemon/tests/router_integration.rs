@@ -4727,3 +4727,352 @@ async fn remote_http_peer_sanitizes_non_ascii_murmur_headers_without_502() {
         );
     }
 }
+
+#[tokio::test]
+async fn multi_project_hooks_and_murmur_run_preserve_single_core_and_bounded_tasks() {
+    let mock_ollama = Router::new()
+        .route(
+            "/api/tags",
+            get(|| async {
+                Json(json!({
+                    "models": [
+                        { "name": "qwen3:14b", "size": 9_000_000_000u64 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/ps",
+            get(|| async {
+                Json(json!({
+                    "models": [
+                        { "name": "qwen3:14b", "size": 9_000_000_000u64, "size_vram": 8_500_000_000u64 }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("qwen3:14b")
+                    .to_string();
+                Json(json!({
+                    "id": "chatcmpl-fuzzer-ok",
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "done"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+                }))
+            }),
+        );
+    let (ollama_url, _o_h) = spawn_axum(mock_ollama).await;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url,
+            ..BackendConfig::default()
+        },
+        storage: murmur_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // 1. POST PreToolUse(schedule) for Local-AI-Dash creating 2 standing crons
+    for (id, name, cron, prompt) in [
+        ("cron-log", "Log Scanner (5m)", "*/5 * * * *", "Log Scanner (5m): scan logs"),
+        ("cron-fix", "Issue Fixer (20m)", "*/20 * * * *", "Issue Fixer (20m): fix issues"),
+    ] {
+        let resp = client
+            .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
+            .json(&json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-dash",
+                "workspace": "/home/mario/Work/Local-AI-Dash",
+                "toolCall": {
+                    "id": id,
+                    "name": "schedule",
+                    "args": {
+                        "CronExpression": cron,
+                        "IsDaemon": true,
+                        "Prompt": prompt,
+                        "Name": name
+                    }
+                }
+            }))
+            .send()
+            .await
+            .expect("schedule hook");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 2. POST PreInvocation for FuzzerLLM waking Antigravity · FuzzerLLM
+    let pre_inv = client
+        .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
+        .json(&json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-fuzzer",
+            "workspace": "/home/mario/Work/FuzzerLLM",
+            "lastUserInput": "Run fuzzing campaign"
+        }))
+        .send()
+        .await
+        .expect("pre invocation");
+    assert_eq!(pre_inv.status(), StatusCode::OK);
+
+    // 3. POST 6 PreToolUse(run_command) calls for FuzzerLLM running `murmur run ...`
+    for i in 0..6 {
+        let resp = client
+            .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
+            .json(&json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-fuzzer",
+                "workspace": "/home/mario/Work/FuzzerLLM",
+                "toolCall": {
+                    "id": format!("murmur-cmd-{i}"),
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": format!("murmur run --workspace /home/mario/Work/FuzzerLLM \"step {i}\""),
+                        "toolSummary": format!("Murmur run {i}"),
+                        "WaitMsBeforeAsync": 500
+                    }
+                }
+            }))
+            .send()
+            .await
+            .expect("murmur run hook");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Verify ZERO ext-cmd-* tasks created for `murmur run`
+    let state_after_murmur: SwarmSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/swarm/state"))
+        .send()
+        .await
+        .expect("swarm state")
+        .json()
+        .await
+        .expect("json");
+    let ext_cmds_after_murmur: Vec<_> = state_after_murmur
+        .runs
+        .iter()
+        .filter(|r| r.request_id.starts_with("ext-cmd-"))
+        .collect();
+    assert!(
+        ext_cmds_after_murmur.is_empty(),
+        "expected zero ext-cmd-* tasks for `murmur run`, got: {:?}",
+        ext_cmds_after_murmur
+            .iter()
+            .map(|r| &r.request_id)
+            .collect::<Vec<_>>()
+    );
+
+    // 4. POST a real /v1/chat/completions with X-Murmur-Orchestrator: murmur-daemon
+    //    and X-Murmur-Workspace: /home/mario/Work/FuzzerLLM
+    let chat_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(MURMUR_HDR_ORCHESTRATOR, "murmur-daemon")
+        .header("x-murmur-workspace", "/home/mario/Work/FuzzerLLM")
+        .json(&json!({
+            "model": "qwen3:14b",
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 8
+        }))
+        .send()
+        .await
+        .expect("chat completion");
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+
+    let state_after_chat: SwarmSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/swarm/state"))
+        .send()
+        .await
+        .expect("swarm state")
+        .json()
+        .await
+        .expect("json");
+    let core_names: Vec<&str> = state_after_chat
+        .orchestrators
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    assert!(
+        core_names.contains(&"Antigravity · Local-AI-Dash"),
+        "expected Antigravity · Local-AI-Dash in {core_names:?}"
+    );
+    assert!(
+        core_names.contains(&"Antigravity · FuzzerLLM"),
+        "expected Antigravity · FuzzerLLM in {core_names:?}"
+    );
+    assert!(
+        !core_names.iter().any(|n| n.contains("murmur-daemon")),
+        "must NOT create duplicate murmur-daemon core, got {core_names:?}"
+    );
+    assert_eq!(
+        state_after_chat.orchestrators.len(),
+        2,
+        "expected exactly 2 orchestrator cores, got {core_names:?}"
+    );
+    let llm_run = state_after_chat
+        .runs
+        .iter()
+        .find(|r| r.model == "qwen3:14b")
+        .expect("expected LLM run for qwen3:14b");
+    assert_eq!(
+        llm_run.orchestrator,
+        "Antigravity · FuzzerLLM",
+        "LLM run must anchor to Antigravity · FuzzerLLM"
+    );
+
+    // 5. POST 6 real non-Murmur background shell PreToolUse + PostToolUse calls for FuzzerLLM
+    for i in 0..6 {
+        let cmd_id = format!("bg-sh-{i}");
+        let pre = client
+            .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
+            .json(&json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "conv-fuzzer",
+                "workspace": "/home/mario/Work/FuzzerLLM",
+                "toolCall": {
+                    "id": cmd_id,
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": format!("python3 fuzz_worker_{i}.py"),
+                        "toolSummary": format!("Fuzz worker {i}"),
+                        "WaitMsBeforeAsync": 500
+                    }
+                }
+            }))
+            .send()
+            .await
+            .expect("pre bg shell");
+        assert_eq!(pre.status(), StatusCode::OK);
+
+        let post = client
+            .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
+            .json(&json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "conv-fuzzer",
+                "workspace": "/home/mario/Work/FuzzerLLM",
+                "toolCall": {
+                    "id": cmd_id,
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": format!("python3 fuzz_worker_{i}.py"),
+                        "toolSummary": format!("Fuzz worker {i}"),
+                        "WaitMsBeforeAsync": 500
+                    }
+                },
+                "toolResponse": {
+                    "output": format!("Command is still running in background (task-{i})")
+                }
+            }))
+            .send()
+            .await
+            .expect("post bg shell");
+        assert_eq!(post.status(), StatusCode::OK);
+    }
+
+    let state_after_bg: SwarmSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/swarm/state"))
+        .send()
+        .await
+        .expect("swarm state")
+        .json()
+        .await
+        .expect("json");
+    let running_ext_cmds = state_after_bg
+        .runs
+        .iter()
+        .filter(|r| {
+            r.request_id.starts_with("ext-cmd-")
+                && !matches!(r.phase, SwarmPhase::Done | SwarmPhase::Error)
+        })
+        .count();
+    assert!(
+        running_ext_cmds <= 4,
+        "expected active ext-cmd-* count <= 4, got {running_ext_cmds}"
+    );
+
+    // 6. POST Stop with fullyIdle: true for FuzzerLLM
+    let stop_resp = client
+        .post(format!("{daemon_url}/api/v1/hooks/antigravity"))
+        .json(&json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-fuzzer",
+            "workspace": "/home/mario/Work/FuzzerLLM",
+            "fullyIdle": true
+        }))
+        .send()
+        .await
+        .expect("stop hook");
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+
+    let final_state: SwarmSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/swarm/state"))
+        .send()
+        .await
+        .expect("final swarm state")
+        .json()
+        .await
+        .expect("json");
+    for r in final_state
+        .runs
+        .iter()
+        .filter(|r| r.request_id.starts_with("ext-cmd-"))
+    {
+        assert!(
+            matches!(r.phase, SwarmPhase::Done | SwarmPhase::Error),
+            "expected ext-cmd-* {} to be Done/Error after Stop(fullyIdle), got {:?}",
+            r.request_id,
+            r.phase
+        );
+    }
+    let standing_crons: Vec<_> = final_state
+        .tasks
+        .iter()
+        .filter(|t| !t.id.starts_with("ext-cmd-"))
+        .collect();
+    assert_eq!(
+        standing_crons.len(),
+        2,
+        "expected Local-AI-Dash's 2 standing crons to remain, got {:?}",
+        standing_crons.iter().map(|t| &t.name).collect::<Vec<_>>()
+    );
+    for t in &standing_crons {
+        assert_eq!(
+            t.orchestrator,
+            "Antigravity · Local-AI-Dash",
+            "standing cron {} must stay anchored to Antigravity · Local-AI-Dash",
+            t.name
+        );
+        assert_eq!(
+            t.state,
+            murmur_core::TaskOrbState::Armed,
+            "standing cron {} must remain Armed",
+            t.name
+        );
+    }
+}

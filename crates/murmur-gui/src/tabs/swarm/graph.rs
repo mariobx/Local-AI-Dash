@@ -917,7 +917,13 @@ impl SwarmGraph {
     ) {
         let anchor_pos = self.spark_anchor_pos(anchor);
         let anchor_size = self.spark_anchor_size(anchor);
-        let (strike_pos, normal) = rect_rim_port(anchor_pos, anchor_size, spark_target);
+        let anchor_radius = match anchor {
+            SparkAnchor::Core(_) => CORE_SIZE.x * 0.5,
+            SparkAnchor::Pod(_) => 14.0,
+            SparkAnchor::Petal(_) => 11.0,
+        };
+        let (strike_pos, normal) =
+            rounded_rect_rim_port(anchor_pos, anchor_size, anchor_radius, spark_target);
         let base_ang = normal.y.atan2(normal.x);
 
         let accent = match kind {
@@ -2563,7 +2569,18 @@ impl SwarmGraph {
 
     pub(super) fn wire_midpoint_world(&self, req_id: &str) -> Option<Vec2> {
         let (fc, fs, tc, ts, is_ring2) = self.wire_endpoints_world(req_id)?;
-        let (p0, p1, p2, p3) = compute_wire_bezier_world(fc, fs, tc, ts, is_ring2, 0.0);
+        let from_r = if is_ring2 {
+            if (fs.x - POD_SIZE.x).abs() < 1e-3 {
+                14.0
+            } else {
+                11.0
+            }
+        } else {
+            CORE_SIZE.x * 0.5
+        };
+        let to_r = if is_ring2 { 11.0 } else { 14.0 };
+        let (p0, p1, p2, p3) =
+            compute_wire_bezier_world(fc, fs, from_r, tc, ts, to_r, is_ring2, 0.0);
         Some(cubic_bezier(p0, p1, p2, p3, 0.5))
     }
 
@@ -3386,8 +3403,17 @@ impl SwarmGraph {
                     .runs
                     .get(&rep_req_id)
                     .or_else(|| self.runs.get(&pod.primary_run_id));
-                let (p0w, p1w, p2w, p3w) =
-                    compute_wire_bezier_world(core_pos, CORE_SIZE, pod.pos, POD_SIZE, false, sway);
+                let pod_sc = 0.84 + 0.16 * ease_out_cubic(pod.spawn_t);
+                let (p0w, p1w, p2w, p3w) = compute_wire_bezier_world(
+                    core_pos,
+                    CORE_SIZE,
+                    CORE_SIZE.x * 0.5,
+                    pod.pos,
+                    POD_SIZE * pod_sc,
+                    14.0 * pod_sc,
+                    false,
+                    sway,
+                );
                 let p0 = camera.world_to_screen(p0w, viewport_center);
                 let p1 = camera.world_to_screen(p1w, viewport_center);
                 let p2 = camera.world_to_screen(p2w, viewport_center);
@@ -3472,19 +3498,29 @@ impl SwarmGraph {
 
         // Ring 2 wires: Parent Pod/Petal -> Subagent Petals
         for (idx, petal) in self.ordered_petals().into_iter().enumerate() {
-            let (from_c, from_s) = match &petal.parent {
+            let (from_c, from_s, from_r) = match &petal.parent {
                 PetalParent::Pod(ep) => (
                     self.pods.get(ep).map(|p| p.pos).unwrap_or(Vec2::ZERO),
                     POD_SIZE,
+                    14.0,
                 ),
                 PetalParent::Petal(pr) => (
                     self.petals.get(pr).map(|p| p.pos).unwrap_or(Vec2::ZERO),
                     PETAL_SIZE,
+                    11.0,
                 ),
             };
             let sway = if idx % 2 == 0 { 0.85 } else { -0.85 };
-            let (p0w, p1w, p2w, p3w) =
-                compute_wire_bezier_world(from_c, from_s, petal.pos, PETAL_SIZE, true, sway);
+            let (p0w, p1w, p2w, p3w) = compute_wire_bezier_world(
+                from_c,
+                from_s,
+                from_r,
+                petal.pos,
+                PETAL_SIZE,
+                11.0,
+                true,
+                sway,
+            );
             let p0 = camera.world_to_screen(p0w, viewport_center);
             let p1 = camera.world_to_screen(p1w, viewport_center);
             let p2 = camera.world_to_screen(p2w, viewport_center);

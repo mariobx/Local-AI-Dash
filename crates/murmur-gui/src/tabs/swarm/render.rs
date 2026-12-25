@@ -313,6 +313,8 @@ pub(super) fn draw_all_conduits(
     }
 }
 
+pub(super) const SPARK_MIN_ZOOM: f32 = 0.36;
+
 pub(super) fn draw_spark_tethers(
     p: &mut Painter<'_>,
     graph: &SwarmGraph,
@@ -320,7 +322,7 @@ pub(super) fn draw_spark_tethers(
     viewport_center: Vec2,
 ) {
     let z = camera.zoom;
-    if z < 0.36 {
+    if z < SPARK_MIN_ZOOM {
         return;
     }
     for sp in graph.ordered_sparks() {
@@ -333,8 +335,17 @@ pub(super) fn draw_spark_tethers(
         }
         let anchor_c = graph.spark_anchor_pos(&sp.anchor);
         let anchor_s = graph.spark_anchor_size(&sp.anchor);
-        let (a_port_w, n0) = rect_rim_port(anchor_c, anchor_s, sp.pos);
-        let (s_port_w, n1) = rect_rim_port(sp.pos, SPARK_SIZE, anchor_c);
+        let anchor_r = match &sp.anchor {
+            SparkAnchor::Core(_) => CORE_SIZE.x * 0.5,
+            SparkAnchor::Pod(_) => 14.0,
+            SparkAnchor::Petal(_) => 11.0,
+        };
+        let (raw_a, n0) = rounded_rect_rim_port(anchor_c, anchor_s, anchor_r, sp.pos);
+        let (raw_s, n1) =
+            rounded_rect_rim_port(sp.pos, SPARK_SIZE, SPARK_SIZE.y * 0.5, anchor_c);
+        let ray = (sp.pos - anchor_c).normalized();
+        let a_port_w = raw_a - ray * 1.5;
+        let s_port_w = raw_s + ray * 1.5;
 
         let p0 = camera.world_to_screen(a_port_w, viewport_center);
         let p3 = camera.world_to_screen(s_port_w, viewport_center);
@@ -402,9 +413,16 @@ pub(super) fn draw_task_orb_conduits(
         let sc = ease_out_cubic(orb.spawn_t).max(0.25);
         let anchor_c = graph.task_orb_anchor_pos(&orb.anchor);
         let anchor_s = graph.task_orb_anchor_size(&orb.anchor);
+        let anchor_r = match &orb.anchor {
+            TaskOrbAnchor::Core(_) => CORE_SIZE.x * 0.5,
+            _ => 14.0,
+        };
         let orb_size = TASK_ORB_SIZE * sc;
-        let (a_port_w, n0) = rect_rim_port(anchor_c, anchor_s, orb.pos);
-        let (o_port_w, n1) = rect_rim_port(orb.pos, orb_size, anchor_c);
+        let (raw_a, n0) = rounded_rect_rim_port(anchor_c, anchor_s, anchor_r, orb.pos);
+        let (raw_o, n1) = rounded_rect_rim_port(orb.pos, orb_size, 13.0 * sc, anchor_c);
+        let ray = (orb.pos - anchor_c).normalized();
+        let a_port_w = raw_a - ray * 1.5;
+        let o_port_w = raw_o + ray * 1.5;
 
         let p0 = state.camera.world_to_screen(a_port_w, viewport_center);
         let p3 = state.camera.world_to_screen(o_port_w, viewport_center);
@@ -2245,7 +2263,7 @@ pub(super) fn draw_tool_sparks(
     graph: &SwarmGraph,
 ) {
     let z = state.camera.zoom;
-    if z < 0.36 {
+    if z < SPARK_MIN_ZOOM {
         return;
     }
     let pill_mat = swarm_pill_glass_material(glass_mat, ui.ctx.theme.reduce_transparency);
@@ -2365,7 +2383,7 @@ pub(super) fn draw_tool_sparks(
 
 /// Estimates elapsed cycle progress `[0.0, 1.0]` toward `next_run_at_ms` for the circular
 /// Task Orb cadence ring so every cron/timer visibly fills up toward its next heartbeat!
-fn effective_next_run_ms(task: &ScheduledTaskRecord, now_ms: i64) -> Option<i64> {
+pub(super) fn effective_next_run_ms(task: &ScheduledTaskRecord, now_ms: i64) -> Option<i64> {
     if let Some(next_ms) = task.next_run_at_ms
         && next_ms > now_ms
     {
@@ -2634,7 +2652,8 @@ pub(super) fn draw_task_orbs(
         let ring_lay = ui.layout_text(&ring_txt, &ring_st);
 
         let anchor_c = graph.task_orb_anchor_pos(&orb.anchor);
-        let (o_port_w, _) = rect_rim_port(orb.pos, TASK_ORB_SIZE * sc, anchor_c);
+        let (o_port_w, _) =
+            rounded_rect_rim_port(orb.pos, TASK_ORB_SIZE * sc, 13.0 * sc, anchor_c);
         let entry_port = state.camera.world_to_screen(o_port_w, vp_center);
 
         let corner = Corner::Radius((13.0 * z).clamp(7.5, 17.5));

@@ -1833,3 +1833,326 @@ fn task_orb_never_steals_unrelated_orchestrator_core_and_keeps_owning_core_alive
         TaskOrbAnchor::Core("antigravity · local-ai-dash".to_string())
     );
 }
+
+#[test]
+fn rounded_rim_port_attaches_flush_to_circular_core_and_rounded_cards_at_all_angles() {
+    let center = Vec2::ZERO;
+    let core_r = CORE_SIZE.x * 0.5;
+    let half_pod = POD_SIZE * 0.5;
+    let pod_r = 14.0_f32;
+    let half_task = TASK_ORB_SIZE * 0.5;
+    let task_r = 13.0_f32;
+
+    for step in 0..36 {
+        let deg = step as f32 * 10.0;
+        let rad = deg.to_radians();
+        let target = vec2(rad.cos() * 400.0, rad.sin() * 400.0);
+
+        let (core_pt, _) = rounded_rect_rim_port(center, CORE_SIZE, core_r, target);
+        let core_dist = (core_pt - center).length();
+        assert!(
+            (core_dist - core_r).abs() < 0.25,
+            "core rim port at {deg}° drifted: {core_dist} vs {core_r}"
+        );
+
+        let (pod_pt, _) = rounded_rect_rim_port(center, POD_SIZE, pod_r, target);
+        let pq_pod = vec2(
+            (pod_pt.x.abs() - (half_pod.x - pod_r)).max(0.0),
+            (pod_pt.y.abs() - (half_pod.y - pod_r)).max(0.0),
+        );
+        let pod_sdf = pq_pod.length()
+            + (pod_pt.x.abs() - (half_pod.x - pod_r))
+                .max(pod_pt.y.abs() - (half_pod.y - pod_r))
+                .min(0.0)
+            - pod_r;
+        assert!(
+            pod_sdf.abs() < 0.35,
+            "pod rounded rim port at {deg}° missed boundary: sdf={pod_sdf}"
+        );
+
+        let (task_pt, _) = rounded_rect_rim_port(center, TASK_ORB_SIZE, task_r, target);
+        let pq_task = vec2(
+            (task_pt.x.abs() - (half_task.x - task_r)).max(0.0),
+            (task_pt.y.abs() - (half_task.y - task_r)).max(0.0),
+        );
+        let task_sdf = pq_task.length()
+            + (task_pt.x.abs() - (half_task.x - task_r))
+                .max(task_pt.y.abs() - (half_task.y - task_r))
+                .min(0.0)
+            - task_r;
+        assert!(
+            task_sdf.abs() < 0.35,
+            "task card rounded rim port at {deg}° missed boundary: sdf={task_sdf}"
+        );
+    }
+
+    // Explicitly verify the 45° diagonals are never at the square corner (~103.2px).
+    for deg in [45.0_f32, 135.0, 225.0, 315.0] {
+        let rad = deg.to_radians();
+        let target = vec2(rad.cos() * 400.0, rad.sin() * 400.0);
+        let (pt, _) = rounded_rect_rim_port(center, CORE_SIZE, core_r, target);
+        assert!(
+            pt.length() < core_r + 1.0,
+            "core diagonal at {deg}° exceeded circle radius ({core_r}): {}",
+            pt.length()
+        );
+    }
+}
+
+#[test]
+fn zero_overlaps_including_task_cards_multicore_and_high_count() {
+    let mut state = SwarmCanvasState::default();
+    state.seed_multicore_demo();
+    let graph = &mut state.live_graph;
+    let hovered = HitTarget::Background;
+    let mut sel = None;
+    let mut focused = None;
+    for _ in 0..90 {
+        let _ = graph.tick(0.05, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+
+    let mut boxes: Vec<(String, Rect)> = Vec::new();
+    for (k, cpos, _) in graph.active_cores() {
+        boxes.push((format!("core:{k}"), Rect::from_center_size(cpos, CORE_SIZE)));
+    }
+    for pod in graph.ordered_pods() {
+        boxes.push((format!("pod:{}", pod.id), Rect::from_center_size(pod.pos, POD_SIZE)));
+    }
+    for petal in graph.ordered_petals() {
+        boxes.push((
+            format!("petal:{}", petal.request_id),
+            Rect::from_center_size(petal.pos, PETAL_SIZE),
+        ));
+    }
+    for sp in graph.ordered_sparks() {
+        boxes.push((
+            format!("spark:{}", sp.id),
+            Rect::from_center_size(sp.pos, SPARK_SIZE),
+        ));
+    }
+    for orb in graph.ordered_task_orbs() {
+        boxes.push((
+            format!("task:{}", orb.task.id),
+            Rect::from_center_size(orb.pos, TASK_ORB_SIZE),
+        ));
+    }
+
+    for i in 0..boxes.len() {
+        for j in (i + 1)..boxes.len() {
+            let a = boxes[i].1;
+            let b = boxes[j].1;
+            let overlaps = a.min.x < b.max.x
+                && a.max.x > b.min.x
+                && a.min.y < b.max.y
+                && a.max.y > b.min.y;
+            assert!(
+                !overlaps,
+                "multicore overlap between {} ({a:?}) and {} ({b:?})",
+                boxes[i].0, boxes[j].0
+            );
+        }
+    }
+
+    // 7-Task-Card stress test on a single Core: verify compact <=3-column grid and zero overlaps.
+    let mut g7 = SwarmGraph::default();
+    g7.ingest_event(
+        &SwarmEvent::OrchestratorPulse {
+            ts_ms: 1000,
+            orchestrator: "Antigravity".to_string(),
+            goal: Some("Stress test".to_string()),
+            status: "active".to_string(),
+            active_task: None,
+            detail: None,
+            session_id: None,
+        },
+        None,
+    );
+    for idx in 0..7 {
+        let task = ScheduledTaskRecord {
+            id: format!("stress-task-{idx}"),
+            name: format!("Task {idx}"),
+            orchestrator: "Antigravity".to_string(),
+            trigger_kind: TaskTriggerKind::Cron,
+            action_kind: TaskActionKind::External,
+            cron_expr: Some("*/5 * * * *".to_string()),
+            state: TaskOrbState::Armed,
+            ..Default::default()
+        };
+        g7.ingest_event(
+            &SwarmEvent::TaskOrb {
+                ts_ms: 1000 + idx as i64,
+                task: Box::new(task),
+                heartbeat: false,
+            },
+            None,
+        );
+    }
+    for _ in 0..60 {
+        let _ = g7.tick(0.05, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+
+    let orbs: Vec<_> = g7.ordered_task_orbs();
+    assert_eq!(orbs.len(), 7);
+    let mut distinct_rows: Vec<f32> = Vec::new();
+    for orb in &orbs {
+        if !distinct_rows.iter().any(|&ry| (ry - orb.pos.y).abs() < 8.0) {
+            distinct_rows.push(orb.pos.y);
+        }
+    }
+    assert!(
+        distinct_rows.len() >= 2,
+        "7 task cards should wrap into multiple rows (<=3 cols), got {} row(s)",
+        distinct_rows.len()
+    );
+    for i in 0..orbs.len() {
+        let a = Rect::from_center_size(orbs[i].pos, TASK_ORB_SIZE);
+        for j in (i + 1)..orbs.len() {
+            let b = Rect::from_center_size(orbs[j].pos, TASK_ORB_SIZE);
+            let overlaps = a.min.x < b.max.x
+                && a.max.x > b.min.x
+                && a.min.y < b.max.y
+                && a.max.y > b.min.y;
+            assert!(
+                !overlaps,
+                "task card stress overlap between {} and {}",
+                orbs[i].task.id, orbs[j].task.id
+            );
+        }
+    }
+}
+
+#[test]
+fn wire_and_task_conduit_endpoints_seat_on_rims_and_never_cut_through_nodes() {
+    let mut state = SwarmCanvasState::default();
+    state.seed_multicore_demo();
+    let graph = &mut state.live_graph;
+    let hovered = HitTarget::Background;
+    let mut sel = None;
+    let mut focused = None;
+    for _ in 0..60 {
+        let _ = graph.tick(0.05, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+
+    let core_r = CORE_SIZE.x * 0.5;
+    let cores = graph.active_cores();
+    let camera = SwarmCamera {
+        pan: Vec2::ZERO,
+        zoom: 1.0,
+        ..SwarmCamera::default()
+    };
+    let vp_center = Vec2::ZERO;
+    let wires = graph.build_wire_geometries(camera, vp_center, &sel, &hovered, None, focused.as_deref());
+    assert!(!wires.is_empty(), "expected wires in multicore demo");
+
+    for w in &wires {
+        if !w.is_ring2 {
+            let core_pos = graph.core_pos_for_key(&w.owner_core_key);
+            let start_dist = (w.p0_screen - core_pos).length();
+            assert!(
+                start_dist <= core_r + 1.0,
+                "Ring-1 wire {} starts outside Core rim: {start_dist} > {core_r}",
+                w.wire_key
+            );
+            for step in 2..=8 {
+                let t = step as f32 / 10.0;
+                let pt = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, t);
+                let d = (pt - core_pos).length();
+                assert!(
+                    d >= core_r - 2.0,
+                    "Ring-1 wire {} cuts through Core interior at t={t}: {d}",
+                    w.wire_key
+                );
+            }
+        } else {
+            // Ensure Ring-2 wires stay well clear of all Core interiors.
+            for step in 2..=8 {
+                let t = step as f32 / 10.0;
+                let pt = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, t);
+                for (ck, cpos, _) in &cores {
+                    let d = (pt - *cpos).length();
+                    assert!(
+                        d >= core_r - 2.0,
+                        "Ring-2 wire {} cuts through Core {ck} at t={t}: {d}",
+                        w.wire_key
+                    );
+                }
+            }
+        }
+    }
+
+    for orb in graph.ordered_task_orbs() {
+        if let TaskOrbAnchor::Core(ref ck) = orb.anchor {
+            let core_pos = graph.core_pos_for_key(ck);
+            let (raw_a, _) = rounded_rect_rim_port(core_pos, CORE_SIZE, core_r, orb.pos);
+            let d = (raw_a - core_pos).length();
+            assert!(
+                d <= core_r + 1.0,
+                "Task conduit {} starts outside Core rim: {d} > {core_r}",
+                orb.task.id
+            );
+        }
+    }
+}
+
+#[test]
+fn spark_zoom_parity_and_orphan_pruning_prevent_floating_tethers() {
+    assert!((SPARK_MIN_ZOOM - 0.36).abs() < 1e-6);
+
+    let mut graph = SwarmGraph::default();
+    graph.ingest_event(&sample_dispatch("sp-r1", "local", "ModelA", None, None), None);
+    let pod_key = pod_key_for_core("antigravity", "local", "ModelA");
+    assert!(graph.pods.contains_key(&pod_key));
+
+    let anchor = SparkAnchor::Pod(pod_key.clone());
+    assert!(graph.spark_anchor_alive(&anchor));
+
+    // Drop the pod fade_t below threshold and verify spark_anchor_alive flips false and tick prunes it.
+    graph.sparks.insert(
+        "orphan-spark".to_string(),
+        ToolSpark {
+            id: "orphan-spark".to_string(),
+            order_idx: 1,
+            anchor: anchor.clone(),
+            label: "read".to_string(),
+            detail: String::new(),
+            kind: SparkKind::Tool,
+            ts_ms: 1_700_000_000_000,
+            pos: vec2(100.0, 100.0),
+            target_pos: vec2(100.0, 100.0),
+            spawn_t: 1.0,
+            fade_t: 1.0,
+            cooldown_elapsed: 0.0,
+        },
+    );
+    graph.pods.remove(&pod_key);
+    assert!(!graph.spark_anchor_alive(&anchor));
+
+    let hovered = HitTarget::Background;
+    let mut sel = None;
+    let mut focused = None;
+    let _ = graph.tick(0.05, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    assert!(
+        !graph.sparks.contains_key("orphan-spark"),
+        "tick() must prune sparks whose anchor is no longer alive"
+    );
+}
+
+#[test]
+fn cron_countdown_auto_rolls_past_now() {
+    let now_ms = 1_700_000_000_000_i64;
+    let task = ScheduledTaskRecord {
+        id: "cron-roll".to_string(),
+        name: "Roll Test".to_string(),
+        trigger_kind: TaskTriggerKind::Cron,
+        cron_expr: Some("*/5 * * * *".to_string()),
+        next_run_at_ms: Some(now_ms - 60_000),
+        state: TaskOrbState::Armed,
+        ..Default::default()
+    };
+
+    let rolled = effective_next_run_ms(&task, now_ms).expect("should roll forward");
+    assert!(
+        rolled > now_ms,
+        "effective_next_run_ms should roll past now_ms ({now_ms}), got {rolled}"
+    );
+}
