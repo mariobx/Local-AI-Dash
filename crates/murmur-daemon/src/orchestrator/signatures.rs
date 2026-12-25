@@ -730,9 +730,10 @@ pub fn extract_api_signatures(path: &Path, source: &str, max_bytes: usize) -> St
 pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
     let mut owned = raw.to_string();
 
-    // Strip <think>...</think> XML blocks cleanly
+    // Strip <think>...</think> XML blocks cleanly using ASCII case folding so
+    // byte offsets remain exact UTF-8 char boundaries for every valid `&str`.
     loop {
-        let lower = owned.to_lowercase();
+        let lower = owned.to_ascii_lowercase();
         if let Some(start) = lower.find("<think>") {
             if let Some(rel_end) = lower[start + 7..].find("</think>") {
                 let end = start + 7 + rel_end + 8;
@@ -749,7 +750,7 @@ pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
     let mut text = owned.as_str();
 
     // Strip leading "thinking" preamble before first fenced block
-    let lower = text.to_lowercase();
+    let lower = text.to_ascii_lowercase();
     if lower.trim_start().starts_with("thinking") {
         if let Some(fence_pos) = text.find("```") {
             text = &text[fence_pos..];
@@ -1044,5 +1045,31 @@ int add(int a, int b);
         let input = "# Hello\n\nSome content";
         let result = extract_code_from_response(input, true);
         assert_eq!(result, "# Hello\n\nSome content");
+    }
+
+    #[test]
+    fn test_extract_code_from_response_unicode_casefold_expansion_closed_think() {
+        let input = "\u{0130}<think>hidden</think>\n```rust\nfn ok() {}\n```";
+        assert_eq!(extract_code_from_response(input, false), "fn ok() {}");
+        // Exact minimized fuzz reproducer for replace_range OOB at former line 739.
+        assert_eq!(
+            extract_code_from_response("\u{0130}<think></think>", false),
+            "\u{0130}"
+        );
+    }
+
+    #[test]
+    fn test_extract_code_from_response_unicode_casefold_expansion_unclosed_think() {
+        let input = "\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}<think>\u{20ac}";
+        assert_eq!(
+            extract_code_from_response(input, false),
+            "\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}\u{0130}"
+        );
+    }
+
+    #[test]
+    fn test_extract_code_from_response_unicode_casefold_shrink_kelvin() {
+        let input = "\u{212a}<THINK>drop</THINK>\n```rust\nlet x = 1;\n```";
+        assert_eq!(extract_code_from_response(input, false), "let x = 1;");
     }
 }
