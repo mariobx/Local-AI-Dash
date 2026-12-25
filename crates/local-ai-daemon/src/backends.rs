@@ -321,6 +321,7 @@ struct ProberInner {
 pub struct BackendProber {
     client: reqwest::Client,
     inner: Arc<Mutex<ProberInner>>,
+    probe_gate: Arc<Mutex<()>>,
 }
 
 impl BackendProber {
@@ -328,11 +329,13 @@ impl BackendProber {
         let client = reqwest::Client::builder()
             .connect_timeout(PROBE_TIMEOUT)
             .timeout(PROBE_TIMEOUT)
+            .pool_max_idle_per_host(4)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
             inner: Arc::new(Mutex::new(ProberInner::default())),
+            probe_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -340,6 +343,7 @@ impl BackendProber {
         Self {
             client,
             inner: Arc::new(Mutex::new(ProberInner::default())),
+            probe_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -373,6 +377,28 @@ impl BackendProber {
     }
 
     pub async fn probe_all(&self, config: &AppConfig, force: bool) -> ProbeSnapshot {
+        let now = Instant::now();
+        let any_stale = {
+            let inner = self.inner.lock().await;
+            inner.unsloth.should_probe(now, force)
+                || inner.llama_server.should_probe(now, force)
+                || inner.strata.should_probe(now, force)
+                || inner.ollama.should_probe(now, force)
+        };
+        if !any_stale {
+            return self.cached_snapshot().await;
+        }
+
+        // Single-flight gate: prevent concurrent callers from stampeding local backends.
+        let _gate = if force {
+            self.probe_gate.lock().await
+        } else {
+            match self.probe_gate.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => return self.cached_snapshot().await,
+            }
+        };
+
         let now = Instant::now();
         let (do_unsloth, do_llama, do_strata, do_ollama) = {
             let inner = self.inner.lock().await;
@@ -498,7 +524,10 @@ impl Default for BackendProber {
 
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_CACHE_TTL: Duration = Duration::from_secs(5);
-const REMOTE_OFFLINE_TTL: Duration = Duration::from_secs(6);
+const REMOTE_OFFLINE_TTL: Duration = Duration::from_secs(8);
+const REMOTE_CLOUD_CACHE_TTL: Duration = Duration::from_secs(300);
+const REMOTE_CLOUD_ERROR_TTL: Duration = Duration::from_secs(120);
+const REMOTE_CLOUD_RATE_LIMIT_TTL: Duration = Duration::from_secs(300);
 pub const REMOTE_PROBE_HEADER: &str = "x-local-ai-dash-probe";
 
 #[derive(Debug, Clone)]
@@ -511,12 +540,34 @@ struct RemoteNodeCacheEntry {
     next_probe_after: Instant,
 }
 
+fn is_external_https_url(url: &str) -> bool {
+    url.trim().to_ascii_lowercase().starts_with("https://")
+}
+
+fn remote_probe_ttl(url: &str, online: bool, error: Option<&str>) -> Duration {
+    if is_external_https_url(url) {
+        if online {
+            REMOTE_CLOUD_CACHE_TTL
+        } else if error.is_some_and(|e| e.contains("429") || e.contains("403")) {
+            REMOTE_CLOUD_RATE_LIMIT_TTL
+        } else {
+            REMOTE_CLOUD_ERROR_TTL
+        }
+    } else if online {
+        REMOTE_CACHE_TTL
+    } else {
+        REMOTE_OFFLINE_TTL
+    }
+}
+
 /// Concurrent, short-timeout prober for configured + dynamic (`nodes.json`) remote and
-/// ephemeral OpenAI-compatible nodes. Caches probe responses briefly so UI polls never stall.
+/// ephemeral OpenAI-compatible nodes. Uses single-flight deduplication and long cloud TTLs
+/// so UI polls never stall, sockets never stampede, and HTTPS providers are never rate-limited.
 #[derive(Clone)]
 pub struct RemoteNodeProber {
     client: reqwest::Client,
     cache: Arc<Mutex<HashMap<String, RemoteNodeCacheEntry>>>,
+    probe_gate: Arc<Mutex<()>>,
 }
 
 impl RemoteNodeProber {
@@ -524,12 +575,55 @@ impl RemoteNodeProber {
         let client = reqwest::Client::builder()
             .connect_timeout(REMOTE_PROBE_TIMEOUT)
             .timeout(REMOTE_PROBE_TIMEOUT)
+            .pool_max_idle_per_host(4)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             client,
             cache: Arc::new(Mutex::new(HashMap::new())),
+            probe_gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn build_cached_results(
+        nodes: &[(RemoteNode, bool)],
+        cache: &HashMap<String, RemoteNodeCacheEntry>,
+    ) -> Vec<RemoteNodeStatus> {
+        nodes
+            .iter()
+            .map(|(node, is_dynamic)| {
+                let key = node.name.to_ascii_lowercase();
+                if let Some(entry) = cache.get(&key)
+                    && entry.url == node.url
+                {
+                    RemoteNodeStatus {
+                        name: node.name.clone(),
+                        url: node.url.clone(),
+                        ephemeral: node.ephemeral,
+                        dynamic: *is_dynamic,
+                        online: entry.online,
+                        latency_ms: entry.latency_ms,
+                        models: entry.models.clone(),
+                        active_requests: 0,
+                        decode_tps: 0.0,
+                        error: entry.error.clone(),
+                    }
+                } else {
+                    RemoteNodeStatus {
+                        name: node.name.clone(),
+                        url: node.url.clone(),
+                        ephemeral: node.ephemeral,
+                        dynamic: *is_dynamic,
+                        online: false,
+                        latency_ms: 0.0,
+                        models: Vec::new(),
+                        active_requests: 0,
+                        decode_tps: 0.0,
+                        error: None,
+                    }
+                }
+            })
+            .collect()
     }
 
     pub async fn probe_all(&self, config: &AppConfig, force: bool) -> Vec<RemoteNodeStatus> {
@@ -539,6 +633,35 @@ impl RemoteNodeProber {
         }
         let now = Instant::now();
 
+        // Fast path: if every node has a fresh cache entry, return without touching probe_gate.
+        if !force {
+            let cache = self.cache.lock().await;
+            let all_fresh = nodes.iter().all(|(node, _)| {
+                let key = node.name.to_ascii_lowercase();
+                cache
+                    .get(&key)
+                    .is_some_and(|e| e.url == node.url && now < e.next_probe_after)
+            });
+            if all_fresh {
+                return Self::build_cached_results(&nodes, &cache);
+            }
+        }
+
+        // Single-flight gate: non-forced callers immediately reuse the last cached snapshot
+        // while a refresh is already in flight, preventing FD exhaustion & cloud rate limits.
+        let _gate = if force {
+            self.probe_gate.lock().await
+        } else {
+            match self.probe_gate.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    let cache = self.cache.lock().await;
+                    return Self::build_cached_results(&nodes, &cache);
+                }
+            }
+        };
+
+        let now = Instant::now();
         let mut to_probe: Vec<(usize, RemoteNode, bool, Option<SecretString>)> = Vec::new();
         let mut results: Vec<Option<RemoteNodeStatus>> = vec![None; nodes.len()];
 
@@ -586,11 +709,7 @@ impl RemoteNodeProber {
             let mut cache = self.cache.lock().await;
             for (idx, node, is_dynamic, (online, latency_ms, models, error)) in probed_list {
                 let key = node.name.to_ascii_lowercase();
-                let ttl = if online {
-                    REMOTE_CACHE_TTL
-                } else {
-                    REMOTE_OFFLINE_TTL
-                };
+                let ttl = remote_probe_ttl(&node.url, online, error.as_deref());
                 cache.insert(
                     key,
                     RemoteNodeCacheEntry {
@@ -1700,6 +1819,30 @@ mod tests {
                 "gemini-2.5-flash".to_string(),
                 "gemini-2.0-flash".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn remote_probe_ttl_protects_https_cloud_providers_from_rate_limits() {
+        assert_eq!(
+            remote_probe_ttl("http://100.64.0.10:11435", true, None),
+            REMOTE_CACHE_TTL
+        );
+        assert_eq!(
+            remote_probe_ttl("http://100.64.0.10:11435", false, Some("timeout")),
+            REMOTE_OFFLINE_TTL
+        );
+        assert_eq!(
+            remote_probe_ttl("https://api.kimi.ai/coding/v1", true, None),
+            REMOTE_CLOUD_CACHE_TTL
+        );
+        assert_eq!(
+            remote_probe_ttl("https://api.kimi.ai/coding/v1", false, Some("HTTP 403")),
+            REMOTE_CLOUD_RATE_LIMIT_TTL
+        );
+        assert_eq!(
+            remote_probe_ttl("https://api.openai.com/v1", false, Some("timeout")),
+            REMOTE_CLOUD_ERROR_TTL
         );
     }
 }
