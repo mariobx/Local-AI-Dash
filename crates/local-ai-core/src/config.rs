@@ -80,6 +80,72 @@ impl FromStr for WakeLockMode {
 pub struct RemoteNode {
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+}
+
+impl RemoteNode {
+    /// Returns the base URL normalized without trailing slashes or a trailing `/v1`
+    /// segment, so callers can safely append `/v1/models` or `/v1/chat/completions`
+    /// whether the configured URL is `http://host:11435` or `http://127.0.0.1:8000/v1`.
+    pub fn api_base_url(&self) -> String {
+        let trimmed = self.url.trim().trim_end_matches('/');
+        if let Some(stripped) = trimmed.strip_suffix("/v1") {
+            stripped.trim_end_matches('/').to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+/// Raw entry format written by `local-orch node add` into
+/// `~/.local/state/local-orch/nodes.json`.
+#[derive(Debug, Clone, Deserialize)]
+struct DynamicNodeFileEntry {
+    name: String,
+    url: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    ephemeral: Option<bool>,
+    #[serde(default)]
+    api_key_env: Option<String>,
+}
+
+/// Loads read-only dynamic remote nodes from a `local-orch` `nodes.json` file.
+/// Missing or unreadable files are a clean no-op (returns empty Vec).
+pub fn load_dynamic_nodes(path: &Path) -> Vec<RemoteNode> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<DynamicNodeFileEntry>>(&raw) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            let name = e.name.trim().to_string();
+            let url = trim_trailing_slashes(&e.url);
+            if name.is_empty() || url.is_empty() {
+                return None;
+            }
+            let ephemeral = e
+                .ephemeral
+                .unwrap_or_else(|| e.kind.trim().eq_ignore_ascii_case("ephemeral"));
+            let api_key_env = e
+                .api_key_env
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Some(RemoteNode {
+                name,
+                url,
+                ephemeral,
+                api_key_env,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,8 +173,20 @@ impl Default for BackendConfig {
 pub struct StorageConfig {
     pub db_path: PathBuf,
     pub benchmarks_path: PathBuf,
+    pub coding_evals_path: PathBuf,
+    pub model_profiles_path: PathBuf,
+    pub dynamic_nodes_path: PathBuf,
     pub raw_retention_days: u32,
     pub rollup_retention_days: u32,
+    pub trace_retention_days: u32,
+    pub trace_max_rows: usize,
+}
+
+fn default_local_orch_state_dir() -> PathBuf {
+    dirs::state_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("local-orch")
 }
 
 impl Default for StorageConfig {
@@ -116,11 +194,17 @@ impl Default for StorageConfig {
         let base = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("local-ai-dash");
+        let orch_state = default_local_orch_state_dir();
         Self {
             db_path: base.join("telemetry_history.sqlite3"),
             benchmarks_path: base.join("model_benchmarks.json"),
+            coding_evals_path: base.join("coding_evals.jsonl"),
+            model_profiles_path: orch_state.join("model_profiles.json"),
+            dynamic_nodes_path: orch_state.join("nodes.json"),
             raw_retention_days: 7,
             rollup_retention_days: 365,
+            trace_retention_days: 30,
+            trace_max_rows: 50_000,
         }
     }
 }
@@ -232,6 +316,11 @@ impl AppConfig {
         for node in &mut self.remote_nodes {
             node.name = node.name.trim().to_string();
             node.url = trim_trailing_slashes(&node.url);
+            node.api_key_env = node
+                .api_key_env
+                .take()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty());
         }
     }
 
@@ -289,6 +378,18 @@ impl AppConfig {
         if let Some(bench_path) = first_nonempty_env(&get_env, "LOCAL_AI_BENCHMARKS_PATH", None) {
             self.storage.benchmarks_path = PathBuf::from(bench_path);
         }
+        if let Some(evals_path) = first_nonempty_env(&get_env, "LOCAL_AI_CODING_EVALS_PATH", None) {
+            self.storage.coding_evals_path = PathBuf::from(evals_path);
+        }
+        if let Some(profiles_path) =
+            first_nonempty_env(&get_env, "LOCAL_AI_MODEL_PROFILES_PATH", None)
+        {
+            self.storage.model_profiles_path = PathBuf::from(profiles_path);
+        }
+        if let Some(nodes_path) = first_nonempty_env(&get_env, "LOCAL_AI_DYNAMIC_NODES_PATH", None)
+        {
+            self.storage.dynamic_nodes_path = PathBuf::from(nodes_path);
+        }
         if let Some(env_path) = first_nonempty_env(&get_env, "LOCAL_AI_HERMES_ENV", None) {
             self.hermes_env_path = PathBuf::from(env_path);
         }
@@ -300,6 +401,18 @@ impl AppConfig {
         }
         if let Some(proj) = first_nonempty_env(&get_env, "LOCAL_AI_OTLP_PROJECT", None) {
             self.otlp_project_name = proj;
+        }
+        if let Some(days) = first_nonempty_env(&get_env, "LOCAL_AI_TRACE_RETENTION_DAYS", None) {
+            let parsed: u32 = days.parse().map_err(|_| {
+                CoreError::InvalidConfig(format!("invalid trace_retention_days '{days}'"))
+            })?;
+            self.storage.trace_retention_days = parsed;
+        }
+        if let Some(max_rows) = first_nonempty_env(&get_env, "LOCAL_AI_TRACE_MAX_ROWS", None) {
+            let parsed: usize = max_rows.parse().map_err(|_| {
+                CoreError::InvalidConfig(format!("invalid trace_max_rows '{max_rows}'"))
+            })?;
+            self.storage.trace_max_rows = parsed;
         }
         self.normalize();
         Ok(())
@@ -326,19 +439,65 @@ impl AppConfig {
         })
     }
 
+    /// Returns static `remote_nodes` merged with read-only dynamic nodes from
+    /// `storage.dynamic_nodes_path` (`nodes.json`). Static entries take precedence on
+    /// case-insensitive name collisions; each tuple reports `(node, is_dynamic)`.
+    pub fn effective_remote_nodes_with_source(&self) -> Vec<(RemoteNode, bool)> {
+        let mut out: Vec<(RemoteNode, bool)> = self
+            .remote_nodes
+            .iter()
+            .filter(|n| !n.name.trim().is_empty() && !n.url.trim().is_empty())
+            .cloned()
+            .map(|n| (n, false))
+            .collect();
+        for dyn_node in load_dynamic_nodes(&self.storage.dynamic_nodes_path) {
+            let exists = out
+                .iter()
+                .any(|(existing, _)| existing.name.eq_ignore_ascii_case(&dyn_node.name));
+            if !exists {
+                out.push((dyn_node, true));
+            }
+        }
+        out
+    }
+
+    pub fn effective_remote_nodes(&self) -> Vec<RemoteNode> {
+        self.effective_remote_nodes_with_source()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// Resolves an arbitrary API key environment variable by checking the process
+    /// environment first and falling back to `hermes_env_path`. Never logs or persists
+    /// the resolved secret.
+    pub fn resolve_env_secret(&self, env_key: &str) -> Option<SecretString> {
+        self.resolve_env_secret_with(env_key, |key| std::env::var(key).ok())
+    }
+
+    pub fn resolve_env_secret_with<F>(&self, env_key: &str, get_env: F) -> Option<SecretString>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let key = env_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(val) = first_nonempty_env(&get_env, key, None) {
+            return Some(SecretString::new(val));
+        }
+        parse_env_file_value(&self.hermes_env_path, key).map(SecretString::new)
+    }
+
     pub fn resolve_unsloth_api_key(&self) -> Option<SecretString> {
-        self.resolve_unsloth_api_key_with(|key| std::env::var(key).ok())
+        self.resolve_env_secret("UNSLOTH_STUDIO_API_KEY")
     }
 
     pub fn resolve_unsloth_api_key_with<F>(&self, get_env: F) -> Option<SecretString>
     where
         F: Fn(&str) -> Option<String>,
     {
-        if let Some(val) = first_nonempty_env(&get_env, "UNSLOTH_STUDIO_API_KEY", None) {
-            return Some(SecretString::new(val));
-        }
-        parse_env_file_value(&self.hermes_env_path, "UNSLOTH_STUDIO_API_KEY")
-            .map(SecretString::new)
+        self.resolve_env_secret_with("UNSLOTH_STUDIO_API_KEY", get_env)
     }
 }
 
@@ -399,6 +558,8 @@ mod tests {
         cfg.remote_nodes.push(RemoteNode {
             name: "GPU Box".to_string(),
             url: "http://100.64.0.10:11435/".to_string(),
+            ephemeral: false,
+            api_key_env: None,
         });
         cfg.normalize();
         cfg.save(&cfg_path).unwrap();
@@ -532,5 +693,111 @@ mod tests {
         cfg.otlp_traces_endpoint = Some("   ".to_string());
         cfg.normalize();
         assert_eq!(cfg.otlp_traces_endpoint, None);
+    }
+
+    #[test]
+    fn remote_node_deserialization_is_backwards_compatible_and_normalizes_v1_base() {
+        let legacy_toml = r#"
+[[remote_nodes]]
+name = "NYX"
+url = "http://100.64.0.10:11435/"
+
+[[remote_nodes]]
+name = "tunnel-gpu"
+url = "http://127.0.0.1:8000/v1/"
+ephemeral = true
+api_key_env = "REMOTE_GPU_KEY"
+"#;
+        let mut cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        cfg.normalize();
+
+        assert_eq!(cfg.remote_nodes.len(), 2);
+        assert_eq!(cfg.remote_nodes[0].name, "NYX");
+        assert!(!cfg.remote_nodes[0].ephemeral);
+        assert_eq!(cfg.remote_nodes[0].api_key_env, None);
+        assert_eq!(cfg.remote_nodes[0].api_base_url(), "http://100.64.0.10:11435");
+
+        assert_eq!(cfg.remote_nodes[1].name, "tunnel-gpu");
+        assert!(cfg.remote_nodes[1].ephemeral);
+        assert_eq!(
+            cfg.remote_nodes[1].api_key_env.as_deref(),
+            Some("REMOTE_GPU_KEY")
+        );
+        assert_eq!(cfg.remote_nodes[1].api_base_url(), "http://127.0.0.1:8000");
+    }
+
+    #[test]
+    fn dynamic_nodes_json_merges_deduplicates_and_handles_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_path = dir.path().join("does_not_exist.json");
+        assert!(load_dynamic_nodes(&missing_path).is_empty());
+
+        let nodes_path = dir.path().join("nodes.json");
+        fs::write(
+            &nodes_path,
+            r#"[
+  {"name": "tunnel", "url": "http://127.0.0.1:8000/v1", "kind": "ephemeral", "api_key_env": ""},
+  {"name": "cloud-pod", "url": "https://pod.example/v1/", "kind": "ephemeral", "api_key_env": "POD_TOKEN"},
+  {"name": "static-box", "url": "http://10.0.0.9:11435", "kind": "persistent", "api_key_env": null}
+]"#,
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig {
+            storage: StorageConfig {
+                dynamic_nodes_path: nodes_path,
+                ..Default::default()
+            },
+            remote_nodes: vec![RemoteNode {
+                name: "STATIC-BOX".to_string(),
+                url: "http://10.0.0.2:11435".to_string(),
+                ephemeral: false,
+                api_key_env: None,
+            }],
+            ..Default::default()
+        };
+        cfg.normalize();
+
+        let merged = cfg.effective_remote_nodes_with_source();
+        assert_eq!(merged.len(), 3);
+        // Static config wins on case-insensitive name match.
+        assert_eq!(merged[0].0.name, "STATIC-BOX");
+        assert_eq!(merged[0].0.url, "http://10.0.0.2:11435");
+        assert!(!merged[0].1);
+
+        assert_eq!(merged[1].0.name, "tunnel");
+        assert!(merged[1].0.ephemeral);
+        assert_eq!(merged[1].0.api_key_env, None);
+        assert_eq!(merged[1].0.api_base_url(), "http://127.0.0.1:8000");
+        assert!(merged[1].1);
+
+        assert_eq!(merged[2].0.name, "cloud-pod");
+        assert!(merged[2].0.ephemeral);
+        assert_eq!(merged[2].0.api_key_env.as_deref(), Some("POD_TOKEN"));
+        assert!(merged[2].1);
+    }
+
+    #[test]
+    fn resolve_env_secret_reads_arbitrary_key_without_leaking() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join(".env");
+        fs::write(&env_file, "CUSTOM_REMOTE_TOKEN='super-secret-value'\n").unwrap();
+        let cfg = AppConfig {
+            hermes_env_path: env_file,
+            ..Default::default()
+        };
+        let from_file = cfg
+            .resolve_env_secret_with("CUSTOM_REMOTE_TOKEN", |_| None)
+            .expect("secret from dotenv");
+        assert_eq!(from_file.expose(), "super-secret-value");
+        assert_eq!(format!("{from_file}"), "[REDACTED]");
+        assert!(!format!("{from_file:?}").contains("super-secret-value"));
+
+        let from_env = cfg
+            .resolve_env_secret_with("CUSTOM_REMOTE_TOKEN", |k| {
+                (k == "CUSTOM_REMOTE_TOKEN").then(|| "env-wins".to_string())
+            })
+            .expect("secret from env");
+        assert_eq!(from_env.expose(), "env-wins");
     }
 }

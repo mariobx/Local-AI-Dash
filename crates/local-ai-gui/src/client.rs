@@ -7,8 +7,9 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use local_ai_core::{
     BackendKind, BenchmarkRecord, BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse,
-    DashboardSnapshot, HistoryBucket, HistoryResponse, ModelActionRequest, ModelActionResponse,
-    StreamEvent,
+    CodingEvalSummary, CodingEvalsResponse, DashboardSnapshot, HistoryBucket, HistoryResponse,
+    ModelActionRequest, ModelActionResponse, StreamEvent, TraceAnalyticsResponse,
+    TraceDetailResponse, TraceFilter, TracePruneResponse, TracesListResponse,
 };
 use rust_glass::Waker;
 use tokio::sync::mpsc;
@@ -32,6 +33,11 @@ pub struct LiveDataState {
     pub history: Vec<HistoryBucket>,
     pub current_window: String,
     pub benchmarks: Vec<BenchmarkRecord>,
+    pub coding_evals: Vec<CodingEvalSummary>,
+    pub coding_evals_total: usize,
+    pub traces_list: Option<TracesListResponse>,
+    pub trace_analytics: Option<TraceAnalyticsResponse>,
+    pub selected_trace_detail: Option<TraceDetailResponse>,
     pub peek_buffer: String,
     pub peek_model: String,
     pub peek_tps: f64,
@@ -40,6 +46,7 @@ pub struct LiveDataState {
     pub peek_buffers: BTreeMap<String, String>,
     pub peek_model_tps: BTreeMap<String, f64>,
     pub peek_labels: BTreeMap<String, String>,
+    pub peek_nodes: BTreeMap<String, String>,
     pub connected: bool,
     pub last_error: Option<String>,
     pub quick_prompt_output: String,
@@ -58,12 +65,18 @@ impl Default for LiveDataState {
             history: Vec::new(),
             current_window: "15m".to_string(),
             benchmarks: Vec::new(),
+            coding_evals: Vec::new(),
+            coding_evals_total: 0,
+            traces_list: None,
+            trace_analytics: None,
+            selected_trace_detail: None,
             peek_buffer: String::new(),
             peek_model: String::new(),
             peek_tps: 0.0,
             peek_buffers: BTreeMap::new(),
             peek_model_tps: BTreeMap::new(),
             peek_labels: BTreeMap::new(),
+            peek_nodes: BTreeMap::new(),
             connected: false,
             last_error: None,
             quick_prompt_output: String::new(),
@@ -101,6 +114,17 @@ pub enum ClientCommand {
     SendQuickPrompt {
         model: String,
         prompt: String,
+    },
+    FetchTraces(TraceFilter),
+    FetchTraceAnalytics(String),
+    FetchTraceDetail(String),
+    ExportTraces {
+        filter: TraceFilter,
+        format: String,
+    },
+    PruneTraces {
+        retention_days: Option<u32>,
+        max_rows: Option<usize>,
     },
     RefreshNow,
     Shutdown,
@@ -184,6 +208,7 @@ impl DaemonClientHandle {
             g.peek_buffers.clear();
             g.peek_model_tps.clear();
             g.peek_labels.clear();
+            g.peek_nodes.clear();
         }
         wake_ui(&self.waker);
     }
@@ -193,6 +218,7 @@ impl DaemonClientHandle {
             g.peek_buffers.remove(model);
             g.peek_model_tps.remove(model);
             g.peek_labels.remove(model);
+            g.peek_nodes.remove(model);
             if g.peek_model == model {
                 g.peek_buffer.clear();
                 g.peek_tps = 0.0;
@@ -316,12 +342,252 @@ async fn fetch_initial_data(
             g.benchmarks = bench.benchmarks;
             changed = true;
         }
+
+        if fetch_coding_evals_inner(http, base_url, state).await {
+            changed = true;
+        }
+        if fetch_traces_inner(http, base_url, &TraceFilter::default(), state).await {
+            changed = true;
+        }
+        if fetch_trace_analytics_inner(http, base_url, "24h", state).await {
+            changed = true;
+        }
+        // Auto-load detail for the newest trace if none is loaded yet.
+        let first_tid = state.lock().ok().and_then(|g| {
+            if g.selected_trace_detail.is_some() {
+                None
+            } else {
+                g.traces_list
+                    .as_ref()
+                    .and_then(|l| l.spans.first())
+                    .map(|s| s.trace_id.clone())
+            }
+        });
+        if let Some(tid) = first_tid
+            && fetch_trace_detail_inner(http, base_url, &tid, state).await
+        {
+            changed = true;
+        }
     }
 
     if changed {
         wake_ui(waker);
     }
     any_ok
+}
+
+fn trace_filter_query_pairs(filter: &TraceFilter) -> Vec<(&'static str, String)> {
+    let mut pairs = Vec::new();
+    if let Some(ref n) = filter.node {
+        pairs.push(("node", n.clone()));
+    }
+    if let Some(ref m) = filter.model {
+        pairs.push(("model", m.clone()));
+    }
+    if let Some(ref p) = filter.project {
+        pairs.push(("project", p.clone()));
+    }
+    if let Some(ref s) = filter.status {
+        pairs.push(("status", s.clone()));
+    }
+    if let Some(ref q) = filter.q {
+        pairs.push(("q", q.clone()));
+    }
+    if let Some(since) = filter.since_ms {
+        pairs.push(("since_ms", since.to_string()));
+    }
+    if let Some(min_lat) = filter.min_latency_ms {
+        pairs.push(("min_latency_ms", format!("{min_lat}")));
+    }
+    if let Some(lim) = filter.limit {
+        pairs.push(("limit", lim.to_string()));
+    }
+    if let Some(off) = filter.offset {
+        pairs.push(("offset", off.to_string()));
+    }
+    pairs
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn build_query_url(base: &str, pairs: &[(&str, String)]) -> String {
+    if pairs.is_empty() {
+        return base.to_string();
+    }
+    let qs: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode_query(k), percent_encode_query(v)))
+        .collect();
+    format!("{base}?{}", qs.join("&"))
+}
+
+async fn fetch_traces_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    filter: &TraceFilter,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    let query = trace_filter_query_pairs(filter);
+    let url = build_query_url(&format!("{base_url}/api/v1/traces"), &query);
+    if let Ok(resp) = http.get(&url).send().await
+        && resp.status().is_success()
+        && let Ok(list) = resp.json::<TracesListResponse>().await
+        && let Ok(mut g) = state.lock()
+        && g.traces_list.as_ref() != Some(&list)
+    {
+        g.traces_list = Some(list);
+        return true;
+    }
+    false
+}
+
+async fn fetch_trace_analytics_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    window: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    let url = build_query_url(
+        &format!("{base_url}/api/v1/traces/analytics"),
+        &[("window", window.to_string())],
+    );
+    if let Ok(resp) = http.get(&url).send().await
+        && resp.status().is_success()
+        && let Ok(an) = resp.json::<TraceAnalyticsResponse>().await
+        && let Ok(mut g) = state.lock()
+        && g.trace_analytics.as_ref() != Some(&an)
+    {
+        g.trace_analytics = Some(an);
+        return true;
+    }
+    false
+}
+
+async fn fetch_trace_detail_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    trace_id: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    let url = format!("{base_url}/api/v1/traces/{trace_id}");
+    if let Ok(resp) = http.get(&url).send().await
+        && resp.status().is_success()
+        && let Ok(det) = resp.json::<TraceDetailResponse>().await
+        && let Ok(mut g) = state.lock()
+        && g.selected_trace_detail.as_ref() != Some(&det)
+    {
+        g.selected_trace_detail = Some(det);
+        return true;
+    }
+    false
+}
+
+async fn export_traces_task(
+    http: reqwest::Client,
+    base_url: String,
+    filter: TraceFilter,
+    format: String,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let mut query = trace_filter_query_pairs(&filter);
+    query.push(("format", format.clone()));
+    let url = build_query_url(&format!("{base_url}/api/v1/traces/export"), &query);
+    let toast = match http.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => {
+                let ext = if format.eq_ignore_ascii_case("csv") {
+                    "csv"
+                } else {
+                    "jsonl"
+                };
+                let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+                let dir = local_ai_core::StorageConfig::default()
+                    .db_path
+                    .parent()
+                    .map(|p| p.join("exports"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let out_path = dir.join(format!("traces_{ts}.{ext}"));
+                if let Err(err) = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::write(&out_path, body))
+                {
+                    format!("Export save failed: {err}")
+                } else {
+                    format!("Exported traces to {}", out_path.display())
+                }
+            }
+            Err(_) => "Export response unreadable".to_string(),
+        },
+        Ok(resp) => format!("Export failed (HTTP {})", resp.status().as_u16()),
+        Err(_) => "Export request failed (daemon offline)".to_string(),
+    };
+    if let Ok(mut g) = state.lock() {
+        g.status_toast = Some(toast);
+    }
+    wake_ui(&waker);
+}
+
+async fn prune_traces_task(
+    http: reqwest::Client,
+    base_url: String,
+    retention_days: Option<u32>,
+    max_rows: Option<usize>,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let mut query: Vec<(&str, String)> = Vec::new();
+    if let Some(d) = retention_days {
+        query.push(("retention_days", d.to_string()));
+    }
+    if let Some(m) = max_rows {
+        query.push(("max_rows", m.to_string()));
+    }
+    let url = build_query_url(&format!("{base_url}/api/v1/traces/prune"), &query);
+    let toast = match http.delete(&url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<TracePruneResponse>().await {
+            Ok(res) => format!("Pruned {} old trace span(s)", res.deleted),
+            Err(_) => "Trace prune completed".to_string(),
+        },
+        Ok(resp) => format!("Prune failed (HTTP {})", resp.status().as_u16()),
+        Err(_) => "Prune request failed (daemon offline)".to_string(),
+    };
+    let _ = fetch_traces_inner(&http, &base_url, &TraceFilter::default(), &state).await;
+    let _ = fetch_trace_analytics_inner(&http, &base_url, "24h", &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.status_toast = Some(toast);
+    }
+    wake_ui(&waker);
+}
+
+async fn fetch_coding_evals_inner(
+    http: &reqwest::Client,
+    base_url: &str,
+    state: &Arc<Mutex<LiveDataState>>,
+) -> bool {
+    let url = format!("{base_url}/api/v1/coding-evals");
+    if let Ok(resp) = http.get(&url).send().await
+        && resp.status().is_success()
+        && let Ok(evals) = resp.json::<CodingEvalsResponse>().await
+        && let Ok(mut g) = state.lock()
+        && (g.coding_evals != evals.summaries || g.coding_evals_total != evals.total_records)
+    {
+        g.coding_evals = evals.summaries;
+        g.coding_evals_total = evals.total_records;
+        return true;
+    }
+    false
 }
 
 async fn fetch_history_only(
@@ -612,12 +878,14 @@ fn handle_stream_event(
                 done,
                 request_id,
                 source_label,
+                node,
             } => {
                 push_peek_for_stream(
                     &mut g,
                     &model,
                     request_id.as_deref(),
                     source_label.as_deref(),
+                    node.as_deref(),
                     &token,
                     decode_tps,
                     done,
@@ -657,9 +925,13 @@ async fn worker_loop(
 
     let mut base_url = normalize_base_url(&initial_node.base_url);
     let mut window = "15m".to_string();
+    let mut trace_filter = TraceFilter::default();
+    let mut trace_window = "24h".to_string();
     let mut backoff_secs = 1u64;
     let mut history_tick = tokio::time::interval(Duration::from_secs(60));
     history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut evals_tick = tokio::time::interval(Duration::from_secs(15));
+    evals_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let online = fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
@@ -689,6 +961,18 @@ async fn worker_loop(
                         }
                         _ = history_tick.tick() => {
                             fetch_history_only(&http, &base_url, &window, &state, &waker).await;
+                        }
+                        _ = evals_tick.tick() => {
+                            let mut woke = fetch_coding_evals_inner(&http, &base_url, &state).await;
+                            if fetch_traces_inner(&http, &base_url, &trace_filter, &state).await {
+                                woke = true;
+                            }
+                            if fetch_trace_analytics_inner(&http, &base_url, &trace_window, &state).await {
+                                woke = true;
+                            }
+                            if woke {
+                                wake_ui(&waker);
+                            }
                         }
                         cmd = rx.recv() => {
                             match cmd {
@@ -738,6 +1022,64 @@ async fn worker_loop(
                                         base_url.clone(),
                                         model,
                                         prompt,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
+                                Some(ClientCommand::FetchTraces(next_filter)) => {
+                                    trace_filter = next_filter.clone();
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_traces_inner(&h, &b, &next_filter, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::FetchTraceAnalytics(next_win)) => {
+                                    trace_window = next_win.clone();
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_trace_analytics_inner(&h, &b, &next_win, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::FetchTraceDetail(tid)) => {
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_trace_detail_inner(&h, &b, &tid, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::ExportTraces { filter, format }) => {
+                                    tokio::spawn(export_traces_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        filter,
+                                        format,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
+                                Some(ClientCommand::PruneTraces {
+                                    retention_days,
+                                    max_rows,
+                                }) => {
+                                    tokio::spawn(prune_traces_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        retention_days,
+                                        max_rows,
                                         Arc::clone(&state),
                                         Arc::clone(&waker),
                                     ));
@@ -810,6 +1152,15 @@ async fn worker_loop(
                             Arc::clone(&waker),
                         ));
                     }
+                    Some(ClientCommand::FetchTraces(next_filter)) => {
+                        trace_filter = next_filter;
+                    }
+                    Some(ClientCommand::FetchTraceAnalytics(next_win)) => {
+                        trace_window = next_win;
+                    }
+                    Some(ClientCommand::FetchTraceDetail(_))
+                    | Some(ClientCommand::ExportTraces { .. })
+                    | Some(ClientCommand::PruneTraces { .. }) => {}
                 }
             }
         }
@@ -823,14 +1174,16 @@ fn push_peek_for_model(
     decode_tps: f64,
     done: bool,
 ) {
-    push_peek_for_stream(g, model, None, None, token, decode_tps, done);
+    push_peek_for_stream(g, model, None, None, None, token, decode_tps, done);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_peek_for_stream(
     g: &mut LiveDataState,
     model: &str,
     request_id: Option<&str>,
     source_label: Option<&str>,
+    node: Option<&str>,
     token: &str,
     decode_tps: f64,
     done: bool,
@@ -849,6 +1202,7 @@ fn push_peek_for_stream(
                 g.peek_buffers.remove(&k);
                 g.peek_model_tps.remove(&k);
                 g.peek_labels.remove(&k);
+                g.peek_nodes.remove(&k);
             }
         }
         let entry = g.peek_buffers.entry(stream_key.to_string()).or_default();
@@ -860,6 +1214,9 @@ fn push_peek_for_stream(
         }
         if let Some(lbl) = source_label.filter(|s| !s.is_empty()) {
             g.peek_labels.insert(stream_key.to_string(), lbl.to_string());
+        }
+        if let Some(n) = node.filter(|s| !s.is_empty()) {
+            g.peek_nodes.insert(stream_key.to_string(), n.to_string());
         }
         if done {
             g.peek_model_tps.insert(stream_key.to_string(), 0.0);
@@ -894,12 +1251,18 @@ fn reset_for_node(
         g.snapshot = None;
         g.history.clear();
         g.benchmarks.clear();
+        g.coding_evals.clear();
+        g.coding_evals_total = 0;
+        g.traces_list = None;
+        g.trace_analytics = None;
+        g.selected_trace_detail = None;
         g.peek_buffer.clear();
         g.peek_model.clear();
         g.peek_tps = 0.0;
         g.peek_buffers.clear();
         g.peek_model_tps.clear();
         g.peek_labels.clear();
+        g.peek_nodes.clear();
         g.connected = false;
         g.last_error = Some("Connecting…".to_string());
     }
@@ -1031,6 +1394,7 @@ mod tests {
                                     done: false,
                                     request_id: None,
                                     source_label: None,
+                                    node: None,
                                 };
                                 let txt = serde_json::to_string(&ev).expect("serialize ev");
                                 if ws.send(Message::Text(txt.into())).await.is_err() {
@@ -1045,6 +1409,7 @@ mod tests {
                                 done: true,
                                 request_id: None,
                                 source_label: None,
+                                node: None,
                             };
                             let _ = ws
                                 .send(Message::Text(
@@ -1060,6 +1425,12 @@ mod tests {
                                 r#"{"window":"15m","buckets":[]}"#.to_string()
                             } else if head.starts_with("GET /api/v1/benchmarks") {
                                 r#"{"benchmarks":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/coding-evals") {
+                                r#"{"total_records":0,"summaries":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/traces/analytics") {
+                                r#"{"window":"24h","total_calls":0,"error_calls":0,"error_rate_pct":0.0,"prompt_tokens":0,"completion_tokens":0,"reasoning_tokens":0,"total_tokens":0,"p50_latency_ms":0.0,"p95_latency_ms":0.0,"p50_ttft_ms":0.0,"avg_decode_tps":0.0,"by_node":[],"by_model":[],"series":[],"cloud_savings":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/traces") {
+                                r#"{"total":0,"limit":100,"offset":0,"spans":[],"facets":{"nodes":[],"models":[],"projects":[]}}"#.to_string()
                             } else {
                                 "{}".to_string()
                             };
@@ -1119,6 +1490,7 @@ mod tests {
             "Ornith-1.5-35B-A3B",
             Some("Ornith-1.5#1"),
             Some("Ornith-1.5 · #1 (.3)"),
+            None,
             "class KotlinBackend:",
             44.0,
             false,
@@ -1128,6 +1500,7 @@ mod tests {
             "Ornith-1.5-35B-A3B",
             Some("Ornith-1.5#2"),
             Some("Ornith-1.5 · #2 (.4)"),
+            Some("gpu-a"),
             "func validateSwift()",
             41.0,
             false,
@@ -1137,6 +1510,8 @@ mod tests {
         assert_eq!(g.peek_buffers["Ornith-1.5#2"], "func validateSwift()");
         assert_eq!(g.peek_labels["Ornith-1.5#1"], "Ornith-1.5 · #1 (.3)");
         assert_eq!(g.peek_labels["Ornith-1.5#2"], "Ornith-1.5 · #2 (.4)");
+        assert_eq!(g.peek_nodes.get("Ornith-1.5#1"), None);
+        assert_eq!(g.peek_nodes.get("Ornith-1.5#2").map(String::as_str), Some("gpu-a"));
 
         // Finishing request #1 must NOT zero out request #2's live speed.
         push_peek_for_stream(
@@ -1144,6 +1519,7 @@ mod tests {
             "Ornith-1.5-35B-A3B",
             Some("Ornith-1.5#1"),
             Some("Ornith-1.5 · #1 (.3)"),
+            None,
             "",
             0.0,
             true,

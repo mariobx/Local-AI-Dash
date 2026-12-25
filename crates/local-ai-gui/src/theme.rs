@@ -347,6 +347,7 @@ pub fn backend_badge_color(backend: BackendKind) -> Color {
         BackendKind::Strata => SEMANTIC_PURPLE,
         BackendKind::Ollama => SEMANTIC_TEAL,
         BackendKind::LlamaServer => SEMANTIC_AMBER,
+        BackendKind::Remote => SEMANTIC_GREEN,
     }
 }
 
@@ -356,6 +357,7 @@ pub fn backend_short_label(backend: BackendKind) -> &'static str {
         BackendKind::Strata => "Strata",
         BackendKind::Ollama => "Ollama",
         BackendKind::LlamaServer => "llama.cpp",
+        BackendKind::Remote => "Remote",
     }
 }
 
@@ -365,6 +367,7 @@ pub fn backend_color_from_str(engine: &str) -> Color {
         "strata" => SEMANTIC_PURPLE,
         "ollama" => SEMANTIC_TEAL,
         "llama-server" | "llama.cpp" | "llamacpp" => SEMANTIC_AMBER,
+        s if s.starts_with("remote") => SEMANTIC_GREEN,
         _ => DOT_IDLE,
     }
 }

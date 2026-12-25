@@ -5,14 +5,17 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
+use bytes::Bytes;
 use local_ai_core::{
     BackendKind, BenchmarkRecord, BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse,
-    DashboardSnapshot, HistoryResponse, HistoryWindow, ModelActionRequest, ModelActionResponse,
-    ModelRegistry, ModelType, RouteDecision, StreamEvent, scan_folder_readiness,
+    CodingEvalAppendResponse, CodingEvalRecord, CodingEvalsResponse, DashboardSnapshot,
+    HistoryResponse, HistoryWindow, ModelActionRequest, ModelActionResponse, ModelRegistry,
+    ModelType, RouteDecision, StreamEvent, TraceFilter, TracePruneResponse, append_coding_eval,
+    scan_folder_readiness,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -22,6 +25,7 @@ use crate::backends::{
     ModelActionErrorKind, backend_base_url, load_model, unload_model,
 };
 use crate::benchmark::{BenchmarkConfig, run_streaming_benchmark};
+use crate::otlp::parse_otlp_traces_http;
 use crate::state::{DaemonState, now_epoch};
 
 const DEFAULT_HISTORY_WINDOW: &str = "15m";
@@ -35,9 +39,19 @@ const DEFAULT_IMAGE_BENCH_PROMPT: &str =
 
 pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
+        .route("/v1/traces", post(ingest_otlp_traces_handler))
         .route("/api/v1/snapshot", get(snapshot_handler))
         .route("/api/v1/history", get(history_handler))
         .route("/api/v1/benchmarks", get(benchmarks_handler))
+        .route(
+            "/api/v1/coding-evals",
+            get(coding_evals_handler).post(append_coding_eval_handler),
+        )
+        .route("/api/v1/traces", get(list_traces_handler))
+        .route("/api/v1/traces/analytics", get(trace_analytics_handler))
+        .route("/api/v1/traces/export", get(export_traces_handler))
+        .route("/api/v1/traces/prune", delete(prune_traces_handler))
+        .route("/api/v1/traces/{trace_id}", get(trace_detail_handler))
         .route("/api/v1/models/load", post(load_model_handler))
         .route("/api/v1/models/unload", post(unload_model_handler))
         .route("/api/v1/benchmarks/run", post(run_benchmark_handler))
@@ -124,6 +138,50 @@ async fn benchmarks_handler(State(state): State<Arc<DaemonState>>) -> Response {
         }
     };
     Json(BenchmarksResponse { benchmarks }).into_response()
+}
+
+async fn coding_evals_handler(State(state): State<Arc<DaemonState>>) -> Json<CodingEvalsResponse> {
+    Json(state.coding_evals_response())
+}
+
+async fn append_coding_eval_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(mut record): Json<CodingEvalRecord>,
+) -> Response {
+    if record.model_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "model_id is required" })),
+        )
+            .into_response();
+    }
+    if record.ts.trim().is_empty() {
+        record.ts = chrono::Utc::now().to_rfc3339();
+    }
+    if record.task_type.trim().is_empty() {
+        record.task_type = "code".to_string();
+    }
+    if record.attempts == 0 {
+        record.attempts = 1;
+    }
+    if let Err(err) = append_coding_eval(&state.config.storage.coding_evals_path, &record) {
+        warn!(error = %err, "failed to append coding eval JSONL record");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "failed to persist coding eval" })),
+        )
+            .into_response();
+    }
+    state.invalidate_coding_eval_cache();
+    let refreshed = state.coding_evals_response();
+    (
+        StatusCode::OK,
+        Json(CodingEvalAppendResponse {
+            ok: true,
+            total_records: refreshed.total_records,
+        }),
+    )
+        .into_response()
 }
 
 async fn resolve_target_for_action(
@@ -214,6 +272,7 @@ fn infer_quant_from_id(id: &str, backend: BackendKind) -> String {
         BackendKind::Ollama => "OLLAMA".to_string(),
         BackendKind::LlamaServer => "GGUF".to_string(),
         BackendKind::Unsloth => "GGUF".to_string(),
+        BackendKind::Remote => "REMOTE".to_string(),
     }
 }
 
@@ -310,6 +369,153 @@ async fn run_benchmark_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<BenchmarkRunRequest>,
 ) -> Response {
+    // Support benchmarking online remote/ephemeral models addressed as `<node>/<model>`.
+    let effective_nodes = state.config.effective_remote_nodes();
+    if let Some((prefix, stripped_model)) = req.model.split_once('/')
+        && let Some(remote_node) = effective_nodes
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(prefix.trim()) && !n.url.is_empty())
+        && !stripped_model.trim().is_empty()
+    {
+        let target_model = stripped_model.trim().to_string();
+        let node_name = remote_node.name.clone();
+        let remote_statuses = state.remote_prober.probe_all(&state.config, false).await;
+        let node_online = remote_statuses
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&node_name))
+            .is_some_and(|s| s.online);
+        if !node_online {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Remote node '{node_name}' is offline")
+                })),
+            )
+                .into_response();
+        }
+        let api_key = remote_node
+            .api_key_env
+            .as_deref()
+            .and_then(|k| state.config.resolve_env_secret(k));
+        let max_tokens = req
+            .max_tokens
+            .unwrap_or(DEFAULT_BENCH_MAX_TOKENS)
+            .clamp(1, 4096);
+        let engine_name = format!("remote:{node_name}");
+        let mut tags = vec![format!("NODE:{}", node_name.to_ascii_uppercase())];
+        if remote_node.ephemeral {
+            tags.push("EPHEMERAL".to_string());
+        }
+        let cfg = BenchmarkConfig {
+            model: target_model.clone(),
+            display_name: format!("{node_name}/{target_model}"),
+            backend: BackendKind::Remote,
+            engine_override: Some(engine_name.clone()),
+            base_url: remote_node.api_base_url(),
+            api_key,
+            max_tokens,
+            prompt: req
+                .prompt
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_BENCH_PROMPT.to_string()),
+            quant: infer_quant_from_id(&target_model, BackendKind::Remote),
+            size_gb: 0.0,
+            context_tested: max_tokens,
+            tags: tags.clone(),
+            is_image: false,
+        };
+
+        let _ = state.events_tx.send(StreamEvent::BenchmarkProgress {
+            model: cfg.display_name.clone(),
+            stage: "streaming".to_string(),
+            progress: 0.25,
+        });
+        let _wake_guard = state.wake_lock.acquire_inference().await;
+        let fallback_hw = state.latest_hardware.read().await.clone();
+        let hw_ref = Arc::clone(&state.latest_hardware);
+        let hw_sampler = move || {
+            hw_ref
+                .try_read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| fallback_hw.clone())
+        };
+        return match run_streaming_benchmark(&state.client, &cfg, hw_sampler).await {
+            Ok(record) => {
+                {
+                    let mut store = state
+                        .store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Err(err) = store.upsert_benchmark(&record) {
+                        warn!(error = %err, "failed to persist remote benchmark record");
+                    } else if let Err(err) =
+                        store.export_benchmarks_json(&state.config.storage.benchmarks_path)
+                    {
+                        warn!(error = %err, "failed to export benchmarks JSON");
+                    }
+                }
+                let _ = state.events_tx.send(StreamEvent::BenchmarkProgress {
+                    model: cfg.display_name,
+                    stage: "complete".to_string(),
+                    progress: 1.0,
+                });
+                (
+                    StatusCode::OK,
+                    Json(BenchmarkRunResponse { ok: true, record }),
+                )
+                    .into_response()
+            }
+            Err(err) => {
+                let _ = state.events_tx.send(StreamEvent::BenchmarkProgress {
+                    model: cfg.display_name.clone(),
+                    stage: "failed".to_string(),
+                    progress: 1.0,
+                });
+                let record = BenchmarkRecord {
+                    engine: engine_name,
+                    model_id: target_model,
+                    display_name: cfg.display_name,
+                    quant: cfg.quant,
+                    size_gb: 0.0,
+                    context_tested: max_tokens,
+                    total_tokens: 0,
+                    decode_tok_s: 0.0,
+                    prefill_tok_s: 0.0,
+                    ttft_ms: 0.0,
+                    elapsed_s: 0.0,
+                    draft_accept_pct: 0.0,
+                    peak_mem_gb: 0.0,
+                    avg_power_w: 0.0,
+                    tok_per_w: 0.0,
+                    joules_per_tok: 0.0,
+                    status: "ERROR".to_string(),
+                    error: err,
+                    tags,
+                    last_tested: chrono::Local::now().to_rfc3339(),
+                };
+                {
+                    let mut store = state
+                        .store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Err(store_err) = store.upsert_benchmark(&record) {
+                        warn!(error = %store_err, "failed to persist failed remote benchmark record");
+                    } else if let Err(export_err) =
+                        store.export_benchmarks_json(&state.config.storage.benchmarks_path)
+                    {
+                        warn!(error = %export_err, "failed to export benchmarks JSON");
+                    }
+                }
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(BenchmarkRunResponse { ok: false, record }),
+                )
+                    .into_response()
+            }
+        };
+    }
+
     let (backend, target_model, online) =
         match resolve_target_for_action(&state, &req.model, req.backend).await {
             Ok(resolved) => resolved,
@@ -392,6 +598,7 @@ async fn run_benchmark_handler(
         model: target_model.clone(),
         display_name: display_name.clone(),
         backend,
+        engine_override: None,
         base_url,
         api_key,
         max_tokens,
@@ -563,5 +770,308 @@ async fn handle_ws_client(mut socket: WebSocket, state: Arc<DaemonState>) {
                 }
             }
         }
+    }
+}
+
+async fn ingest_otlp_traces_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let project_hdr = headers
+        .get("x-project-name")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut spans = match parse_otlp_traces_http(content_type, &body) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(proj) = project_hdr {
+        for sp in &mut spans {
+            if sp.project_name == "otlp" || sp.project_name.trim().is_empty() {
+                sp.project_name = proj.to_string();
+            }
+        }
+    }
+
+    let accepted = spans.len();
+    if !spans.is_empty() {
+        let store = Arc::clone(&state.store);
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert_llm_spans_batch(&spans)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(error = %err, "failed to store ingested OTLP spans");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "failed to persist traces" })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                warn!(error = %err, "trace ingest task join failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "trace ingest interrupted" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "partialSuccess": {},
+            "acceptedSpans": accepted
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct TraceListQuery {
+    node: Option<String>,
+    model: Option<String>,
+    project: Option<String>,
+    status: Option<String>,
+    q: Option<String>,
+    since_ms: Option<i64>,
+    min_latency_ms: Option<f64>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    format: Option<String>,
+}
+
+impl TraceListQuery {
+    fn into_filter(self) -> (TraceFilter, Option<String>) {
+        let fmt = self.format;
+        (
+            TraceFilter {
+                node: self.node,
+                model: self.model,
+                project: self.project,
+                status: self.status,
+                q: self.q,
+                since_ms: self.since_ms,
+                min_latency_ms: self.min_latency_ms,
+                limit: self.limit,
+                offset: self.offset,
+            },
+            fmt,
+        )
+    }
+}
+
+async fn list_traces_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<TraceListQuery>,
+) -> Response {
+    let (filter, _) = query.into_filter();
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.query_traces(&filter)
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(err)) => {
+            warn!(error = %err, "list traces failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "failed to query traces" })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "trace query interrupted" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn trace_detail_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(trace_id): Path<String>,
+) -> Response {
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get_trace_detail(&trace_id)
+    })
+    .await;
+    match res {
+        Ok(Ok(Some(detail))) => Json(detail).into_response(),
+        Ok(Ok(None)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "trace not found" })),
+        )
+            .into_response(),
+        Ok(Err(err)) => {
+            warn!(error = %err, "trace detail query failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "failed to load trace detail" })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "trace detail interrupted" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TraceAnalyticsQuery {
+    window: Option<String>,
+}
+
+async fn trace_analytics_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<TraceAnalyticsQuery>,
+) -> Response {
+    let window = query.window.unwrap_or_else(|| "24h".to_string());
+    let now_ms = (now_epoch() * 1000.0).round() as i64;
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.query_trace_analytics(&window, now_ms)
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(err)) => {
+            warn!(error = %err, "trace analytics query failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "failed to compute trace analytics" })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "trace analytics interrupted" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn export_traces_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<TraceListQuery>,
+) -> Response {
+    let (filter, fmt_opt) = query.into_filter();
+    let format = fmt_opt.unwrap_or_else(|| "jsonl".to_string());
+    let is_csv = format.trim().eq_ignore_ascii_case("csv");
+    let store = Arc::clone(&state.store);
+    let fmt_c = format.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.export_traces(&filter, &fmt_c)
+    })
+    .await;
+    match res {
+        Ok(Ok(body)) => {
+            let (ct, ext) = if is_csv {
+                ("text/csv; charset=utf-8", "csv")
+            } else {
+                ("application/x-ndjson; charset=utf-8", "jsonl")
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, ct)
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"local-ai-traces.{ext}\""),
+                )
+                .body(axum::body::Body::from(body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Err(err)) => {
+            warn!(error = %err, "trace export failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "failed to export traces" })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "trace export interrupted" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TracePruneQuery {
+    retention_days: Option<u32>,
+    max_rows: Option<usize>,
+}
+
+async fn prune_traces_handler(
+    State(state): State<Arc<DaemonState>>,
+    Query(query): Query<TracePruneQuery>,
+) -> Response {
+    let retention_days = query
+        .retention_days
+        .unwrap_or(state.config.storage.trace_retention_days);
+    let max_rows = query
+        .max_rows
+        .unwrap_or(state.config.storage.trace_max_rows);
+    let now_ms = (now_epoch() * 1000.0).round() as i64;
+    let store = Arc::clone(&state.store);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.prune_llm_spans(now_ms, retention_days, max_rows)
+    })
+    .await;
+    match res {
+        Ok(Ok(deleted)) => Json(TracePruneResponse { ok: true, deleted }).into_response(),
+        Ok(Err(err)) => {
+            warn!(error = %err, "trace prune failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": "failed to prune traces" })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "trace prune interrupted" })),
+        )
+            .into_response(),
     }
 }

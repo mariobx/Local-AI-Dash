@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::WakeLockMode;
 use crate::fit::MemoryHeadroom;
 use crate::models::{BackendKind, UnifiedModelInfo};
-use crate::store::{BenchmarkRecord, HistoryBucket};
+use crate::store::{BenchmarkRecord, CodingEvalSummary, HistoryBucket};
 use crate::telemetry::{HardwareSnapshot, HostProfile, InferenceMetrics};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +67,10 @@ pub struct ModelSlotInfo {
     pub decode_tps: f64,
     pub prefill_tps: f64,
     pub active_requests: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +78,28 @@ pub struct WakeLockStatus {
     pub mode: WakeLockMode,
     pub active: bool,
     pub inhibitor_who: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteNodeStatus {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// True when loaded dynamically from `nodes.json` (read-only in config.toml).
+    #[serde(default)]
+    pub dynamic: bool,
+    pub online: bool,
+    #[serde(default)]
+    pub latency_ms: f64,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub active_requests: u32,
+    #[serde(default)]
+    pub decode_tps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -88,6 +114,20 @@ pub struct DashboardSnapshot {
     pub backends: BTreeMap<String, BackendHealth>,
     pub slots: Vec<ModelSlotInfo>,
     pub models: Vec<UnifiedModelInfo>,
+    #[serde(default)]
+    pub remote_nodes: Vec<RemoteNodeStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodingEvalsResponse {
+    pub total_records: usize,
+    pub summaries: Vec<CodingEvalSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodingEvalAppendResponse {
+    pub ok: bool,
+    pub total_records: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +191,9 @@ pub enum StreamEvent {
         /// Optional human-friendly source label (e.g. `Ornith #4 · 10.109.123.3`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_label: Option<String>,
+        /// Optional originating remote/ephemeral node name (e.g. `"colab"`, `"nyx"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
     },
     BenchmarkProgress {
         model: String,

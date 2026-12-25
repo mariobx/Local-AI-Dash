@@ -8,10 +8,11 @@ use rust_glass::prelude::*;
 use rust_glass::text::TextLayout;
 
 use crate::client::LiveDataState;
+use crate::fleet_strip::draw_fleet_strip;
 use crate::theme::{
     BG_ACTIVE, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, BORDER_SUBTLE, DOT_IDLE,
-    DOT_OK, DOT_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_rfc_pill, format_tps,
-    truncate_chars,
+    DOT_OK, DOT_WARN, SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_rfc_pill,
+    format_tps, truncate_chars,
 };
 
 // Soft off-white prevents halation on OLED black overnight while staying 100% legible.
@@ -47,6 +48,8 @@ pub struct TokenPeekTabState {
     pub frozen_buffer: String,
     pub frozen_model: String,
     pub clear_peek_requested: Option<Option<String>>,
+    /// Optional Fleet Strip node filter (`Some("local")` or `Some("colab")`, etc.).
+    pub selected_node_filter: Option<String>,
     /// Distance scrolled up from the live bottom frontier (`0.0` = pinned to latest output).
     pub scroll_from_bottom: f32,
     pub scroll_grab_offset: f32,
@@ -64,6 +67,7 @@ impl Default for TokenPeekTabState {
             frozen_buffer: String::new(),
             frozen_model: String::new(),
             clear_peek_requested: None,
+            selected_node_filter: None,
             scroll_from_bottom: 0.0,
             scroll_grab_offset: 0.0,
         }
@@ -80,8 +84,48 @@ impl TokenPeekTabState {
     }
 }
 
-/// Renders the full-viewport Token Peek canvas (`Order::Content`) with a floating dark
-/// Liquid Glass control bar (`Order::Bar`) that blurs and refracts rising text behind it.
+/// Formats a Token Peek stream label with an explicit `[node]` badge when streaming from
+/// a remote or ephemeral GPU node, without duplicating an existing `[node]` prefix.
+pub(crate) fn format_peek_source_display(
+    id: &str,
+    label: Option<&str>,
+    node: Option<&str>,
+) -> String {
+    let base = label.filter(|s| !s.is_empty()).unwrap_or(id).trim();
+    if let Some(n) = node.map(str::trim).filter(|s| !s.is_empty()) {
+        let bracket = format!("[{n}]");
+        if base.starts_with(&bracket) {
+            return base.to_string();
+        }
+        let slash = format!("{n}/");
+        if let Some(rest) = base.strip_prefix(&slash) {
+            return format!("[{n}] {rest}");
+        }
+        return format!("[{n}] {base}");
+    }
+    base.to_string()
+}
+
+pub(crate) fn stream_matches_node_filter(
+    id: &str,
+    stream_node: Option<&str>,
+    filter: Option<&str>,
+) -> bool {
+    let Some(f) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if f.eq_ignore_ascii_case("local") {
+        return stream_node.is_none();
+    }
+    if stream_node.is_some_and(|n| n.eq_ignore_ascii_case(f)) {
+        return true;
+    }
+    let prefix = format!("{}/", f.to_ascii_lowercase());
+    id.to_ascii_lowercase().starts_with(&prefix)
+}
+
+/// Renders the full-viewport Token Peek canvas (`Order::Content`) with an interactive Fleet Strip
+/// and floating dark Liquid Glass control bar (`Order::Bar`) that blurs and refracts rising text.
 pub fn show_token_peek_fullscreen(
     ctx: &mut Context,
     area: Rect,
@@ -89,39 +133,84 @@ pub fn show_token_peek_fullscreen(
     state: &mut TokenPeekTabState,
     live: &LiveDataState,
 ) {
-    // Build selectable stream sources: Auto (timed cycle) + live/buffered models + loaded slots.
+    // 0. Interactive Fleet Strip at top of Peek — clicking a node pill filters/pins its streams.
+    let strip_h = 38.0;
+    let strip_rect = Rect::from_min_size(area.min, vec2(area.width(), strip_h));
+    let mut filter_changed = false;
+    region(ctx, "peek_fleet_strip", strip_rect, |ui| {
+        filter_changed = draw_fleet_strip(
+            ui,
+            live.snapshot.as_ref(),
+            live,
+            Some(&mut state.selected_node_filter),
+        );
+    });
+    if filter_changed {
+        state.selected_source_model = None;
+        state.selected_source_idx = 0;
+        state.auto_current_model = None;
+        state.auto_switched_at = Instant::now();
+        state.scroll_from_bottom = 0.0;
+        if state.paused {
+            state.paused = false;
+            state.frozen_buffer.clear();
+            state.frozen_model.clear();
+        }
+    }
+
+    let canvas_area = Rect::from_min_size(
+        vec2(area.min.x, area.min.y + strip_h + 6.0),
+        vec2(area.width(), (area.height() - strip_h - 6.0).max(160.0)),
+    );
+
+    let node_filter_owned = state.selected_node_filter.clone();
+    let node_filter = node_filter_owned.as_deref();
+
+    // Build selectable stream sources: Auto (timed cycle) + filtered live/buffered models + slots.
     let mut source_ids: Vec<Option<String>> = vec![None];
-    let mut source_labels: Vec<String> = vec!["Auto".to_string()];
-    let mut push_source = |id: &str, tag: Option<&str>| {
+    let mut source_labels: Vec<String> = vec![match node_filter {
+        Some(nf) => format!("Auto ({})", truncate_chars(nf, 12)),
+        None => "Auto".to_string(),
+    }];
+    let mut push_source = |id: &str, slot_node: Option<&str>, tag: Option<&str>| {
         if id.is_empty() || source_ids.iter().any(|x| x.as_deref() == Some(id)) {
             return;
         }
+        let eff_node = live.peek_nodes.get(id).map(String::as_str).or(slot_node);
+        if !stream_matches_node_filter(id, eff_node, node_filter) {
+            return;
+        }
         source_ids.push(Some(id.to_string()));
-        let base_name = live
-            .peek_labels
-            .get(id)
-            .map(String::as_str)
-            .unwrap_or(id);
+        let display_name = format_peek_source_display(
+            id,
+            live.peek_labels.get(id).map(String::as_str),
+            eff_node,
+        );
         let label = match tag {
-            Some(t) => format!("{} · {t}", truncate_chars(base_name, 22)),
-            None => truncate_chars(base_name, 26),
+            Some(t) => format!("{} · {t}", truncate_chars(&display_name, 26)),
+            None => truncate_chars(&display_name, 30),
         };
         source_labels.push(label);
     };
 
     let mut live_models: Vec<String> = Vec::new();
     for (id, &tps) in &live.peek_model_tps {
-        if tps > 0.0 && !id.is_empty() {
+        let eff_node = live.peek_nodes.get(id).map(String::as_str);
+        if tps > 0.0
+            && !id.is_empty()
+            && stream_matches_node_filter(id, eff_node, node_filter)
+        {
             live_models.push(id.clone());
-            push_source(id, Some("live"));
+            push_source(id, eff_node, Some("live"));
         }
     }
     for id in live.peek_buffers.keys() {
-        push_source(id, None);
+        let eff_node = live.peek_nodes.get(id).map(String::as_str);
+        push_source(id, eff_node, None);
     }
     if let Some(snap) = live.snapshot.as_ref() {
         for s in &snap.slots {
-            push_source(&s.id, Some("slot"));
+            push_source(&s.id, s.node.as_deref(), Some("slot"));
         }
     }
 
@@ -144,25 +233,41 @@ pub fn show_token_peek_fullscreen(
         state.frozen_model.clone()
     } else if let Some(ref pinned) = state.selected_source_model {
         pinned.clone()
+    } else if node_filter.is_some() {
+        if !live_models.is_empty() {
+            resolve_auto_model(state, &live_models, live, Instant::now())
+        } else {
+            source_ids
+                .iter()
+                .flatten()
+                .find(|id| live.peek_buffers.get(*id).is_some_and(|b| !b.is_empty()))
+                .cloned()
+                .unwrap_or_default()
+        }
     } else {
         resolve_auto_model(state, &live_models, live, Instant::now())
     };
 
     let active_model = active_model_owned.as_str();
-    let active_display_label = live
-        .peek_labels
-        .get(active_model)
-        .map(String::as_str)
-        .unwrap_or(active_model);
+    let active_node = live.peek_nodes.get(active_model).map(String::as_str);
+    let active_display_label = format_peek_source_display(
+        active_model,
+        live.peek_labels.get(active_model).map(String::as_str),
+        active_node,
+    );
     let active_buffer = if active_model.is_empty() {
-        live.peek_buffer.as_str()
+        if node_filter.is_some() {
+            ""
+        } else {
+            live.peek_buffer.as_str()
+        }
     } else {
         live.peek_buffers
             .get(active_model)
             .map(String::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                if live.peek_model == active_model {
+                if node_filter.is_none() && live.peek_model == active_model {
                     live.peek_buffer.as_str()
                 } else {
                     ""
@@ -170,13 +275,13 @@ pub fn show_token_peek_fullscreen(
             })
     };
     let active_tps = if active_model.is_empty() {
-        live.peek_tps
+        if node_filter.is_some() { 0.0 } else { live.peek_tps }
     } else {
         live.peek_model_tps
             .get(active_model)
             .copied()
             .unwrap_or_else(|| {
-                if live.peek_model == active_model {
+                if node_filter.is_none() && live.peek_model == active_model {
                     live.peek_tps
                 } else {
                     0.0
@@ -196,32 +301,34 @@ pub fn show_token_peek_fullscreen(
     let toolbar_h = 46.0;
     let toolbar_inset_x = 14.0;
     let toolbar_rect = Rect::from_min_size(
-        vec2(area.min.x + toolbar_inset_x, area.min.y + 10.0),
-        vec2((area.width() - toolbar_inset_x * 2.0).max(240.0), toolbar_h),
+        vec2(canvas_area.min.x + toolbar_inset_x, canvas_area.min.y + 10.0),
+        vec2((canvas_area.width() - toolbar_inset_x * 2.0).max(240.0), toolbar_h),
     );
 
     // 1. Full-screen OLED canvas (Order::Content) — streaming Markdown glides up behind glass bar.
-    region(ctx, "peek_fullscreen", area, |ui| {
-        let clip = area.intersect(ui.clip);
-        draw_dark_canvas_frame(&mut ui.ctx.painter(ui.layer, clip), area, state.paused);
+    region(ctx, "peek_fullscreen", canvas_area, |ui| {
+        let clip = canvas_area.intersect(ui.clip);
+        draw_dark_canvas_frame(&mut ui.ctx.painter(ui.layer, clip), canvas_area, state.paused);
 
         let body_rect = Rect::from_min_size(
-            vec2(area.min.x + 28.0, area.min.y + 12.0),
+            vec2(canvas_area.min.x + 28.0, canvas_area.min.y + 12.0),
             vec2(
-                (area.width() - 56.0).max(180.0),
-                (area.height() - 34.0).max(100.0),
+                (canvas_area.width() - 56.0).max(180.0),
+                (canvas_area.height() - 34.0).max(100.0),
             ),
         );
         let clear_top_y = toolbar_rect.max.y + 16.0;
 
         if display_text.trim().is_empty() {
-            let msg = if !is_auto {
-                "Waiting for tokens from the selected model…"
+            let msg_owned = if let Some(nf) = node_filter {
+                format!("Waiting for live tokens from [{nf}]… Click the node pill again to show all nodes.")
+            } else if !is_auto {
+                "Waiting for tokens from the selected model…".to_string()
             } else {
-                "Waiting for live tokens. Send a prompt from Slots or stream via :11435."
+                "Waiting for live tokens. Send a prompt from Slots or stream via :11435.".to_string()
             };
-            let st = TextStyle::new(16.0).wrap(body_rect.width().min(680.0).max(200.0));
-            let lay = ui.layout_text(msg, &st);
+            let st = TextStyle::new(16.0).wrap(body_rect.width().clamp(200.0, 680.0));
+            let lay = ui.layout_text(&msg_owned, &st);
             let center_y = (clear_top_y + body_rect.max.y) * 0.5;
             let mut p = ui.ctx.painter(ui.layer, body_rect.intersect(ui.clip));
             p.text(
@@ -232,7 +339,7 @@ pub fn show_token_peek_fullscreen(
         } else {
             draw_markdown_stage(
                 ui,
-                area,
+                canvas_area,
                 body_rect,
                 clear_top_y,
                 display_text,
@@ -279,7 +386,7 @@ pub fn show_token_peek_fullscreen(
                 ui.space(10.0);
 
                 if ComboBox::new(&mut state.selected_source_idx, &label_refs)
-                    .width(if is_auto { 94.0 } else { 156.0 })
+                    .width(if is_auto { 94.0 } else { 188.0 })
                     .show(ui)
                 {
                     source_changed = true;
@@ -293,10 +400,26 @@ pub fn show_token_peek_fullscreen(
                             .scale(0.84),
                     );
                     ui.space(8.0);
-                    if !active_display_label.is_empty() && ui.available_width() > 150.0 {
-                        draw_rfc_pill(ui, &truncate_chars(active_display_label, 24), None, false);
+                    if !active_display_label.is_empty() && ui.available_width() > 140.0 {
+                        let node_dot = active_node.map(|_| SEMANTIC_TEAL);
+                        draw_rfc_pill(
+                            ui,
+                            &truncate_chars(&active_display_label, 34),
+                            node_dot,
+                            active_node.is_some(),
+                        );
                         ui.space(6.0);
                     }
+                } else if let Some(node_name) = active_node
+                    && ui.available_width() > 96.0
+                {
+                    draw_rfc_pill(
+                        ui,
+                        &format!("[{}]", truncate_chars(node_name, 16)),
+                        Some(SEMANTIC_TEAL),
+                        true,
+                    );
+                    ui.space(6.0);
                 }
 
                 if ui.available_width() > 74.0 {
@@ -887,19 +1010,21 @@ fn parse_inline_spans(input: &str) -> Vec<InlineSpan> {
         }
 
         // Italic: *...* (only when followed by a non-space char)
-        if chars[i] == '*' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
-            if let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '*') {
-                flush_plain(&mut out, &mut cur);
-                let ital: String = chars[i + 1..i + 1 + end_rel].iter().collect();
-                i += end_rel + 2;
-                if !ital.is_empty() {
-                    out.push(InlineSpan {
-                        kind: InlineKind::Italic,
-                        text: ital,
-                    });
-                }
-                continue;
+        if chars[i] == '*'
+            && i + 1 < chars.len()
+            && !chars[i + 1].is_whitespace()
+            && let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '*')
+        {
+            flush_plain(&mut out, &mut cur);
+            let ital: String = chars[i + 1..i + 1 + end_rel].iter().collect();
+            i += end_rel + 2;
+            if !ital.is_empty() {
+                out.push(InlineSpan {
+                    kind: InlineKind::Italic,
+                    text: ital,
+                });
             }
+            continue;
         }
 
         cur.push(chars[i]);
@@ -964,7 +1089,7 @@ fn draw_markdown_stage(
     scroll_from_bottom: &mut f32,
     scroll_grab_offset: &mut f32,
 ) {
-    let measure = (body.width() - 40.0).min(1520.0).max(240.0);
+    let measure = (body.width() - 40.0).clamp(240.0, 1520.0);
     let left_x = body.center().x - measure * 0.5;
     let blocks = parse_markdown_blocks(text);
 
@@ -1352,8 +1477,7 @@ fn draw_markdown_stage(
         p.fill(cursor_rect, Corner::Capsule, DOT_OK.alpha(0.95));
     }
 
-    // Drop the clipped content painter before registering interactive scrollbar controls.
-    drop(p);
+    let _ = p;
 
     if max_scroll > 1.0 && track_bottom - track_top > 24.0 {
         draw_peek_scrollbar(
@@ -1439,10 +1563,11 @@ fn draw_peek_scrollbar(
         vec2(bw, thumb_len),
     );
 
-    let mut p = ui.ctx.painter(ui.layer, stage_area.intersect(ui.clip));
-    p.fill(track_rect, Corner::Capsule, Color::white(0.07 + 0.04 * hot));
-    p.fill(thumb_rect, Corner::Capsule, Color::white(0.30 + 0.28 * hot));
-    drop(p);
+    {
+        let mut p = ui.ctx.painter(ui.layer, stage_area.intersect(ui.clip));
+        p.fill(track_rect, Corner::Capsule, Color::white(0.07 + 0.04 * hot));
+        p.fill(thumb_rect, Corner::Capsule, Color::white(0.30 + 0.28 * hot));
+    }
 
     // Subtle "↓ Live" pill when scrolled away from the bottom frontier.
     if *scroll_from_bottom > 24.0 {
@@ -1935,8 +2060,10 @@ def _check_atheris() -> dict[str, Any]:
 
     #[test]
     fn auto_cycle_holds_model_for_dwell_then_rotates() {
-        let mut state = TokenPeekTabState::default();
-        state.auto_interval_idx = 0; // 5s dwell
+        let mut state = TokenPeekTabState {
+            auto_interval_idx: 0, // 5s dwell
+            ..Default::default()
+        };
         let t0 = Instant::now();
         let live_models = vec!["ornith".to_string(), "qwen4".to_string()];
         let live = LiveDataState::default();
@@ -2000,8 +2127,10 @@ very_long_line = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
     #[test]
     fn auto_cycle_handles_dropouts_and_idle_models() {
-        let mut state = TokenPeekTabState::default();
-        state.auto_interval_idx = 0; // 5s
+        let mut state = TokenPeekTabState {
+            auto_interval_idx: 0, // 5s
+            ..Default::default()
+        };
         let t0 = Instant::now();
         let mut live = LiveDataState::default();
         live.peek_buffers.insert("ornith".into(), "text".into());
@@ -2058,5 +2187,63 @@ Done!";
         let nested_lines = md_block.expect("4-backtick outer fence preserves inner ```rust");
         assert!(nested_lines.iter().any(|l| l == "```rust"));
         assert!(blocks.iter().any(|b| matches!(b, MdBlock::Paragraph { text } if text == "Done!")));
+    }
+
+    #[test]
+    fn peek_source_display_tags_remote_nodes_without_duplicating_prefix() {
+        assert_eq!(
+            format_peek_source_display(
+                "colab/ornith-ai/Ornith-1.5-122B",
+                None,
+                Some("colab")
+            ),
+            "[colab] ornith-ai/Ornith-1.5-122B"
+        );
+        assert_eq!(
+            format_peek_source_display(
+                "nyx/gemma-4-26B-A4B-it",
+                Some("gemma-4-26B-A4B-it"),
+                Some("nyx")
+            ),
+            "[nyx] gemma-4-26B-A4B-it"
+        );
+        assert_eq!(
+            format_peek_source_display(
+                "req-1",
+                Some("[colab] ornith-ai/Ornith-1.5-122B · #1"),
+                Some("colab")
+            ),
+            "[colab] ornith-ai/Ornith-1.5-122B · #1"
+        );
+        assert_eq!(
+            format_peek_source_display("qwen4", Some("qwen4 · #2"), None),
+            "qwen4 · #2"
+        );
+    }
+
+    #[test]
+    fn fleet_strip_node_filter_matches_local_and_remote_streams() {
+        assert!(stream_matches_node_filter("qwen4#1", None, None));
+        assert!(stream_matches_node_filter("qwen4#1", None, Some("local")));
+        assert!(!stream_matches_node_filter(
+            "colab/model#2",
+            Some("colab"),
+            Some("local")
+        ));
+        assert!(stream_matches_node_filter(
+            "colab/model#2",
+            Some("colab"),
+            Some("COLAB")
+        ));
+        assert!(stream_matches_node_filter(
+            "nyx/gemma-4#3",
+            None,
+            Some("NYX")
+        ));
+        assert!(!stream_matches_node_filter(
+            "nyx/gemma-4#3",
+            Some("nyx"),
+            Some("colab")
+        ));
     }
 }

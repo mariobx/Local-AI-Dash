@@ -3,10 +3,14 @@
 use std::collections::BTreeMap;
 
 use local_ai_core::{
-    AppConfig, BackendHealth, BackendKind, BenchmarkRecord, DashboardSnapshot, HardwareSnapshot,
-    HistoryBucket, HostProfile, InferenceMetrics, MemoryHeadroom, ModelSlotInfo, ModelType,
-    RemoteNode, SlotResidencyStatus, TelemetrySample, UnifiedModelInfo, WakeLockMode,
-    WakeLockStatus,
+    AppConfig, BackendHealth, BackendKind, BenchmarkRecord, CloudSavingsEstimate,
+    CodingEvalSummary, CodingTaskBreakdown, DashboardSnapshot, HardwareSnapshot, HistoryBucket,
+    HostProfile, InferenceMetrics, LlmSpanRecord, LlmSpanSummary, MemoryHeadroom, ModelSlotInfo,
+    ModelType, RemoteNode, RemoteNodeStatus, SlotResidencyStatus, TelemetrySample,
+    TraceAnalyticsResponse, TraceBreakdownRow, TraceDetailResponse, TraceFacets,
+    TraceHardwareContext, TraceHardwarePoint, TraceTimeBucket, TracesListResponse,
+    UnifiedModelInfo, WakeLockMode, WakeLockStatus, default_cloud_price_tiers,
+    estimate_cloud_cost_usd,
 };
 use rust_glass::prelude::*;
 
@@ -18,6 +22,7 @@ use crate::tabs::models_settings::{
 use crate::tabs::performance::{PerfTabState, show_performance_tab};
 use crate::tabs::slots::{SlotsTabState, show_slots_tab};
 use crate::tabs::token_peek::{TokenPeekTabState, show_token_peek_fullscreen};
+use crate::tabs::traces::{TracesTabState, show_traces_tab};
 use crate::theme::{
     AccentPreset, BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, apply_theme, draw_ambient_backdrop, draw_header_stat_pill, draw_status_dot,
@@ -25,7 +30,7 @@ use crate::theme::{
     truncate_chars,
 };
 
-const TAB_COUNT: usize = 5;
+const TAB_COUNT: usize = 6;
 
 struct StatPillSpec {
     label: Option<&'static str>,
@@ -45,6 +50,7 @@ pub struct DashApp {
     peek_state: TokenPeekTabState,
     models_state: ModelsSettingsState,
     bench_state: BenchTabState,
+    traces_state: TracesTabState,
     client: Option<DaemonClientHandle>,
     demo_state: Option<LiveDataState>,
     waker_registered: bool,
@@ -58,10 +64,12 @@ impl DashApp {
             base_url: format!("http://127.0.0.1:{}", config.port),
         }];
         for rn in &config.remote_nodes {
-            nodes.push(NodeTarget {
-                name: rn.name.clone(),
-                base_url: rn.url.clone(),
-            });
+            if !rn.ephemeral {
+                nodes.push(NodeTarget {
+                    name: rn.name.clone(),
+                    base_url: rn.url.clone(),
+                });
+            }
         }
 
         let appearance = UiAppearanceState {
@@ -84,6 +92,7 @@ impl DashApp {
             peek_state: TokenPeekTabState::default(),
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
+            traces_state: TracesTabState::default(),
             client: Some(client),
             demo_state: None,
             waker_registered: false,
@@ -115,6 +124,7 @@ impl DashApp {
             peek_state: TokenPeekTabState::default(),
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
+            traces_state: TracesTabState::default(),
             client: None,
             demo_state: Some(build_demo_live_state()),
             waker_registered: true,
@@ -274,7 +284,8 @@ impl App for DashApp {
                 0 => "main_scroll_slots",
                 2 => "main_scroll_perf",
                 3 => "main_scroll_models",
-                _ => "main_scroll_bench",
+                4 => "main_scroll_bench",
+                _ => "main_scroll_traces",
             };
             region(ctx, "main_page", main_rect, |ui| {
                 ScrollArea::new()
@@ -286,8 +297,7 @@ impl App for DashApp {
                         2 => show_performance_tab(
                             ui,
                             &mut self.perf_state,
-                            live.snapshot.as_ref(),
-                            &live.history,
+                            &live,
                             &mut pending_window,
                         ),
                         3 => show_models_settings_tab(
@@ -302,6 +312,7 @@ impl App for DashApp {
                         4 => {
                             show_benchmarks_tab(ui, &mut self.bench_state, &live, &mut pending_cmds)
                         }
+                        5 => show_traces_tab(ui, &mut self.traces_state, &live, &mut pending_cmds),
                         _ => {}
                     });
             });
@@ -312,12 +323,23 @@ impl App for DashApp {
         let slots_count = snap.map(|s| s.slots.len()).unwrap_or(0);
         let models_count = snap.map(|s| s.models.len()).unwrap_or(0);
         let bench_count = live.benchmarks.len();
+        let traces_count = live
+            .trace_analytics
+            .as_ref()
+            .map(|a| a.total_calls)
+            .or_else(|| live.traces_list.as_ref().map(|t| t.total))
+            .unwrap_or(0);
         let tabs: [(Icon, &str, Option<usize>); TAB_COUNT] = [
             (Icon::Flash, "Slots", Some(slots_count)),
             (Icon::Eye, "Peek", None),
             (Icon::Sliders, "Performance", None),
             (Icon::Layers, "Models", Some(models_count)),
             (Icon::Star, "Benchmarks", Some(bench_count)),
+            (
+                Icon::Search,
+                "Traces",
+                (traces_count > 0).then_some(traces_count),
+            ),
         ];
 
         let active_model = snap
@@ -644,7 +666,11 @@ impl App for DashApp {
         // Handle Add/Remove Remote Node edits cleanly and persist in live mode
         if let Some(action) = self.models_state.node_action.take() {
             match action {
-                NodeEditAction::Add { name, url } => {
+                NodeEditAction::Add {
+                    name,
+                    url,
+                    ephemeral,
+                } => {
                     let valid_scheme =
                         url.starts_with("http://") || url.starts_with("https://");
                     if !valid_scheme {
@@ -652,17 +678,32 @@ impl App for DashApp {
                             Some(Icon::Warning),
                             "Node URL must start with http:// or https://",
                         );
+                    } else if self
+                        .config
+                        .remote_nodes
+                        .iter()
+                        .any(|r| r.name.eq_ignore_ascii_case(&name))
+                    {
+                        ctx.toast(
+                            Some(Icon::Warning),
+                            format!("Node '{name}' already exists"),
+                        );
                     } else {
                         self.config.remote_nodes.push(RemoteNode {
                             name: name.clone(),
                             url: url.clone(),
+                            ephemeral,
+                            api_key_env: None,
                         });
-                        self.nodes.push(NodeTarget {
-                            name: name.clone(),
-                            base_url: url,
-                        });
+                        if !ephemeral {
+                            self.nodes.push(NodeTarget {
+                                name: name.clone(),
+                                base_url: url,
+                            });
+                        }
                         self.models_state.new_node_name.clear();
                         self.models_state.new_node_url.clear();
+                        self.models_state.new_node_ephemeral = false;
                         if self.client.is_some() {
                             let path = AppConfig::default_config_path();
                             if let Err(err) = self.config.save(&path) {
@@ -673,16 +714,45 @@ impl App for DashApp {
                             } else {
                                 ctx.toast(Some(Icon::Check), format!("Added node '{name}'"));
                             }
+                        } else if let Some(ref mut demo) = self.demo_state
+                            && let Some(ref mut snap) = demo.snapshot
+                        {
+                            snap.remote_nodes.push(RemoteNodeStatus {
+                                name: name.clone(),
+                                url: self
+                                    .config
+                                    .remote_nodes
+                                    .last()
+                                    .map(|n| n.url.clone())
+                                    .unwrap_or_default(),
+                                ephemeral,
+                                dynamic: false,
+                                online: false,
+                                latency_ms: 0.0,
+                                models: Vec::new(),
+                                active_requests: 0,
+                                decode_tps: 0.0,
+                                error: None,
+                            });
                         }
                     }
                 }
-                NodeEditAction::Remove(idx) => {
-                    if idx > 0 && idx < self.nodes.len() {
-                        let removed = self.nodes.remove(idx);
-                        let remote_idx = idx - 1;
-                        if remote_idx < self.config.remote_nodes.len() {
-                            self.config.remote_nodes.remove(remote_idx);
-                        }
+                NodeEditAction::Remove(name) => {
+                    let removed_cfg = self
+                        .config
+                        .remote_nodes
+                        .iter()
+                        .position(|r| r.name.eq_ignore_ascii_case(&name))
+                        .map(|i| self.config.remote_nodes.remove(i));
+                    if let Some(pos) = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, n)| n.name.eq_ignore_ascii_case(&name))
+                        .map(|(i, _)| i)
+                    {
+                        self.nodes.remove(pos);
                         if self.selected_node >= self.nodes.len() {
                             self.selected_node = 0;
                             if let Some(local) = self.nodes.first() {
@@ -691,9 +761,11 @@ impl App for DashApp {
                                     base_url: local.base_url.clone(),
                                 });
                             }
-                        } else if self.selected_node > idx {
+                        } else if self.selected_node > pos {
                             self.selected_node -= 1;
                         }
+                    }
+                    if let Some(removed) = removed_cfg {
                         if self.client.is_some() {
                             let path = AppConfig::default_config_path();
                             if let Err(err) = self.config.save(&path) {
@@ -707,6 +779,11 @@ impl App for DashApp {
                                     format!("Removed node '{}'", removed.name),
                                 );
                             }
+                        } else if let Some(ref mut demo) = self.demo_state
+                            && let Some(ref mut snap) = demo.snapshot
+                        {
+                            snap.remote_nodes
+                                .retain(|r| !r.name.eq_ignore_ascii_case(&removed.name));
                         }
                     }
                 }
@@ -724,6 +801,7 @@ impl App for DashApp {
                     demo.peek_buffers.remove(m);
                     demo.peek_model_tps.remove(m);
                     demo.peek_labels.remove(m);
+                    demo.peek_nodes.remove(m);
                     if demo.peek_model == *m {
                         demo.peek_buffer.clear();
                         demo.peek_tps = 0.0;
@@ -734,6 +812,7 @@ impl App for DashApp {
                     demo.peek_buffers.clear();
                     demo.peek_model_tps.clear();
                     demo.peek_labels.clear();
+                    demo.peek_nodes.clear();
                 }
             }
         }
@@ -767,6 +846,15 @@ impl App for DashApp {
                         if let Some(ref mut demo) = self.demo_state {
                             demo.current_window = win;
                         }
+                    }
+                    ClientCommand::ExportTraces { format, .. } => {
+                        ctx.toast(
+                            Some(Icon::Check),
+                            format!("Demo: exported traces as {}", format.to_ascii_uppercase()),
+                        );
+                    }
+                    ClientCommand::PruneTraces { .. } => {
+                        ctx.toast(Some(Icon::Info), "Demo: trace retention prune simulated");
                     }
                     _ => {}
                 }
@@ -859,6 +947,22 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
             decode_tps: 48.6,
             prefill_tps: 1120.0,
             active_requests: 1,
+            node: None,
+            ephemeral: false,
+        },
+        ModelSlotInfo {
+            id: "gpu-tunnel/demo-org/Remote-122B".to_string(),
+            display_name: "demo-org/Remote-122B".to_string(),
+            backend: BackendKind::Remote,
+            status: SlotResidencyStatus::Hot,
+            vram_gb: 0.0,
+            size_gb: 0.0,
+            context_length: Some(32768),
+            decode_tps: 38.4,
+            prefill_tps: 640.0,
+            active_requests: 1,
+            node: Some("gpu-tunnel".to_string()),
+            ephemeral: true,
         },
         ModelSlotInfo {
             id: "ling".to_string(),
@@ -871,6 +975,8 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
             decode_tps: 0.0,
             prefill_tps: 0.0,
             active_requests: 0,
+            node: None,
+            ephemeral: false,
         },
         ModelSlotInfo {
             id: "qwen3:8b".to_string(),
@@ -883,6 +989,8 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
             decode_tps: 0.0,
             prefill_tps: 0.0,
             active_requests: 0,
+            node: None,
+            ephemeral: false,
         },
     ];
 
@@ -907,6 +1015,9 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
         aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
         description: desc.to_string(),
         model_type: ModelType::Chat,
+        node: None,
+        ephemeral: false,
+        online: Some(true),
     };
 
     let models = vec![
@@ -982,6 +1093,64 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
             &["qwen3"],
             "Qwen3 8B Q4_K_M local Ollama model",
         ),
+        UnifiedModelInfo {
+            id: "gpu-tunnel/demo-org/Remote-122B".to_string(),
+            object: "model".to_string(),
+            created: 1_766_400_000,
+            owned_by: BackendKind::Remote,
+            backend: BackendKind::Remote,
+            backend_online: true,
+            loaded: true,
+            available: true,
+            upstream_id: "demo-org/Remote-122B".to_string(),
+            folder: None,
+            size_gb: 0.0,
+            aliases: Vec::new(),
+            description: "Remote GPU node gpu-tunnel (ephemeral)".to_string(),
+            model_type: ModelType::Chat,
+            node: Some("gpu-tunnel".to_string()),
+            ephemeral: true,
+            online: Some(true),
+        },
+    ];
+
+    let remote_nodes = vec![
+        RemoteNodeStatus {
+            name: "gpu-tunnel".to_string(),
+            url: "http://127.0.0.1:8000/v1".to_string(),
+            ephemeral: true,
+            dynamic: true,
+            online: true,
+            latency_ms: 14.0,
+            models: vec!["demo-org/Remote-122B".to_string()],
+            active_requests: 1,
+            decode_tps: 38.4,
+            error: None,
+        },
+        RemoteNodeStatus {
+            name: "burst-gpu".to_string(),
+            url: "http://127.0.0.1:8001/v1".to_string(),
+            ephemeral: true,
+            dynamic: true,
+            online: false,
+            latency_ms: 0.0,
+            models: Vec::new(),
+            active_requests: 0,
+            decode_tps: 0.0,
+            error: None,
+        },
+        RemoteNodeStatus {
+            name: "GPU Box".to_string(),
+            url: "http://100.64.0.10:11435".to_string(),
+            ephemeral: false,
+            dynamic: false,
+            online: true,
+            latency_ms: 8.0,
+            models: vec!["gemma-4-26b".to_string()],
+            active_requests: 0,
+            decode_tps: 0.0,
+            error: None,
+        },
     ];
 
     let snapshot = DashboardSnapshot {
@@ -1025,6 +1194,7 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
         backends,
         slots,
         models,
+        remote_nodes,
     };
 
     // 60 realistic history buckets spanning 15 minutes
@@ -1260,6 +1430,198 @@ pub(crate) fn build_demo_live_state() -> LiveDataState {
             tags: Vec::new(),
             last_tested: "2026-12-22T22:50:00Z".to_string(),
         },
+        BenchmarkRecord {
+            engine: "remote:gpu-tunnel".to_string(),
+            model_id: "gpu-tunnel/demo-org/Remote-122B".to_string(),
+            display_name: "Remote-122B (gpu-tunnel)".to_string(),
+            quant: "EPHEMERAL".to_string(),
+            size_gb: 0.0,
+            context_tested: 32768,
+            total_tokens: 256,
+            decode_tok_s: 38.4,
+            prefill_tok_s: 0.0,
+            ttft_ms: 285.0,
+            elapsed_s: 6.95,
+            draft_accept_pct: 0.0,
+            peak_mem_gb: 0.0,
+            avg_power_w: 0.0,
+            tok_per_w: 0.0,
+            joules_per_tok: 0.0,
+            status: "PASSED".to_string(),
+            error: String::new(),
+            tags: vec!["remote".to_string(), "ephemeral".to_string()],
+            last_tested: "2026-12-23T17:00:00Z".to_string(),
+        },
+    ];
+
+    let mut qwen4_tasks = BTreeMap::new();
+    qwen4_tasks.insert(
+        "fix".to_string(),
+        CodingTaskBreakdown {
+            runs: 6,
+            attempt_1_pass_rate: 0.833,
+            final_pass_rate: 1.0,
+            avg_attempts: 1.17,
+            avg_effective_tok_s: 44.8,
+            profile_score: Some(0.86),
+        },
+    );
+    qwen4_tasks.insert(
+        "code".to_string(),
+        CodingTaskBreakdown {
+            runs: 5,
+            attempt_1_pass_rate: 0.80,
+            final_pass_rate: 0.80,
+            avg_attempts: 1.40,
+            avg_effective_tok_s: 41.2,
+            profile_score: Some(0.84),
+        },
+    );
+    qwen4_tasks.insert(
+        "test".to_string(),
+        CodingTaskBreakdown {
+            runs: 3,
+            attempt_1_pass_rate: 1.0,
+            final_pass_rate: 1.0,
+            avg_attempts: 1.0,
+            avg_effective_tok_s: 47.0,
+            profile_score: Some(0.82),
+        },
+    );
+    qwen4_tasks.insert(
+        "security".to_string(),
+        CodingTaskBreakdown {
+            runs: 0,
+            attempt_1_pass_rate: 0.0,
+            final_pass_rate: 0.0,
+            avg_attempts: 0.0,
+            avg_effective_tok_s: 0.0,
+            profile_score: Some(0.88),
+        },
+    );
+
+    let mut remote_tasks = BTreeMap::new();
+    remote_tasks.insert(
+        "fix".to_string(),
+        CodingTaskBreakdown {
+            runs: 5,
+            attempt_1_pass_rate: 0.80,
+            final_pass_rate: 1.0,
+            avg_attempts: 1.2,
+            avg_effective_tok_s: 36.1,
+            profile_score: Some(0.92),
+        },
+    );
+    remote_tasks.insert(
+        "security".to_string(),
+        CodingTaskBreakdown {
+            runs: 4,
+            attempt_1_pass_rate: 1.0,
+            final_pass_rate: 1.0,
+            avg_attempts: 1.0,
+            avg_effective_tok_s: 34.8,
+            profile_score: Some(0.93),
+        },
+    );
+    remote_tasks.insert(
+        "architecture".to_string(),
+        CodingTaskBreakdown {
+            runs: 3,
+            attempt_1_pass_rate: 0.667,
+            final_pass_rate: 1.0,
+            avg_attempts: 1.33,
+            avg_effective_tok_s: 33.4,
+            profile_score: Some(0.91),
+        },
+    );
+    remote_tasks.insert(
+        "code".to_string(),
+        CodingTaskBreakdown {
+            runs: 2,
+            attempt_1_pass_rate: 1.0,
+            final_pass_rate: 1.0,
+            avg_attempts: 1.0,
+            avg_effective_tok_s: 37.5,
+            profile_score: Some(0.92),
+        },
+    );
+
+    let mut ling_tasks = BTreeMap::new();
+    ling_tasks.insert(
+        "markdown".to_string(),
+        CodingTaskBreakdown {
+            runs: 4,
+            attempt_1_pass_rate: 0.75,
+            final_pass_rate: 1.0,
+            avg_attempts: 1.25,
+            avg_effective_tok_s: 69.0,
+            profile_score: Some(0.78),
+        },
+    );
+    ling_tasks.insert(
+        "test".to_string(),
+        CodingTaskBreakdown {
+            runs: 2,
+            attempt_1_pass_rate: 0.50,
+            final_pass_rate: 0.50,
+            avg_attempts: 1.50,
+            avg_effective_tok_s: 64.0,
+            profile_score: Some(0.72),
+        },
+    );
+
+    let coding_evals = vec![
+        CodingEvalSummary {
+            model_id: "Remote-122B".to_string(),
+            display_name: "Remote-122B".to_string(),
+            aliases: vec!["demo-org/Remote-122B".to_string()],
+            runs: 14,
+            attempt_1_pass_rate: 0.857,
+            final_pass_rate: 0.929,
+            avg_attempts: 1.14,
+            avg_effective_tok_s: 35.4,
+            total_output_tokens: 18_420,
+            by_task: remote_tasks,
+            best_tasks: vec!["security".to_string(), "fix".to_string()],
+            last_run: Some("2026-12-23T17:12:00Z".to_string()),
+            profile_notes: Some("Strong multi-file refactor and security audit accuracy on remote GPU.".to_string()),
+            profile_source: Some("empirical".to_string()),
+            prefer_no_think: Some(false),
+        },
+        CodingEvalSummary {
+            model_id: "qwen4".to_string(),
+            display_name: "Qwen4 35B-A3B MoE".to_string(),
+            aliases: vec!["qwen4-35b".to_string()],
+            runs: 14,
+            attempt_1_pass_rate: 0.857,
+            final_pass_rate: 0.929,
+            avg_attempts: 1.21,
+            avg_effective_tok_s: 44.0,
+            total_output_tokens: 15_100,
+            by_task: qwen4_tasks,
+            best_tasks: vec!["test".to_string(), "fix".to_string()],
+            last_run: Some("2026-12-23T16:40:00Z".to_string()),
+            profile_notes: Some("Fast local MoE default for fixes and unit tests.".to_string()),
+            profile_source: Some("empirical".to_string()),
+            prefer_no_think: Some(false),
+        },
+        CodingEvalSummary {
+            model_id: "ling".to_string(),
+            display_name: "Strata Ling 3.2 Air".to_string(),
+            aliases: vec!["ling-air".to_string()],
+            runs: 6,
+            attempt_1_pass_rate: 0.667,
+            final_pass_rate: 0.833,
+            avg_attempts: 1.33,
+            avg_effective_tok_s: 67.3,
+            total_output_tokens: 4_890,
+            by_task: ling_tasks,
+            best_tasks: vec!["markdown".to_string()],
+            last_run: Some("2026-12-23T15:05:00Z".to_string()),
+            profile_notes: Some("Ultra-fast docs and boilerplate generation.".to_string()),
+            profile_source: Some("prior".to_string()),
+            prefer_no_think: Some(true),
+        },
     ];
 
     let demo_peek = "\
@@ -1296,26 +1658,333 @@ def _check_atheris() -> dict[str, Any]:
 Verification passed across **all 11 local models** with zero memory growth and low first-token latency."
         .to_string();
     let mut peek_buffers = BTreeMap::new();
-    peek_buffers.insert("qwen4".to_string(), demo_peek.clone());
+    peek_buffers.insert("gpu-tunnel/demo-org/Remote-122B".to_string(), demo_peek.clone());
     peek_buffers.insert(
-        "ling".to_string(),
-        "Strata speculative decoding active with clean prompt reuse and low first-token latency across the local router.".to_string(),
+        "qwen4".to_string(),
+        "Local Unsloth decoding active with clean prompt reuse and low first-token latency across the local router.".to_string(),
     );
     let mut peek_model_tps = BTreeMap::new();
+    peek_model_tps.insert("gpu-tunnel/demo-org/Remote-122B".to_string(), 38.4);
     peek_model_tps.insert("qwen4".to_string(), 48.6);
-    peek_model_tps.insert("ling".to_string(), 74.8);
+    let mut peek_labels = BTreeMap::new();
+    peek_labels.insert(
+        "gpu-tunnel/demo-org/Remote-122B".to_string(),
+        "[gpu-tunnel] demo-org/Remote-122B".to_string(),
+    );
+    let mut peek_nodes = BTreeMap::new();
+    peek_nodes.insert(
+        "gpu-tunnel/demo-org/Remote-122B".to_string(),
+        "gpu-tunnel".to_string(),
+    );
+
+    let demo_trace_ts = (snapshot.ts_epoch * 1000.0) as i64 - 45_000;
+    let demo_spans = vec![
+        LlmSpanRecord {
+            span_id: "a1b2c3d400000001".to_string(),
+            trace_id: "00112233445566778899aabbccddeeff".to_string(),
+            parent_span_id: None,
+            span_name: "Agent.Plan".to_string(),
+            span_kind: "AGENT".to_string(),
+            project_name: "local-ai-dash".to_string(),
+            started_at_ms: demo_trace_ts,
+            ended_at_ms: demo_trace_ts + 3_400,
+            latency_ms: 3400.0,
+            ttft_ms: Some(165.0),
+            decode_tps: Some(48.6),
+            node: "local".to_string(),
+            provider: "unsloth".to_string(),
+            model: "qwen4".to_string(),
+            asked_model: "qwen4".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            error_message: None,
+            prompt_tokens: 1_840,
+            completion_tokens: 412,
+            reasoning_tokens: 128,
+            total_tokens: 2_252,
+            input_messages_json: r#"[{"role":"system","content":"You are a meticulous Rust systems engineer."},{"role":"user","content":"Audit the SQLite FTS5 indexing path for lock contention."}]"#.to_string(),
+            output_content: "Batching FTS5 deletes and inserts inside the same WAL transaction eliminates write amplification and keeps lock duration under 0.4ms.".to_string(),
+            reasoning_content: "Checking WAL mode + prepare_cached inside transaction. Keeping FTS updates off the proxy hot path via bounded mpsc guarantees zero tail-latency impact.".to_string(),
+            tool_calls_json: r#"[{"id":"call_audit_1","name":"read_file","arguments":"{\"path\":\"crates/local-ai-core/src/traces.rs\",\"start_line\":380}"}]"#.to_string(),
+            attributes_json: r#"{"openinference.span.kind":"AGENT","llm.invocation_parameters":"{\"temperature\":0.2,\"stream\":true}"}"#.to_string(),
+            source: "proxy".to_string(),
+        },
+        LlmSpanRecord {
+            span_id: "a1b2c3d400000002".to_string(),
+            trace_id: "00112233445566778899aabbccddeeff".to_string(),
+            parent_span_id: Some("a1b2c3d400000001".to_string()),
+            span_name: "ChatCompletion".to_string(),
+            span_kind: "LLM".to_string(),
+            project_name: "local-ai-dash".to_string(),
+            started_at_ms: demo_trace_ts + 420,
+            ended_at_ms: demo_trace_ts + 2_680,
+            latency_ms: 2260.0,
+            ttft_ms: Some(245.0),
+            decode_tps: Some(38.4),
+            node: "gpu-tunnel".to_string(),
+            provider: "remote:gpu-tunnel".to_string(),
+            model: "demo-org/Remote-122B".to_string(),
+            asked_model: "gpu-tunnel/demo-org/Remote-122B".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            error_message: None,
+            prompt_tokens: 3_200,
+            completion_tokens: 680,
+            reasoning_tokens: 210,
+            total_tokens: 3_880,
+            input_messages_json: r#"[{"role":"user","content":"Generate FTS5 query sanitizer edge-case tests."}]"#.to_string(),
+            output_content: "Added 6 sanitizer tests covering punctuation, quotes, multi-word AND prefix queries, and LIKE fallback.".to_string(),
+            reasoning_content: "Double quotes inside FTS5 tokens must be doubled to avoid syntax errors on pasted Rust paths.".to_string(),
+            tool_calls_json: "[]".to_string(),
+            attributes_json: r#"{"openinference.span.kind":"LLM","local_ai.node":"gpu-tunnel"}"#.to_string(),
+            source: "proxy".to_string(),
+        },
+        LlmSpanRecord {
+            span_id: "a1b2c3d400000003".to_string(),
+            trace_id: "00112233445566778899aabbccddeeff".to_string(),
+            parent_span_id: Some("a1b2c3d400000001".to_string()),
+            span_name: "Verify.Tool".to_string(),
+            span_kind: "TOOL".to_string(),
+            project_name: "local-ai-dash".to_string(),
+            started_at_ms: demo_trace_ts + 2_720,
+            ended_at_ms: demo_trace_ts + 3_320,
+            latency_ms: 600.0,
+            ttft_ms: Some(92.0),
+            decode_tps: Some(74.8),
+            node: "local".to_string(),
+            provider: "strata".to_string(),
+            model: "ling".to_string(),
+            asked_model: "ling".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            error_message: None,
+            prompt_tokens: 640,
+            completion_tokens: 180,
+            reasoning_tokens: 0,
+            total_tokens: 820,
+            input_messages_json: r#"[{"role":"user","content":"Summarize cargo test output."}]"#.to_string(),
+            output_content: "All 32 unit tests passed in 0.03s.".to_string(),
+            reasoning_content: String::new(),
+            tool_calls_json: "[]".to_string(),
+            attributes_json: r#"{"openinference.span.kind":"TOOL"}"#.to_string(),
+            source: "otlp_ingest".to_string(),
+        },
+    ];
+    let demo_summaries: Vec<LlmSpanSummary> = demo_spans
+        .iter()
+        .map(|s| LlmSpanSummary {
+            span_id: s.span_id.clone(),
+            trace_id: s.trace_id.clone(),
+            parent_span_id: s.parent_span_id.clone(),
+            span_name: s.span_name.clone(),
+            span_kind: s.span_kind.clone(),
+            project_name: s.project_name.clone(),
+            started_at_ms: s.started_at_ms,
+            ended_at_ms: s.ended_at_ms,
+            latency_ms: s.latency_ms,
+            ttft_ms: s.ttft_ms,
+            decode_tps: s.decode_tps,
+            node: s.node.clone(),
+            provider: s.provider.clone(),
+            model: s.model.clone(),
+            asked_model: s.asked_model.clone(),
+            status_code: s.status_code,
+            status_ok: s.status_ok,
+            error_message: s.error_message.clone(),
+            prompt_tokens: s.prompt_tokens,
+            completion_tokens: s.completion_tokens,
+            reasoning_tokens: s.reasoning_tokens,
+            total_tokens: s.total_tokens,
+            has_reasoning: !s.reasoning_content.is_empty(),
+            has_tool_calls: s.tool_calls_json != "[]",
+            source: s.source.clone(),
+            input_preview: "Audit the SQLite FTS5 indexing path for lock contention.".to_string(),
+            output_preview: s.output_content.clone(),
+        })
+        .collect();
+    let demo_hw_ctx = TraceHardwareContext {
+        sample_count: 4,
+        avg_gpu_temp_c: 67.4,
+        peak_gpu_temp_c: 70.1,
+        avg_power_w: 82.5,
+        peak_power_w: 89.0,
+        avg_gpu_busy_pct: 74.2,
+        peak_gpu_busy_pct: 84.0,
+        avg_vram_used_gb: 6.8,
+        avg_gtt_used_gb: 14.9,
+        total_mem_gb: 54.7,
+        avg_mem_used_pct: 39.7,
+        avg_load_1m: 2.14,
+        avg_decode_tps: 48.6,
+        peak_decode_tps: 54.2,
+        samples: vec![TraceHardwarePoint {
+            ts_ms: demo_trace_ts,
+            gpu_temp_c: 67.4,
+            power_w: 82.5,
+            gpu_busy_pct: 74.2,
+            vram_used_gb: 6.8,
+            gtt_used_gb: 14.9,
+            total_mem_gb: 54.7,
+            load_1m: 2.14,
+            decode_tps: 48.6,
+        }],
+    };
+    let demo_prompt_total = 142_800u64;
+    let demo_comp_total = 48_600u64;
+    let demo_cloud_savings: Vec<CloudSavingsEstimate> = default_cloud_price_tiers()
+        .into_iter()
+        .map(|t| CloudSavingsEstimate {
+            estimated_usd: estimate_cloud_cost_usd(
+                demo_prompt_total,
+                demo_comp_total,
+                t.input_per_1m_usd,
+                t.output_per_1m_usd,
+            ),
+            tier_id: t.id,
+            label: t.label,
+            input_per_1m_usd: t.input_per_1m_usd,
+            output_per_1m_usd: t.output_per_1m_usd,
+        })
+        .collect();
+    let traces_list = Some(TracesListResponse {
+        total: 42,
+        limit: 100,
+        offset: 0,
+        spans: demo_summaries,
+        facets: TraceFacets {
+            nodes: vec!["local".to_string(), "gpu-tunnel".to_string(), "GPU Box".to_string()],
+            models: vec![
+                "qwen4".to_string(),
+                "demo-org/Remote-122B".to_string(),
+                "ling".to_string(),
+            ],
+            projects: vec!["local-ai-dash".to_string()],
+        },
+    });
+    let trace_analytics = Some(TraceAnalyticsResponse {
+        window: "24h".to_string(),
+        total_calls: 42,
+        error_calls: 1,
+        error_rate_pct: 2.4,
+        prompt_tokens: demo_prompt_total,
+        completion_tokens: demo_comp_total,
+        reasoning_tokens: 14_200,
+        total_tokens: demo_prompt_total + demo_comp_total,
+        p50_latency_ms: 1480.0,
+        p95_latency_ms: 3620.0,
+        p50_ttft_ms: 185.0,
+        avg_decode_tps: 46.8,
+        by_node: vec![
+            TraceBreakdownRow {
+                key: "local".to_string(),
+                calls: 28,
+                error_calls: 0,
+                error_rate_pct: 0.0,
+                prompt_tokens: 82_000,
+                completion_tokens: 28_400,
+                reasoning_tokens: 7_200,
+                total_tokens: 110_400,
+                avg_latency_ms: 1290.0,
+                p50_latency_ms: 1180.0,
+                avg_ttft_ms: 158.0,
+                avg_decode_tps: 51.4,
+            },
+            TraceBreakdownRow {
+                key: "gpu-tunnel".to_string(),
+                calls: 14,
+                error_calls: 1,
+                error_rate_pct: 7.1,
+                prompt_tokens: 60_800,
+                completion_tokens: 20_200,
+                reasoning_tokens: 7_000,
+                total_tokens: 81_000,
+                avg_latency_ms: 2140.0,
+                p50_latency_ms: 2020.0,
+                avg_ttft_ms: 242.0,
+                avg_decode_tps: 38.4,
+            },
+        ],
+        by_model: vec![
+            TraceBreakdownRow {
+                key: "qwen4".to_string(),
+                calls: 22,
+                error_calls: 0,
+                error_rate_pct: 0.0,
+                prompt_tokens: 68_000,
+                completion_tokens: 23_400,
+                reasoning_tokens: 7_200,
+                total_tokens: 91_400,
+                avg_latency_ms: 1420.0,
+                p50_latency_ms: 1360.0,
+                avg_ttft_ms: 170.0,
+                avg_decode_tps: 48.6,
+            },
+            TraceBreakdownRow {
+                key: "demo-org/Remote-122B".to_string(),
+                calls: 14,
+                error_calls: 1,
+                error_rate_pct: 7.1,
+                prompt_tokens: 60_800,
+                completion_tokens: 20_200,
+                reasoning_tokens: 7_000,
+                total_tokens: 81_000,
+                avg_latency_ms: 2140.0,
+                p50_latency_ms: 2020.0,
+                avg_ttft_ms: 242.0,
+                avg_decode_tps: 38.4,
+            },
+            TraceBreakdownRow {
+                key: "ling".to_string(),
+                calls: 6,
+                error_calls: 0,
+                error_rate_pct: 0.0,
+                prompt_tokens: 14_000,
+                completion_tokens: 5_000,
+                reasoning_tokens: 0,
+                total_tokens: 19_000,
+                avg_latency_ms: 680.0,
+                p50_latency_ms: 620.0,
+                avg_ttft_ms: 112.0,
+                avg_decode_tps: 74.8,
+            },
+        ],
+        series: (0..8)
+            .map(|i| TraceTimeBucket {
+                bucket_start_ms: demo_trace_ts - (7 - i) * 3_600_000,
+                calls: (4 + (i % 5)) as usize,
+                error_calls: usize::from(i == 5),
+                prompt_tokens: (12_000 + i * 2_400) as u64,
+                completion_tokens: (4_200 + (i % 4) * 1_600) as u64,
+                reasoning_tokens: (1_200 + (i % 3) * 600) as u64,
+                avg_decode_tps: 44.0 + (i as f64) * 0.8,
+                avg_latency_ms: 1300.0 + (i as f64) * 90.0,
+            })
+            .collect(),
+        cloud_savings: demo_cloud_savings,
+    });
+    let selected_trace_detail = Some(TraceDetailResponse {
+        trace_id: "00112233445566778899aabbccddeeff".to_string(),
+        spans: demo_spans,
+        hardware: Some(demo_hw_ctx),
+    });
 
     LiveDataState {
         snapshot: Some(snapshot),
         history,
         current_window: "15m".to_string(),
         benchmarks,
+        coding_evals,
+        coding_evals_total: 34,
+        traces_list,
+        trace_analytics,
+        selected_trace_detail,
         peek_buffer: demo_peek,
-        peek_model: "qwen4".to_string(),
-        peek_tps: 48.6,
+        peek_model: "gpu-tunnel/demo-org/Remote-122B".to_string(),
+        peek_tps: 38.4,
         peek_buffers,
         peek_model_tps,
-        peek_labels: BTreeMap::new(),
+        peek_labels,
+        peek_nodes,
         connected: true,
         last_error: None,
         quick_prompt_output: String::new(),

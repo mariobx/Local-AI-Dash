@@ -1,18 +1,23 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use local_ai_core::{
-    AppConfig, BackendKind, DashboardSnapshot, HardwareSnapshot, HostProfile, InferenceMetrics,
-    MemoryHeadroom, ModelRegistry, StreamEvent, TelemetryCollector, TelemetryStore,
+    AppConfig, BackendKind, CodingEvalsResponse, DashboardSnapshot, HardwareSnapshot, HostProfile,
+    InferenceMetrics, LlmSpanRecord, MemoryHeadroom, ModelRegistry, StreamEvent,
+    TelemetryCollector, TelemetryStore, load_coding_evals_and_profiles,
 };
-use tokio::sync::{RwLock, broadcast, watch};
+use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tracing::{info, warn};
 
-use crate::backends::{BackendProber, ProbeSnapshot};
+use crate::backends::{
+    BackendProber, ProbeSnapshot, RemoteNodeProber, build_remote_unified_models,
+};
 use crate::wakelock::WakeLockManager;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -62,7 +67,7 @@ impl RuntimeMetrics {
             match backend {
                 BackendKind::Strata => self.strata_decode_tps = model_tps,
                 BackendKind::Ollama => self.ollama_decode_tps = model_tps,
-                BackendKind::Unsloth | BackendKind::LlamaServer => {}
+                BackendKind::Unsloth | BackendKind::LlamaServer | BackendKind::Remote => {}
             }
         }
         model_tps
@@ -131,7 +136,7 @@ impl RuntimeMetrics {
                         self.ollama_decode_tps = model_sum;
                     }
                 }
-                BackendKind::Unsloth | BackendKind::LlamaServer => {}
+                BackendKind::Unsloth | BackendKind::LlamaServer | BackendKind::Remote => {}
             }
         }
         req_tps
@@ -206,19 +211,40 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
+#[derive(Debug, Default)]
+struct CodingEvalCache {
+    evals_sig: Option<(u64, u64)>,
+    profiles_sig: Option<(u64, u64)>,
+    cached: Option<CodingEvalsResponse>,
+}
+
+fn file_mtime_sig(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
 pub struct DaemonState {
     pub config: AppConfig,
     pub registry: ModelRegistry,
     pub client: reqwest::Client,
     pub prober: BackendProber,
+    pub remote_prober: RemoteNodeProber,
     pub store: Arc<Mutex<TelemetryStore>>,
     pub collector: Arc<Mutex<TelemetryCollector>>,
     pub host_profile: HostProfile,
     pub wake_lock: WakeLockManager,
     pub events_tx: broadcast::Sender<StreamEvent>,
+    pub trace_tx: mpsc::Sender<LlmSpanRecord>,
     pub latest_hardware: Arc<RwLock<HardwareSnapshot>>,
     pub latest_snapshot: Arc<RwLock<Option<DashboardSnapshot>>>,
     pub runtime: Arc<Mutex<RuntimeMetrics>>,
+    coding_eval_cache: Mutex<CodingEvalCache>,
     next_request_seq: AtomicU64,
 }
 
@@ -238,22 +264,92 @@ impl DaemonState {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let prober = BackendProber::new();
+        let remote_prober = RemoteNodeProber::new();
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let store = Arc::new(Mutex::new(store));
+        let (trace_tx, mut trace_rx) = mpsc::channel::<LlmSpanRecord>(1024);
+
+        // Background trace writer persists spans off the proxy request hot path.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let store_writer = Arc::clone(&store);
+            handle.spawn(async move {
+                while let Some(first) = trace_rx.recv().await {
+                    let mut batch = Vec::with_capacity(16);
+                    batch.push(first);
+                    while batch.len() < 64 {
+                        match trace_rx.try_recv() {
+                            Ok(next) => batch.push(next),
+                            Err(_) => break,
+                        }
+                    }
+                    let store_c = Arc::clone(&store_writer);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut guard = store_c
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Err(err) = guard.insert_llm_spans_batch(&batch) {
+                            warn!(error = %err, count = batch.len(), "failed to persist LLM spans");
+                        }
+                    })
+                    .await;
+                }
+            });
+        }
 
         Self {
             config,
             registry,
             client,
             prober,
-            store: Arc::new(Mutex::new(store)),
+            remote_prober,
+            store,
             collector: Arc::new(Mutex::new(collector)),
             host_profile,
             wake_lock,
             events_tx,
+            trace_tx,
             latest_hardware: Arc::new(RwLock::new(initial_hw)),
             latest_snapshot: Arc::new(RwLock::new(None)),
             runtime: Arc::new(Mutex::new(RuntimeMetrics::default())),
+            coding_eval_cache: Mutex::new(CodingEvalCache::default()),
             next_request_seq: AtomicU64::new(1),
+        }
+    }
+
+    /// Loads aggregated coding evals + learned model profiles, automatically reloading
+    /// whenever `coding_evals.jsonl` or `model_profiles.json` changes on disk (mtime/size).
+    pub fn coding_evals_response(&self) -> CodingEvalsResponse {
+        let evals_path = &self.config.storage.coding_evals_path;
+        let profiles_path = &self.config.storage.model_profiles_path;
+        let evals_sig = file_mtime_sig(evals_path);
+        let profiles_sig = file_mtime_sig(profiles_path);
+
+        if let Ok(cache) = self.coding_eval_cache.lock()
+            && cache.evals_sig == evals_sig
+            && cache.profiles_sig == profiles_sig
+            && let Some(ref resp) = cache.cached
+        {
+            return resp.clone();
+        }
+
+        let (summaries, total_records) = load_coding_evals_and_profiles(evals_path, profiles_path);
+        let resp = CodingEvalsResponse {
+            total_records,
+            summaries,
+        };
+        if let Ok(mut cache) = self.coding_eval_cache.lock() {
+            cache.evals_sig = evals_sig;
+            cache.profiles_sig = profiles_sig;
+            cache.cached = Some(resp.clone());
+        }
+        resp
+    }
+
+    pub fn invalidate_coding_eval_cache(&self) {
+        if let Ok(mut cache) = self.coding_eval_cache.lock() {
+            cache.cached = None;
+            cache.evals_sig = None;
+            cache.profiles_sig = None;
         }
     }
 
@@ -284,13 +380,15 @@ impl DaemonState {
     }
 
     pub fn record_token_peek(&self, backend: BackendKind, model: &str, token: &str, done: bool) {
-        self.record_token_peek_for_request(backend, model, None, None, token, done);
+        self.record_token_peek_for_request(backend, model, None, None, None, token, done);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_token_peek_for_request(
         &self,
         backend: BackendKind,
         model: &str,
+        node: Option<&str>,
         request_id: Option<&str>,
         source_label: Option<&str>,
         token: &str,
@@ -323,6 +421,7 @@ impl DaemonState {
             done,
             request_id: request_id.map(str::to_string),
             source_label: source_label.map(str::to_string),
+            node: node.map(str::to_string),
         });
     }
 
@@ -341,6 +440,7 @@ impl DaemonState {
             model,
             None,
             None,
+            None,
             text,
             decode_tps,
             prefill_tps,
@@ -352,6 +452,7 @@ impl DaemonState {
         &self,
         backend: BackendKind,
         model: &str,
+        node: Option<&str>,
         request_id: Option<&str>,
         source_label: Option<&str>,
         text: &str,
@@ -372,7 +473,7 @@ impl DaemonState {
                     match backend {
                         BackendKind::Strata => rt.strata_decode_tps = decode_tps,
                         BackendKind::Ollama => rt.ollama_decode_tps = decode_tps,
-                        BackendKind::Unsloth | BackendKind::LlamaServer => {}
+                        BackendKind::Unsloth | BackendKind::LlamaServer | BackendKind::Remote => {}
                     }
                 }
                 if prefill_tps > 0.0 {
@@ -397,6 +498,7 @@ impl DaemonState {
                 done: true,
                 request_id: request_id.map(str::to_string),
                 source_label: source_label.map(str::to_string),
+                node: node.map(str::to_string),
             });
         }
     }
@@ -409,12 +511,14 @@ impl DaemonState {
         let headroom = MemoryHeadroom::from_hardware(&hardware);
         let wake_lock = self.wake_lock.status().await;
         let now_epoch = hardware.ts_epoch;
-        let models = self.registry.build_unified_model_list(
+        let mut models = self.registry.build_unified_model_list(
             self.config.models_dir.as_deref(),
             &probe.probes,
             now_epoch as i64,
         );
         let local_gguf_count = models.iter().filter(|m| m.available).count() as u32;
+        let mut remote_nodes = self.remote_prober.probe_all(&self.config, false).await;
+        models.extend(build_remote_unified_models(&remote_nodes, now_epoch as i64));
 
         let (ai_mem_gb, strata_mem_gb, ollama_mem_gb) = probe.total_ai_mem_gb();
 
@@ -443,6 +547,28 @@ impl DaemonState {
             )
         };
 
+        // Populate live in-flight request count and decode TPS on each remote node.
+        for rn in &mut remote_nodes {
+            let prefix = format!("{}/", rn.name.to_ascii_lowercase());
+            let mut reqs = 0u32;
+            let mut tps = 0.0f64;
+            for ((backend, model_key), &cnt) in &active_counts {
+                if *backend == BackendKind::Remote
+                    && model_key.to_ascii_lowercase().starts_with(&prefix)
+                {
+                    reqs = reqs.saturating_add(cnt);
+                }
+            }
+            let tps_prefix = format!("{}:{prefix}", BackendKind::Remote);
+            for (k, &v) in &model_decode_tps {
+                if k.to_ascii_lowercase().starts_with(&tps_prefix) && v > 0.0 {
+                    tps += v;
+                }
+            }
+            rn.active_requests = reqs;
+            rn.decode_tps = tps;
+        }
+
         let ms_per_tok = if decode_tps > 0.0 {
             1000.0 / decode_tps
         } else {
@@ -454,6 +580,7 @@ impl DaemonState {
             &active_counts,
             &model_decode_tps,
             &model_prefill_tps,
+            &remote_nodes,
         );
         // Backfill missing slot size_gb from scanned GGUF weights when backends omit memory stats
         // (Unsloth/llama-server router often report 0.0 even when 38+ GiB GTT is allocated).
@@ -501,7 +628,7 @@ impl DaemonState {
                 match s.backend {
                     BackendKind::Strata => strata += gb,
                     BackendKind::Ollama => ollama += gb,
-                    BackendKind::Unsloth | BackendKind::LlamaServer => {}
+                    BackendKind::Unsloth | BackendKind::LlamaServer | BackendKind::Remote => {}
                 }
             }
             (total, strata, ollama)
@@ -533,6 +660,7 @@ impl DaemonState {
             backends,
             slots,
             models,
+            remote_nodes,
         };
 
         (snapshot, inference)
@@ -611,14 +739,22 @@ pub async fn spawn_sampler_task(
                         {
                             warn!(error = %err, "failed to rollup 1m telemetry buckets");
                         }
-                        if tick_count.is_multiple_of(PRUNE_INTERVAL_TICKS)
-                            && let Err(err) = store.prune_retention(
+                        if tick_count.is_multiple_of(PRUNE_INTERVAL_TICKS) {
+                            if let Err(err) = store.prune_retention(
                                 sample.ts,
                                 raw_retention_secs,
                                 rollup_retention_secs,
-                            )
-                        {
-                            warn!(error = %err, "failed to prune telemetry retention");
+                            ) {
+                                warn!(error = %err, "failed to prune telemetry retention");
+                            }
+                            let now_ms = (sample.ts * 1000.0).round() as i64;
+                            if let Err(err) = store.prune_llm_spans(
+                                now_ms,
+                                state.config.storage.trace_retention_days,
+                                state.config.storage.trace_max_rows,
+                            ) {
+                                warn!(error = %err, "failed to prune LLM trace spans");
+                            }
                         }
                     }
 

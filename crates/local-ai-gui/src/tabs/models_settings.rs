@@ -3,8 +3,8 @@
 use std::cmp::Ordering;
 
 use local_ai_core::{
-    AppConfig, BackendKind, DashboardSnapshot, MemoryFitStatus, UnifiedModelInfo, WakeLockMode,
-    evaluate_model_fit,
+    AppConfig, BackendKind, DashboardSnapshot, MemoryFitStatus, ModelType, RemoteNodeStatus,
+    UnifiedModelInfo, WakeLockMode, evaluate_model_fit,
 };
 use rust_glass::prelude::*;
 use rust_glass::context::Cursor;
@@ -12,8 +12,9 @@ use rust_glass::context::Cursor;
 use crate::client::{ClientCommand, NodeTarget};
 use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, BORDER_SUBTLE,
-    DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    backend_short_label, draw_rfc_pill, draw_rfc_pill_at, format_gb, truncate_chars,
+    DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, backend_short_label, draw_rfc_pill, draw_rfc_pill_at, format_gb,
+    truncate_chars,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,13 +55,18 @@ pub struct ModelsSettingsState {
     pub wake_lock_idx: usize,
     pub new_node_name: String,
     pub new_node_url: String,
+    pub new_node_ephemeral: bool,
     pub node_action: Option<NodeEditAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeEditAction {
-    Add { name: String, url: String },
-    Remove(usize),
+    Add {
+        name: String,
+        url: String,
+        ephemeral: bool,
+    },
+    Remove(String),
 }
 
 impl Default for ModelsSettingsState {
@@ -73,6 +79,7 @@ impl Default for ModelsSettingsState {
             wake_lock_idx: 0,
             new_node_name: String::new(),
             new_node_url: String::new(),
+            new_node_ephemeral: false,
             node_action: None,
         }
     }
@@ -115,13 +122,48 @@ pub fn show_models_settings_tab(
                     .width(search_w),
             );
             ui.space(8.0);
-            let filters = ["All", "Unsloth", "Strata", "Ollama", "llama.cpp"];
+            let filters = ["All", "Unsloth", "Strata", "Ollama", "llama.cpp", "Remote"];
             ui.add(Segmented::new(&mut state.backend_filter, &filters).fit());
         });
 
         ui.space(6.0);
 
-        let models: &[UnifiedModelInfo] = snapshot.map(|s| s.models.as_slice()).unwrap_or(&[]);
+        let mut catalog_models: Vec<UnifiedModelInfo> = snapshot
+            .map(|s| s.models.clone())
+            .unwrap_or_default();
+        if let Some(snap) = snapshot {
+            for rn in &snap.remote_nodes {
+                if rn.ephemeral
+                    && rn.models.is_empty()
+                    && !catalog_models.iter().any(|m| {
+                        m.node
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&rn.name))
+                    })
+                {
+                    catalog_models.push(UnifiedModelInfo {
+                        id: format!("{} / (no active model)", rn.name),
+                        object: "model".to_string(),
+                        created: snap.ts_epoch as i64,
+                        owned_by: BackendKind::Remote,
+                        backend: BackendKind::Remote,
+                        backend_online: rn.online,
+                        loaded: false,
+                        available: false,
+                        upstream_id: String::new(),
+                        folder: None,
+                        size_gb: 0.0,
+                        aliases: Vec::new(),
+                        description: format!("Ephemeral remote node ({}) · idle", rn.url),
+                        model_type: ModelType::Chat,
+                        node: Some(rn.name.clone()),
+                        ephemeral: true,
+                        online: Some(rn.online),
+                    });
+                }
+            }
+        }
+        let models: &[UnifiedModelInfo] = catalog_models.as_slice();
         let query = state.search_query.trim().to_ascii_lowercase();
         let mut rows: Vec<(&UnifiedModelInfo, MemoryFitStatus)> = models
             .iter()
@@ -130,6 +172,7 @@ pub fn show_models_settings_tab(
                 2 => m.backend == BackendKind::Strata,
                 3 => m.backend == BackendKind::Ollama,
                 4 => m.backend == BackendKind::LlamaServer,
+                5 => m.backend == BackendKind::Remote,
                 _ => true,
             })
             .filter(|m| {
@@ -144,9 +187,14 @@ pub fn show_models_settings_tab(
                     || m.folder
                         .as_deref()
                         .is_some_and(|f| f.to_ascii_lowercase().contains(&query))
+                    || m.node
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
             })
             .map(|m| {
-                let status = if let Some(snap) = snapshot {
+                let status = if m.backend == BackendKind::Remote {
+                    MemoryFitStatus::Unknown
+                } else if let Some(snap) = snapshot {
                     evaluate_model_fit(m.size_gb, m.loaded, &snap.headroom).status
                 } else if m.loaded {
                     MemoryFitStatus::Loaded
@@ -252,20 +300,47 @@ pub fn show_models_settings_tab(
                 let val_st = TextStyle::new(12.0).weight(Weight::Medium).mono();
                 let badge_st = TextStyle::new(10.5).weight(Weight::Medium).mono();
 
+                let is_remote = model.backend == BackendKind::Remote;
+                let is_idle_ephemeral =
+                    is_remote && model.ephemeral && !model.online.unwrap_or(model.backend_online);
                 let name_txt = truncate_chars(&model.id, 34);
                 let meta_txt = if !model.aliases.is_empty() {
                     truncate_chars(&format!("aliases: {}", model.aliases.join(", ")), 42)
                 } else {
                     truncate_chars(&model.description, 42)
                 };
-                let b_txt = backend_short_label(model.backend);
+                let b_txt = if is_remote {
+                    model
+                        .node
+                        .as_deref()
+                        .map(|n| truncate_chars(n, 11))
+                        .unwrap_or_else(|| "Remote".to_string())
+                } else {
+                    backend_short_label(model.backend).to_string()
+                };
                 let size_txt = if model.size_gb > 0.0 {
                     format_gb(model.size_gb)
                 } else {
                     "—".to_string()
                 };
-                let fit_txt = fit_status.to_string();
-                let state_txt = if model.loaded {
+                let fit_txt = if is_remote {
+                    if model.ephemeral {
+                        "EPHEMERAL".to_string()
+                    } else {
+                        "REMOTE GPU".to_string()
+                    }
+                } else {
+                    fit_status.to_string()
+                };
+                let state_txt = if is_remote {
+                    if model.online.unwrap_or(model.backend_online) {
+                        "ONLINE"
+                    } else if model.ephemeral {
+                        "IDLE"
+                    } else {
+                        "OFFLINE"
+                    }
+                } else if model.loaded {
                     "LOADED"
                 } else if model.available {
                     "READY"
@@ -277,7 +352,7 @@ pub fn show_models_settings_tab(
 
                 let name_lay = ui.layout_text(&name_txt, &name_st);
                 let meta_lay = ui.layout_text(&meta_txt, &sub_st);
-                let b_lay = ui.layout_text(b_txt, &badge_st);
+                let b_lay = ui.layout_text(&b_txt, &badge_st);
                 let size_lay = ui.layout_text(&size_txt, &val_st);
                 let fit_lay = if fit_txt.is_empty() {
                     None
@@ -286,14 +361,28 @@ pub fn show_models_settings_tab(
                 };
                 let state_lay = ui.layout_text(state_txt, &badge_st);
 
-                let (f_dot, f_strong) = match fit_status {
-                    MemoryFitStatus::Fits => (DOT_OK, false),
-                    MemoryFitStatus::Tight => (DOT_WARN, false),
-                    MemoryFitStatus::UnloadFirst => (DOT_BAD, false),
-                    MemoryFitStatus::Loaded => (DOT_LIVE, true),
-                    MemoryFitStatus::Unknown => (DOT_IDLE, false),
+                let (f_dot, f_strong) = if is_idle_ephemeral {
+                    (DOT_IDLE, false)
+                } else if is_remote {
+                    (SEMANTIC_TEAL, false)
+                } else {
+                    match fit_status {
+                        MemoryFitStatus::Fits => (DOT_OK, false),
+                        MemoryFitStatus::Tight => (DOT_WARN, false),
+                        MemoryFitStatus::UnloadFirst => (DOT_BAD, false),
+                        MemoryFitStatus::Loaded => (DOT_LIVE, true),
+                        MemoryFitStatus::Unknown => (DOT_IDLE, false),
+                    }
                 };
-                let (s_dot, s_strong) = if model.loaded {
+                let (s_dot, s_strong) = if is_remote {
+                    if model.online.unwrap_or(model.backend_online) {
+                        (DOT_OK, true)
+                    } else if model.ephemeral {
+                        (DOT_IDLE, false)
+                    } else {
+                        (DOT_BAD, false)
+                    }
+                } else if model.loaded {
                     (DOT_LIVE, true)
                 } else if model.available {
                     (DOT_OK, false)
@@ -314,14 +403,35 @@ pub fn show_models_settings_tab(
                     }
                     let x0 = row_rect.min.x;
                     let cy = row_rect.center().y;
-                    p.text(vec2(x0, row_rect.min.y + 8.0), &name_lay, TEXT_PRIMARY);
+                    p.text(
+                        vec2(x0, row_rect.min.y + 8.0),
+                        &name_lay,
+                        if is_idle_ephemeral {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_PRIMARY
+                        },
+                    );
                     p.text(vec2(x0, row_rect.min.y + 26.0), &meta_lay, TEXT_MUTED);
 
+                    let b_extra = if is_remote { 24.0 } else { 16.0 };
                     let b_rect = Rect::from_min_size(
                         vec2(x0 + col_name, cy - 11.0),
-                        vec2((b_lay.size.x + 16.0).min(col_backend - 8.0), 22.0),
+                        vec2((b_lay.size.x + b_extra).min(col_backend - 8.0), 22.0),
                     );
-                    draw_rfc_pill_at(&mut p, b_rect, &b_lay, None, false);
+                    draw_rfc_pill_at(
+                        &mut p,
+                        b_rect,
+                        &b_lay,
+                        if is_idle_ephemeral {
+                            Some(DOT_IDLE)
+                        } else if is_remote {
+                            Some(SEMANTIC_TEAL)
+                        } else {
+                            None
+                        },
+                        false,
+                    );
 
                     p.text(
                         vec2(x0 + col_name + col_backend, cy - size_lay.size.y * 0.5),
@@ -358,7 +468,11 @@ pub fn show_models_settings_tab(
                     vec2(act_w, 26.0),
                 );
                 ui.in_rect(("cat_act", idx), act_rect, |ui| {
-                    if model.loaded {
+                    if is_idle_ephemeral {
+                        rfc_action_button(ui, "Idle", Some(DOT_IDLE), act_w, false, false);
+                    } else if is_remote {
+                        rfc_action_button(ui, "Remote", Some(SEMANTIC_TEAL), act_w, false, false);
+                    } else if model.loaded {
                         if rfc_action_button(ui, "Unload", Some(DOT_BAD), act_w, true, false) {
                             pending_cmds.push(ClientCommand::UnloadModel {
                                 model: model.id.clone(),
@@ -580,19 +694,47 @@ fn draw_daemon_section(
         }
         draw_rfc_divider(ui);
 
-        // Clean stacked node rows without awkward ellipsis truncation
-        let node_count_label = format!(
-            "{} node{}",
-            nodes.len(),
-            if nodes.len() == 1 { "" } else { "s" }
-        );
+        // Live Remote & Ephemeral Nodes section (config.toml + auto-merged local-orch nodes.json)
+        let mut display_nodes: Vec<RemoteNodeStatus> = snapshot
+            .map(|s| s.remote_nodes.clone())
+            .unwrap_or_default();
+        for rn in &config.remote_nodes {
+            if !display_nodes
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case(&rn.name))
+            {
+                display_nodes.push(RemoteNodeStatus {
+                    name: rn.name.clone(),
+                    url: rn.url.clone(),
+                    ephemeral: rn.ephemeral,
+                    dynamic: false,
+                    online: false,
+                    latency_ms: 0.0,
+                    models: Vec::new(),
+                    active_requests: 0,
+                    decode_tps: 0.0,
+                    error: None,
+                });
+            }
+        }
+        let _ = nodes;
+
+        let online_count = display_nodes.iter().filter(|n| n.online).count();
+        let node_count_label = if display_nodes.is_empty() {
+            "0 nodes".to_string()
+        } else {
+            format!("{online_count}/{} online", display_nodes.len())
+        };
         let hdr_w = ui.available_width();
         let hdr_r = ui.allocate(vec2(hdr_w, 34.0));
         {
             let st = TextStyle::new(13.0).weight(Weight::Medium);
-            let l = ui.layout_text("Nodes", &st);
+            let l = ui.layout_text("Remote & Ephemeral Nodes", &st);
             let mut p = ui.painter();
-            let b = Rect::from_center_size(vec2(hdr_r.min.x + 14.0, hdr_r.center().y), Vec2::splat(26.0));
+            let b = Rect::from_center_size(
+                vec2(hdr_r.min.x + 14.0, hdr_r.center().y),
+                Vec2::splat(26.0),
+            );
             p.fill(b, 6.0, BG_ELEVATED);
             p.stroke(b, 6.0, 1.0, BORDER);
             p.icon(b.center(), 15.0, Icon::Link, TEXT_SECONDARY);
@@ -602,55 +744,155 @@ fn draw_daemon_section(
                 TEXT_PRIMARY,
             );
         }
-        let pill_area = Rect::from_min_size(vec2(hdr_r.max.x - 100.0, hdr_r.min.y), vec2(100.0, 34.0));
+        let pill_w = 136.0;
+        let pill_area =
+            Rect::from_min_size(vec2(hdr_r.max.x - pill_w, hdr_r.min.y), vec2(pill_w, 34.0));
         ui.row_in_rect("nodes_count", pill_area, |ui| {
-            let rem = (ui.available_width() - 68.0).max(0.0);
+            let dot = if online_count > 0 { DOT_OK } else { DOT_IDLE };
+            let txt_w = ui
+                .layout_text(&node_count_label, &TextStyle::new(11.0).weight(Weight::Medium).mono())
+                .size
+                .x
+                + 26.0;
+            let rem = (ui.available_width() - txt_w).max(0.0);
             if rem > 0.0 {
                 ui.space(rem);
             }
-            draw_rfc_pill(ui, &node_count_label, None, false);
+            draw_rfc_pill(ui, &node_count_label, Some(dot), online_count > 0);
         });
 
-        if nodes.is_empty() {
-            ui.styled_text("No nodes configured.", TextStyle::new(11.5), TEXT_MUTED);
+        if display_nodes.is_empty() {
+            ui.styled_text(
+                "No remote or ephemeral GPU nodes configured.",
+                TextStyle::new(11.5),
+                TEXT_MUTED,
+            );
         } else {
-            for (idx, node) in nodes.iter().enumerate() {
-                let row_r = ui.allocate(vec2(ui.available_width(), 26.0));
-                let name_lay = ui.layout_text(&node.name, &TextStyle::new(11.5).weight(Weight::Medium));
-                let url_short = truncate_chars(&node.base_url, 32);
-                let url_lay = ui.layout_text(&url_short, &TextStyle::new(11.0).mono());
-                let remove_reserve = if idx > 0 { 66.0 } else { 0.0 };
+            for (idx, rn) in display_nodes.iter().enumerate() {
+                let row_r = ui.allocate(vec2(ui.available_width(), 44.0));
+                let can_remove = !rn.dynamic
+                    && config
+                        .remote_nodes
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&rn.name));
+                let remove_reserve = if can_remove { 64.0 } else { 0.0 };
+
+                let name_st = TextStyle::new(12.0).weight(Weight::Semibold);
+                let tag_st = TextStyle::new(9.5).weight(Weight::Medium).mono();
+                let status_st = TextStyle::new(10.0).weight(Weight::Medium).mono();
+                let sub_st = TextStyle::new(10.5).mono();
+
+                let name_lay = ui.layout_text(&truncate_chars(&rn.name, 18), &name_st);
+                let (status_txt, status_dot, status_strong) = format_remote_node_status(rn);
+                let status_lay = ui.layout_text(&status_txt, &status_st);
+                let dyn_lay = rn.dynamic.then(|| ui.layout_text("auto", &tag_st));
+                let has_key = config.remote_nodes.iter().any(|c| {
+                    c.name.eq_ignore_ascii_case(&rn.name)
+                        && c.api_key_env.as_deref().is_some_and(|s| !s.trim().is_empty())
+                });
+                let key_lay = has_key.then(|| ui.layout_text("auth", &tag_st));
+
+                let url_short = truncate_chars(&rn.url, 30);
+                let url_lay = ui.layout_text(&url_short, &sub_st);
+                let models_summary = if rn.online && !rn.models.is_empty() {
+                    if rn.models.len() == 1 {
+                        format!("serving {}", truncate_chars(&rn.models[0], 28))
+                    } else {
+                        format!(
+                            "serving {} (+{})",
+                            truncate_chars(&rn.models[0], 20),
+                            rn.models.len() - 1
+                        )
+                    }
+                } else if !rn.online && rn.ephemeral {
+                    "idle · offline is normal".to_string()
+                } else if rn.online {
+                    "connected · 0 models".to_string()
+                } else {
+                    "unreachable".to_string()
+                };
+                let models_lay = ui.layout_text(&models_summary, &sub_st);
+
                 {
                     let mut p = ui.painter();
-                    let cy = row_r.center().y;
-                    let dot_x = row_r.min.x + 41.0;
+                    let line1_y = row_r.min.y + 12.0;
+                    let line2_y = row_r.min.y + 31.0;
+
+                    // Line 1: status dot + node name + optional auto/auth tags + right status pill
+                    let dot_x = row_r.min.x + 8.0;
                     p.fill(
-                        Rect::from_center_size(vec2(dot_x, cy), Vec2::splat(6.0)),
+                        Rect::from_center_size(vec2(dot_x, line1_y), Vec2::splat(6.5)),
                         Corner::Capsule,
-                        if idx == 0 { DOT_OK } else { DOT_IDLE },
+                        status_dot,
                     );
-                    p.text(
-                        vec2(row_r.min.x + 52.0, cy - name_lay.size.y * 0.5),
-                        &name_lay,
-                        TEXT_SECONDARY,
+                    let mut lx = row_r.min.x + 19.0;
+                    let name_fg = if rn.online {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_SECONDARY
+                    };
+                    p.text(vec2(lx, line1_y - name_lay.size.y * 0.5), &name_lay, name_fg);
+                    lx += name_lay.size.x + 6.0;
+
+                    if let Some(ref dl) = dyn_lay {
+                        let r = Rect::from_min_size(
+                            vec2(lx, line1_y - 8.5),
+                            vec2(dl.size.x + 10.0, 17.0),
+                        );
+                        p.fill(r, 4.0, BG_ELEVATED);
+                        p.stroke(r, 4.0, 1.0, BORDER_SUBTLE);
+                        p.text_centered(r, dl, TEXT_MUTED, 1.0);
+                        lx += r.width() + 5.0;
+                    }
+                    if let Some(ref kl) = key_lay {
+                        let r = Rect::from_min_size(
+                            vec2(lx, line1_y - 8.5),
+                            vec2(kl.size.x + 10.0, 17.0),
+                        );
+                        p.fill(r, 4.0, BG_ELEVATED);
+                        p.stroke(r, 4.0, 1.0, BORDER_SUBTLE);
+                        p.text_centered(r, kl, SEMANTIC_TEAL, 1.0);
+                    }
+
+                    let st_w = (status_lay.size.x + 24.0).min(210.0);
+                    let st_rect = Rect::from_min_size(
+                        vec2(row_r.max.x - remove_reserve - st_w, line1_y - 10.0),
+                        vec2(st_w, 20.0),
                     );
+                    draw_rfc_pill_at(&mut p, st_rect, &status_lay, Some(status_dot), status_strong);
+
+                    // Line 2: URL left + served model(s) right
                     p.text(
-                        vec2(row_r.max.x - remove_reserve - url_lay.size.x, cy - url_lay.size.y * 0.5),
+                        vec2(row_r.min.x + 19.0, line2_y - url_lay.size.y * 0.5),
                         &url_lay,
                         TEXT_MUTED,
                     );
+                    let models_x = (row_r.max.x - models_lay.size.x)
+                        .max(row_r.min.x + 19.0 + url_lay.size.x + 10.0);
+                    if models_x + 20.0 < row_r.max.x {
+                        p.text(
+                            vec2(models_x, line2_y - models_lay.size.y * 0.5),
+                            &models_lay,
+                            if rn.online && !rn.models.is_empty() {
+                                TEXT_SECONDARY
+                            } else {
+                                TEXT_MUTED
+                            },
+                        );
+                    }
                 }
-                if idx > 0 {
+
+                if can_remove {
                     let rm_rect = Rect::from_min_size(
-                        vec2(row_r.max.x - 58.0, row_r.center().y - 11.0),
-                        vec2(58.0, 22.0),
+                        vec2(row_r.max.x - 58.0, row_r.min.y + 2.0),
+                        vec2(58.0, 20.0),
                     );
                     ui.in_rect(("rm_node", idx), rm_rect, |ui| {
-                        let resp = ui.allocate_response(vec2(58.0, 22.0), Sense::Click);
+                        let resp = ui.allocate_response(vec2(58.0, 20.0), Sense::Click);
                         if resp.hovered {
                             ui.ctx.cursor = Cursor::Pointer;
                         }
-                        let st = TextStyle::new(10.5).weight(Weight::Medium);
+                        let st = TextStyle::new(10.0).weight(Weight::Medium);
                         let lay = ui.layout_text("Remove", &st);
                         let mut p = ui.painter();
                         p.fill(
@@ -671,9 +913,13 @@ fn draw_daemon_section(
                             1.0,
                         );
                         if resp.clicked() {
-                            state.node_action = Some(NodeEditAction::Remove(idx));
+                            state.node_action = Some(NodeEditAction::Remove(rn.name.clone()));
                         }
                     });
+                }
+
+                if idx + 1 < display_nodes.len() {
+                    draw_rfc_divider(ui);
                 }
             }
         }
@@ -688,10 +934,12 @@ fn draw_daemon_section(
         );
         ui.horizontal(|ui| {
             let total_w = ui.available_width();
-            let add_w = 56.0;
+            let add_w = 54.0;
+            let eph_w = 84.0;
             let gap = 6.0;
-            let name_w = ((total_w - add_w - gap * 2.0) * 0.34).clamp(78.0, 130.0);
-            let url_w = (total_w - name_w - add_w - gap * 2.0).max(110.0);
+            let rem = (total_w - add_w - eph_w - gap * 3.0).max(160.0);
+            let name_w = (rem * 0.34).clamp(68.0, 118.0);
+            let url_w = (rem - name_w).max(96.0);
             ui.add(
                 TextEdit::new(&mut state.new_node_name)
                     .hint("Name")
@@ -699,15 +947,33 @@ fn draw_daemon_section(
             );
             ui.add(
                 TextEdit::new(&mut state.new_node_url)
-                    .hint("http://host:11435")
+                    .hint("http://host:8000/v1")
                     .width(url_w),
             );
+            if rfc_action_button(
+                ui,
+                "Ephemeral",
+                Some(if state.new_node_ephemeral {
+                    SEMANTIC_TEAL
+                } else {
+                    DOT_IDLE
+                }),
+                eph_w,
+                true,
+                state.new_node_ephemeral,
+            ) {
+                state.new_node_ephemeral = !state.new_node_ephemeral;
+            }
             let can_add = !state.new_node_name.trim().is_empty()
                 && !state.new_node_url.trim().is_empty();
             if rfc_action_button(ui, "Add", Some(DOT_OK), add_w, can_add, can_add) {
                 let name = state.new_node_name.trim().to_string();
                 let url = state.new_node_url.trim().trim_end_matches('/').to_string();
-                state.node_action = Some(NodeEditAction::Add { name, url });
+                state.node_action = Some(NodeEditAction::Add {
+                    name,
+                    url,
+                    ephemeral: state.new_node_ephemeral,
+                });
             }
         });
     });
@@ -825,6 +1091,26 @@ fn rfc_action_button(
     }
     p.text(vec2(tx, cy - lay.size.y * 0.5), &lay, fg);
     enabled && resp.clicked()
+}
+
+fn format_remote_node_status(rn: &RemoteNodeStatus) -> (String, Color, bool) {
+    if rn.online {
+        let mut parts = vec!["ONLINE".to_string()];
+        if rn.latency_ms > 0.0 {
+            parts.push(format!("{:.0}ms", rn.latency_ms));
+        }
+        let n = rn.models.len();
+        if n == 1 {
+            parts.push("1 model".to_string());
+        } else if n > 1 {
+            parts.push(format!("{n} models"));
+        }
+        (parts.join(" · "), DOT_OK, true)
+    } else if rn.ephemeral {
+        ("OFFLINE (ephemeral)".to_string(), DOT_IDLE, false)
+    } else {
+        ("OFFLINE".to_string(), DOT_BAD, false)
+    }
 }
 
 fn fit_rank(status: MemoryFitStatus) -> u8 {

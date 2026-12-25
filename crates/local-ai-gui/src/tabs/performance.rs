@@ -7,6 +7,8 @@ use rust_glass::paint::Feather;
 use rust_glass::prelude::*;
 
 use crate::charts::{draw_area_chart, draw_memory_composition_bar, draw_sparkline_card};
+use crate::client::LiveDataState;
+use crate::fleet_strip::draw_fleet_strip;
 
 const WINDOWS: &[&str] = &["1m", "5m", "15m", "1h", "6h", "24h"];
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -637,10 +639,15 @@ fn render_right_pane(
 pub fn show_performance_tab(
     ui: &mut Ui,
     state: &mut PerfTabState,
-    snapshot: Option<&DashboardSnapshot>,
-    history: &[HistoryBucket],
+    live: &LiveDataState,
     on_window_change: &mut Option<String>,
 ) {
+    let snapshot = live.snapshot.as_ref();
+    let history = &live.history;
+
+    draw_fleet_strip(ui, snapshot, live, None);
+    ui.space(8.0);
+
     let has_zfs = snapshot.is_some_and(|s| s.hardware.zfs_arc.is_some());
     let metric_count = if has_zfs { 6 } else { 5 };
     if state.selected_metric >= metric_count {

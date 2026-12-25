@@ -16,6 +16,7 @@ pub enum BackendKind {
     LlamaServer,
     Strata,
     Ollama,
+    Remote,
 }
 
 impl fmt::Display for BackendKind {
@@ -25,6 +26,7 @@ impl fmt::Display for BackendKind {
             Self::LlamaServer => "llama-server",
             Self::Strata => "strata",
             Self::Ollama => "ollama",
+            Self::Remote => "remote",
         };
         f.write_str(s)
     }
@@ -226,6 +228,7 @@ pub struct BackendProbes {
     pub llama_server: BackendProbeState,
     pub strata: BackendProbeState,
     pub ollama: BackendProbeState,
+    pub remote: BackendProbeState,
 }
 
 impl BackendProbes {
@@ -235,6 +238,7 @@ impl BackendProbes {
             BackendKind::LlamaServer => &self.llama_server,
             BackendKind::Strata => &self.strata,
             BackendKind::Ollama => &self.ollama,
+            BackendKind::Remote => &self.remote,
         }
     }
 }
@@ -270,6 +274,15 @@ pub struct UnifiedModelInfo {
     pub description: String,
     #[serde(rename = "type")]
     pub model_type: ModelType,
+    /// Originating remote/ephemeral node name (e.g. `"colab"`, `"nyx"`), if remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Whether the originating node is ephemeral (offline is normal/idle).
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// Online status of this model's backing node/backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1027,6 +1040,9 @@ impl ModelRegistry {
                 aliases: entry.extra_aliases.clone(),
                 description: entry.description.clone(),
                 model_type: entry.model_type,
+                node: None,
+                ephemeral: false,
+                online: Some(backend_online),
             });
 
             seen_folders.insert(entry.folder.to_ascii_lowercase());
@@ -1161,6 +1177,9 @@ impl ModelRegistry {
                     aliases: Vec::new(),
                     description,
                     model_type,
+                    node: None,
+                    ephemeral: false,
+                    online: Some(backend_online),
                 });
 
                 seen_folders.insert(folder_l.clone());
@@ -1211,6 +1230,9 @@ impl ModelRegistry {
                     aliases: Vec::new(),
                     description: format!("Live {backend} model"),
                     model_type,
+                    node: None,
+                    ephemeral: false,
+                    online: Some(state.online),
                 });
                 seen.insert(ml);
             }
@@ -1256,6 +1278,7 @@ mod tests {
                 loaded_models: vec!["qwen3:14b".to_string()],
             },
             llama_server: BackendProbeState::default(),
+            remote: BackendProbeState::default(),
         }
     }
 

@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use local_ai_core::{
     AppConfig, BackendHealth, BackendKind, BackendProbeState, BackendProbes, ModelRegistry,
-    ModelSlotInfo, SecretString, SlotResidencyStatus,
+    ModelSlotInfo, ModelType, RemoteNode, RemoteNodeStatus, SecretString, SlotResidencyStatus,
+    UnifiedModelInfo,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -76,11 +78,14 @@ impl ProbeSnapshot {
     }
 
     pub fn backend_meta(&self, backend: BackendKind) -> &BTreeMap<String, ModelRuntimeMeta> {
+        static EMPTY_META: std::sync::OnceLock<BTreeMap<String, ModelRuntimeMeta>> =
+            std::sync::OnceLock::new();
         match backend {
             BackendKind::Unsloth => &self.unsloth_meta,
             BackendKind::LlamaServer => &self.llama_server_meta,
             BackendKind::Strata => &self.strata_meta,
             BackendKind::Ollama => &self.ollama_meta,
+            BackendKind::Remote => EMPTY_META.get_or_init(BTreeMap::new),
         }
     }
 
@@ -118,6 +123,7 @@ impl ProbeSnapshot {
         active_counts: &HashMap<(BackendKind, String), u32>,
         model_decode_tps: &HashMap<String, f64>,
         model_prefill_tps: &HashMap<String, f64>,
+        remote_nodes: &[RemoteNodeStatus],
     ) -> Vec<ModelSlotInfo> {
         let mut slots = Vec::new();
         let mut seen = std::collections::HashSet::<(BackendKind, String)>::new();
@@ -167,12 +173,14 @@ impl ProbeSnapshot {
                     decode_tps: model_decode_tps.get(&tps_key).copied().unwrap_or(0.0),
                     prefill_tps: model_prefill_tps.get(&tps_key).copied().unwrap_or(0.0),
                     active_requests,
+                    node: None,
+                    ephemeral: false,
                 });
             }
         }
 
-        // Also surface any model that currently has active requests even if not yet
-        // listed in the backend's loaded residency response.
+        // Also surface any model (local OR remote/ephemeral) that currently has active requests
+        // even if not listed in a local backend's loaded residency response.
         for ((backend, model_id), &active_requests) in active_counts {
             if active_requests == 0 {
                 continue;
@@ -181,10 +189,27 @@ impl ProbeSnapshot {
             if !seen.insert(key) {
                 continue;
             }
-            let display_name = registry
-                .lookup(model_id)
-                .map(|e| e.alias.clone())
-                .unwrap_or_else(|| model_id.clone());
+            let (node, ephemeral, display_name) = if *backend == BackendKind::Remote {
+                if let Some((node_name, inner_model)) = model_id.split_once('/') {
+                    let is_eph = remote_nodes
+                        .iter()
+                        .find(|r| r.name.eq_ignore_ascii_case(node_name))
+                        .is_some_and(|r| r.ephemeral);
+                    (
+                        Some(node_name.to_string()),
+                        is_eph,
+                        inner_model.to_string(),
+                    )
+                } else {
+                    (None, false, model_id.clone())
+                }
+            } else {
+                let disp = registry
+                    .lookup(model_id)
+                    .map(|e| e.alias.clone())
+                    .unwrap_or_else(|| model_id.clone());
+                (None, false, disp)
+            };
             let meta = self.backend_meta(*backend).get(model_id);
             let tps_key = format!("{backend}:{model_id}");
             slots.push(ModelSlotInfo {
@@ -198,6 +223,8 @@ impl ProbeSnapshot {
                 decode_tps: model_decode_tps.get(&tps_key).copied().unwrap_or(0.0),
                 prefill_tps: model_prefill_tps.get(&tps_key).copied().unwrap_or(0.0),
                 active_requests,
+                node,
+                ephemeral,
             });
         }
 
@@ -323,6 +350,7 @@ impl BackendProber {
             BackendKind::LlamaServer => inner.llama_server.invalidate(),
             BackendKind::Strata => inner.strata.invalidate(),
             BackendKind::Ollama => inner.ollama.invalidate(),
+            BackendKind::Remote => {}
         }
     }
 
@@ -334,6 +362,7 @@ impl BackendProber {
                 llama_server: inner.llama_server.state.clone(),
                 strata: inner.strata.state.clone(),
                 ollama: inner.ollama.state.clone(),
+                remote: BackendProbeState::default(),
             },
             unsloth_latency_ms: inner.unsloth.latency_ms,
             unsloth_meta: inner.unsloth.meta.clone(),
@@ -450,6 +479,7 @@ impl BackendProber {
                 llama_server: inner.llama_server.state.clone(),
                 strata: inner.strata.state.clone(),
                 ollama: inner.ollama.state.clone(),
+                remote: BackendProbeState::default(),
             },
             unsloth_latency_ms: inner.unsloth.latency_ms,
             unsloth_meta: inner.unsloth.meta.clone(),
@@ -464,6 +494,236 @@ impl Default for BackendProber {
     fn default() -> Self {
         Self::new()
     }
+}
+
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_CACHE_TTL: Duration = Duration::from_secs(5);
+const REMOTE_OFFLINE_TTL: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone)]
+struct RemoteNodeCacheEntry {
+    url: String,
+    online: bool,
+    latency_ms: f64,
+    models: Vec<String>,
+    error: Option<String>,
+    next_probe_after: Instant,
+}
+
+/// Concurrent, short-timeout prober for configured + dynamic (`nodes.json`) remote and
+/// ephemeral OpenAI-compatible nodes. Caches probe responses briefly so UI polls never stall.
+#[derive(Clone)]
+pub struct RemoteNodeProber {
+    client: reqwest::Client,
+    cache: Arc<Mutex<HashMap<String, RemoteNodeCacheEntry>>>,
+}
+
+impl RemoteNodeProber {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(REMOTE_PROBE_TIMEOUT)
+            .timeout(REMOTE_PROBE_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn probe_all(&self, config: &AppConfig, force: bool) -> Vec<RemoteNodeStatus> {
+        let nodes = config.effective_remote_nodes_with_source();
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let now = Instant::now();
+
+        let mut to_probe: Vec<(usize, RemoteNode, bool, Option<SecretString>)> = Vec::new();
+        let mut results: Vec<Option<RemoteNodeStatus>> = vec![None; nodes.len()];
+
+        {
+            let cache = self.cache.lock().await;
+            for (idx, (node, is_dynamic)) in nodes.iter().enumerate() {
+                let key = node.name.to_ascii_lowercase();
+                if !force
+                    && let Some(entry) = cache.get(&key)
+                    && entry.url == node.url
+                    && now < entry.next_probe_after
+                {
+                    results[idx] = Some(RemoteNodeStatus {
+                        name: node.name.clone(),
+                        url: node.url.clone(),
+                        ephemeral: node.ephemeral,
+                        dynamic: *is_dynamic,
+                        online: entry.online,
+                        latency_ms: entry.latency_ms,
+                        models: entry.models.clone(),
+                        active_requests: 0,
+                        decode_tps: 0.0,
+                        error: entry.error.clone(),
+                    });
+                    continue;
+                }
+                let secret = node
+                    .api_key_env
+                    .as_deref()
+                    .and_then(|k| config.resolve_env_secret(k));
+                to_probe.push((idx, node.clone(), *is_dynamic, secret));
+            }
+        }
+
+        if !to_probe.is_empty() {
+            let futs = to_probe.into_iter().map(|(idx, node, is_dynamic, secret)| {
+                let client = self.client.clone();
+                async move {
+                    let probed = probe_single_remote_node(&client, &node, secret.as_ref()).await;
+                    (idx, node, is_dynamic, probed)
+                }
+            });
+            let probed_list = join_all(futs).await;
+            let finished = Instant::now();
+            let mut cache = self.cache.lock().await;
+            for (idx, node, is_dynamic, (online, latency_ms, models, error)) in probed_list {
+                let key = node.name.to_ascii_lowercase();
+                let ttl = if online {
+                    REMOTE_CACHE_TTL
+                } else {
+                    REMOTE_OFFLINE_TTL
+                };
+                cache.insert(
+                    key,
+                    RemoteNodeCacheEntry {
+                        url: node.url.clone(),
+                        online,
+                        latency_ms,
+                        models: models.clone(),
+                        error: error.clone(),
+                        next_probe_after: finished + ttl,
+                    },
+                );
+                results[idx] = Some(RemoteNodeStatus {
+                    name: node.name,
+                    url: node.url,
+                    ephemeral: node.ephemeral,
+                    dynamic: is_dynamic,
+                    online,
+                    latency_ms,
+                    models,
+                    active_requests: 0,
+                    decode_tps: 0.0,
+                    error,
+                });
+            }
+        }
+
+        results.into_iter().flatten().collect()
+    }
+}
+
+impl Default for RemoteNodeProber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+async fn probe_single_remote_node(
+    client: &reqwest::Client,
+    node: &RemoteNode,
+    api_key: Option<&SecretString>,
+) -> (bool, f64, Vec<String>, Option<String>) {
+    let base = node.api_base_url();
+    if base.is_empty() {
+        return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
+    }
+    let models_url = format!("{base}/v1/models");
+    let start = Instant::now();
+    let req = apply_auth(client.get(&models_url), api_key);
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let latency_ms = round_2(start.elapsed().as_secs_f64() * 1000.0);
+            let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+            let (state, _meta) = parse_openai_models_payload(&body);
+            let models: Vec<String> = state
+                .models
+                .into_iter()
+                .filter(|m| !ModelRegistry::is_auxiliary_artifact(m))
+                .collect();
+            (true, latency_ms, models, None)
+        }
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            if node.ephemeral {
+                debug!(node = %node.name, status, "ephemeral remote node returned non-success");
+            }
+            (false, 0.0, Vec::new(), Some(format!("HTTP {status}")))
+        }
+        Err(err) => {
+            let reason = if err.is_connect() {
+                "offline".to_string()
+            } else if err.is_timeout() {
+                "timeout".to_string()
+            } else {
+                "unreachable".to_string()
+            };
+            if node.ephemeral {
+                debug!(node = %node.name, reason = %reason, "ephemeral remote node offline");
+            }
+            (false, 0.0, Vec::new(), Some(reason))
+        }
+    }
+}
+
+/// Converts online remote node models into `UnifiedModelInfo` entries prefixed as
+/// `<node>/<model_id>` and tagged with `node`, `ephemeral`, and `online`.
+pub fn build_remote_unified_models(
+    remote_nodes: &[RemoteNodeStatus],
+    now_epoch: i64,
+) -> Vec<UnifiedModelInfo> {
+    let mut out = Vec::new();
+    for node in remote_nodes {
+        if !node.online {
+            continue;
+        }
+        for model_id in &node.models {
+            if model_id.trim().is_empty() || ModelRegistry::is_auxiliary_artifact(model_id) {
+                continue;
+            }
+            let prefixed = format!("{}/{}", node.name, model_id);
+            let ml = model_id.to_ascii_lowercase();
+            let model_type = if ml.contains("embed") {
+                ModelType::Embedding
+            } else if ml.contains("image") && !ml.contains("vl-") {
+                ModelType::Image
+            } else {
+                ModelType::Chat
+            };
+            let desc = if node.ephemeral {
+                format!("Ephemeral remote model on {}", node.name)
+            } else {
+                format!("Remote model on {}", node.name)
+            };
+            out.push(UnifiedModelInfo {
+                id: prefixed,
+                object: "model".to_string(),
+                created: now_epoch,
+                owned_by: BackendKind::Remote,
+                backend: BackendKind::Remote,
+                backend_online: true,
+                loaded: true,
+                available: true,
+                upstream_id: model_id.clone(),
+                folder: None,
+                size_gb: 0.0,
+                aliases: Vec::new(),
+                description: desc,
+                model_type,
+                node: Some(node.name.clone()),
+                ephemeral: node.ephemeral,
+                online: Some(true),
+            });
+        }
+    }
+    out
 }
 
 fn apply_auth(req: reqwest::RequestBuilder, api_key: Option<&SecretString>) -> reqwest::RequestBuilder {
@@ -740,6 +1000,7 @@ pub fn backend_base_url(config: &AppConfig, backend: BackendKind) -> &str {
         BackendKind::LlamaServer => config.backends.llama_server_url.as_str(),
         BackendKind::Strata => config.backends.strata_url.as_str(),
         BackendKind::Ollama => config.backends.ollama_url.as_str(),
+        BackendKind::Remote => "",
     }
 }
 
@@ -939,6 +1200,11 @@ pub async fn load_model(
                 })
             }
         }
+        BackendKind::Remote => Err(ModelActionError {
+            kind: ModelActionErrorKind::Unsupported,
+            message: "Load/unload actions are not supported directly on remote proxy nodes"
+                .to_string(),
+        }),
     }
 }
 
@@ -1081,6 +1347,11 @@ pub async fn unload_model(
                 })
             }
         }
+        BackendKind::Remote => Err(ModelActionError {
+            kind: ModelActionErrorKind::Unsupported,
+            message: "Load/unload actions are not supported directly on remote proxy nodes"
+                .to_string(),
+        }),
     }
 }
 

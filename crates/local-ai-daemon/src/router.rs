@@ -14,14 +14,14 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use local_ai_core::{
-    AliasEntryInfo, AliasesResponse, BackendKind, HealthResponse, ModelsListResponse,
-    OpenAiErrorBody, OpenAiErrorResponse, RouteDecision, scan_folder_readiness,
+    AliasEntryInfo, AliasesResponse, BackendHealth, BackendKind, HealthResponse,
+    ModelsListResponse, OpenAiErrorBody, OpenAiErrorResponse, RouteDecision, scan_folder_readiness,
 };
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::backends::backend_base_url;
-use crate::otlp::LlmTraceCollector;
+use crate::backends::{backend_base_url, build_remote_unified_models};
+use crate::otlp::{LlmTraceCollector, parse_incoming_trace_context};
 use crate::state::{ActiveRequestGuard, DaemonState, now_epoch};
 use crate::wakelock::InferenceGuard;
 
@@ -54,13 +54,28 @@ async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthRes
 }
 
 async fn models_handler(State(state): State<Arc<DaemonState>>) -> Json<ModelsListResponse> {
-    let probe = state.prober.probe_all(&state.config, false).await;
-    let backends = probe.backend_health_map(&state.config);
-    let data = state.registry.build_unified_model_list(
+    let (probe, remote_nodes) = tokio::join!(
+        state.prober.probe_all(&state.config, false),
+        state.remote_prober.probe_all(&state.config, false),
+    );
+    let mut backends = probe.backend_health_map(&state.config);
+    for rnode in &remote_nodes {
+        backends.insert(
+            format!("remote:{}", rnode.name),
+            BackendHealth {
+                online: rnode.online,
+                models: rnode.models.len(),
+                url: Some(rnode.url.clone()),
+            },
+        );
+    }
+    let now = now_epoch() as i64;
+    let mut data = state.registry.build_unified_model_list(
         state.config.models_dir.as_deref(),
         &probe.probes,
-        now_epoch() as i64,
+        now,
     );
+    data.extend(build_remote_unified_models(&remote_nodes, now));
     Json(ModelsListResponse {
         object: "list".to_string(),
         data,
@@ -252,6 +267,8 @@ enum ProxyTarget {
     },
     Remote {
         node_name: String,
+        ephemeral: bool,
+        api_key_env: Option<String>,
         target_model: String,
         base_url: String,
     },
@@ -280,13 +297,16 @@ async fn proxy_openai_request(
         .unwrap_or("")
         .to_string();
 
+    let effective_nodes = state.config.effective_remote_nodes();
     let target = if let Some((node, stripped_model)) =
-        resolve_remote_node(&state.config.remote_nodes, &asked_model)
+        resolve_remote_node(&effective_nodes, &asked_model)
     {
         ProxyTarget::Remote {
             node_name: node.name.clone(),
+            ephemeral: node.ephemeral,
+            api_key_env: node.api_key_env.clone(),
             target_model: stripped_model.to_string(),
-            base_url: node.url.trim_end_matches('/').to_string(),
+            base_url: node.api_base_url(),
         }
     } else {
         let probe = state.prober.probe_all(&state.config, false).await;
@@ -331,22 +351,30 @@ async fn proxy_openai_request(
         }
     };
 
-    let (target_model, base_url, provider_label, local_target) = match target {
+    let (target_model, base_url, provider_label, local_target, remote_info) = match target {
         ProxyTarget::Local {
             backend,
             target_model,
             base_url,
         } => {
             let label = backend.to_string();
-            (target_model, base_url, label, Some(backend))
+            (target_model, base_url, label, Some(backend), None)
         }
         ProxyTarget::Remote {
             node_name,
+            ephemeral,
+            api_key_env,
             target_model,
             base_url,
         } => {
             let label = format!("remote:{node_name}");
-            (target_model, base_url, label, None)
+            (
+                target_model,
+                base_url,
+                label,
+                None,
+                Some((node_name, ephemeral, api_key_env)),
+            )
         }
     };
 
@@ -376,6 +404,11 @@ async fn proxy_openai_request(
         && !api_key.is_empty()
     {
         req_builder = req_builder.bearer_auth(api_key.expose());
+    } else if let Some((_, _, Some(ref env_key))) = remote_info
+        && let Some(api_key) = state.config.resolve_env_secret(env_key)
+        && !api_key.is_empty()
+    {
+        req_builder = req_builder.bearer_auth(api_key.expose());
     }
 
     debug!(
@@ -385,42 +418,74 @@ async fn proxy_openai_request(
         "proxying OpenAI-compatible request"
     );
 
-    // Hold wake lock (and active request guard for local backends) for the entire request + streaming lifetime.
+    // Hold wake lock and track live Slots + Token Peek metadata for BOTH local AND remote/ephemeral targets.
     let wake_guard = state.wake_lock.acquire_inference().await;
-    let local_metrics = local_target.map(|backend| {
+    let stream_meta = if let Some(backend) = local_target {
         let seq = state.next_request_id();
         let req_id = format!("{target_model}#{seq}");
         let label = format_stream_label(&target_model, seq, client_ip);
-        LocalStreamMeta {
+        Some(StreamPeekMeta {
             backend,
-            model: target_model.clone(),
+            slot_key: target_model.clone(),
+            node: None,
             request_id: req_id,
             source_label: label,
-        }
+        })
+    } else if let Some((ref node_name, _, _)) = remote_info {
+        let seq = state.next_request_id();
+        let slot_key = format!("{node_name}/{target_model}");
+        let req_id = format!("{slot_key}#{seq}");
+        let label = format!(
+            "[{node_name}] {}",
+            format_stream_label(&target_model, seq, client_ip)
+        );
+        Some(StreamPeekMeta {
+            backend: BackendKind::Remote,
+            slot_key,
+            node: Some(node_name.clone()),
+            request_id: req_id,
+            source_label: label,
+        })
+    } else {
+        None
+    };
+    let active_guard = stream_meta.as_ref().map(|m| {
+        state.enter_request_with_id(m.backend, &m.slot_key, Some(m.request_id.clone()))
     });
-    let active_guard = local_metrics
-        .as_ref()
-        .map(|m| state.enter_request_with_id(m.backend, &m.model, Some(m.request_id.clone())));
 
+    let parent_ctx = parse_incoming_trace_context(
+        incoming_headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok()),
+        incoming_headers
+            .get("x-trace-id")
+            .and_then(|v| v.to_str().ok()),
+        incoming_headers
+            .get("x-parent-span-id")
+            .and_then(|v| v.to_str().ok()),
+    );
+    let trace_node = remote_info
+        .as_ref()
+        .map(|(n, _, _)| n.clone())
+        .unwrap_or_else(|| "local".to_string());
+
+    // Always capture and persist spans locally into SQLite; external OTLP export is optional.
     let mut tracer = if matches!(path, "/v1/chat/completions" | "/v1/completions") {
-        state
-            .config
-            .otlp_traces_endpoint
-            .as_ref()
-            .and_then(|endpoint| {
-                payload.as_object().map(|map| {
-                    LlmTraceCollector::new(
-                        endpoint.clone(),
-                        state.config.otlp_project_name.clone(),
-                        state.client.clone(),
-                        path,
-                        &asked_model,
-                        &target_model,
-                        provider_label.clone(),
-                        map,
-                    )
-                })
-            })
+        payload.as_object().map(|map| {
+            LlmTraceCollector::new(
+                state.config.otlp_traces_endpoint.clone(),
+                state.config.otlp_project_name.clone(),
+                state.client.clone(),
+                Some(state.trace_tx.clone()),
+                path,
+                &asked_model,
+                &target_model,
+                trace_node,
+                provider_label.clone(),
+                parent_ctx,
+                map,
+            )
+        })
     } else {
         None
     };
@@ -436,11 +501,21 @@ async fn proxy_openai_request(
             } else {
                 err.without_url().to_string()
             };
+            let is_ephemeral_remote = remote_info.as_ref().is_some_and(|(_, eph, _)| *eph);
+            let err_status = if is_ephemeral_remote {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
             if let Some(ref mut t) = tracer {
-                t.record_error(Some(StatusCode::BAD_GATEWAY.as_u16()), &reason);
+                t.record_error(Some(err_status.as_u16()), &reason);
                 t.finish();
             }
-            warn!(provider = %provider_label, model = %target_model, reason = %reason, "upstream proxy error");
+            if is_ephemeral_remote {
+                debug!(provider = %provider_label, model = %target_model, reason = %reason, "ephemeral remote node offline");
+            } else {
+                warn!(provider = %provider_label, model = %target_model, reason = %reason, "upstream proxy error");
+            }
             return if let Some(backend) = local_target {
                 (
                     StatusCode::BAD_GATEWAY,
@@ -453,8 +528,13 @@ async fn proxy_openai_request(
                 let node_name = provider_label
                     .strip_prefix("remote:")
                     .unwrap_or(&provider_label);
+                let code = if is_ephemeral_remote {
+                    "ephemeral_node_offline"
+                } else {
+                    "remote_node_unavailable"
+                };
                 (
-                    StatusCode::BAD_GATEWAY,
+                    err_status,
                     Json(OpenAiErrorResponse {
                         error: OpenAiErrorBody {
                             message: format!(
@@ -462,7 +542,7 @@ async fn proxy_openai_request(
                             ),
                             error_type: "api_error".to_string(),
                             param: None,
-                            code: Some("remote_node_unavailable".to_string()),
+                            code: Some(code.to_string()),
                         },
                     }),
                 )
@@ -493,7 +573,7 @@ async fn proxy_openai_request(
     }
 
     let capture_non_stream_peek = !is_sse
-        && local_metrics.is_some()
+        && stream_meta.is_some()
         && status.is_success()
         && matches!(path, "/v1/chat/completions" | "/v1/completions");
 
@@ -501,7 +581,7 @@ async fn proxy_openai_request(
     let stream_state = PassThroughState {
         inner: upstream_stream,
         state: Arc::clone(&state),
-        local_metrics,
+        stream_meta,
         is_sse,
         capture_non_stream_peek,
         non_stream_buf: Vec::new(),
@@ -521,7 +601,7 @@ async fn proxy_openai_request(
                         &mut st.line_buf,
                         &chunk,
                         &st.state,
-                        st.local_metrics.as_ref(),
+                        st.stream_meta.as_ref(),
                         st.tracer.as_mut(),
                     );
                 } else {
@@ -552,14 +632,14 @@ async fn proxy_openai_request(
                     process_sse_line(
                         &st.line_buf,
                         &st.state,
-                        st.local_metrics.as_ref(),
+                        st.stream_meta.as_ref(),
                         st.tracer.as_mut(),
                     );
                     st.line_buf.clear();
                 } else if st.capture_non_stream_peek
                     && !st.non_stream_truncated
                     && !st.non_stream_buf.is_empty()
-                    && let Some(meta) = st.local_metrics.as_ref()
+                    && let Some(meta) = st.stream_meta.as_ref()
                 {
                     process_non_stream_peek(
                         &st.non_stream_buf,
@@ -583,9 +663,10 @@ async fn proxy_openai_request(
     response
 }
 
-struct LocalStreamMeta {
+struct StreamPeekMeta {
     backend: BackendKind,
-    model: String,
+    slot_key: String,
+    node: Option<String>,
     request_id: String,
     source_label: String,
 }
@@ -593,7 +674,7 @@ struct LocalStreamMeta {
 struct PassThroughState<S> {
     inner: S,
     state: Arc<DaemonState>,
-    local_metrics: Option<LocalStreamMeta>,
+    stream_meta: Option<StreamPeekMeta>,
     is_sse: bool,
     capture_non_stream_peek: bool,
     non_stream_buf: Vec<u8>,
@@ -609,12 +690,12 @@ fn tap_sse_chunk(
     line_buf: &mut Vec<u8>,
     chunk: &[u8],
     state: &DaemonState,
-    local_metrics: Option<&LocalStreamMeta>,
+    stream_meta: Option<&StreamPeekMeta>,
     mut tracer: Option<&mut LlmTraceCollector>,
 ) {
     for &b in chunk {
         if b == b'\n' {
-            process_sse_line(line_buf, state, local_metrics, tracer.as_deref_mut());
+            process_sse_line(line_buf, state, stream_meta, tracer.as_deref_mut());
             line_buf.clear();
         } else if b != b'\r' && line_buf.len() < MAX_SSE_LINE_BYTES {
             line_buf.push(b);
@@ -688,7 +769,7 @@ fn extract_non_stream_timings(json: &Value, elapsed: Duration) -> (f64, f64) {
 fn process_non_stream_peek(
     body: &[u8],
     state: &DaemonState,
-    meta: &LocalStreamMeta,
+    meta: &StreamPeekMeta,
     elapsed: Duration,
 ) {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
@@ -700,7 +781,8 @@ fn process_non_stream_peek(
     let (decode_tps, prefill_tps) = extract_non_stream_timings(&json, elapsed);
     state.record_completed_response_for_request(
         meta.backend,
-        &meta.model,
+        &meta.slot_key,
+        meta.node.as_deref(),
         Some(&meta.request_id),
         Some(&meta.source_label),
         text,
@@ -712,7 +794,7 @@ fn process_non_stream_peek(
 fn process_sse_line(
     line_bytes: &[u8],
     state: &DaemonState,
-    local_metrics: Option<&LocalStreamMeta>,
+    stream_meta: Option<&StreamPeekMeta>,
     tracer: Option<&mut LlmTraceCollector>,
 ) {
     let Ok(line) = std::str::from_utf8(line_bytes) else {
@@ -727,10 +809,11 @@ fn process_sse_line(
         return;
     }
     if data == "[DONE]" {
-        if let Some(meta) = local_metrics {
+        if let Some(meta) = stream_meta {
             state.record_token_peek_for_request(
                 meta.backend,
-                &meta.model,
+                &meta.slot_key,
+                meta.node.as_deref(),
                 Some(&meta.request_id),
                 Some(&meta.source_label),
                 "",
@@ -745,12 +828,13 @@ fn process_sse_line(
     if let Some(t) = tracer {
         t.record_sse_json(&json);
     }
-    if let Some(meta) = local_metrics
+    if let Some(meta) = stream_meta
         && let Some(tok) = extract_sse_token(&json)
     {
         state.record_token_peek_for_request(
             meta.backend,
-            &meta.model,
+            &meta.slot_key,
+            meta.node.as_deref(),
             Some(&meta.request_id),
             Some(&meta.source_label),
             tok,
@@ -827,10 +911,14 @@ mod tests {
             local_ai_core::RemoteNode {
                 name: "RemoteBox".to_string(),
                 url: "http://100.64.0.99:11435".to_string(),
+                ephemeral: false,
+                api_key_env: None,
             },
             local_ai_core::RemoteNode {
                 name: "EmptyUrl".to_string(),
                 url: String::new(),
+                ephemeral: false,
+                api_key_env: None,
             },
         ];
 

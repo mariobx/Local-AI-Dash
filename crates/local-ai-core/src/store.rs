@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -306,7 +307,7 @@ impl BenchmarkRecord {
 }
 
 pub struct TelemetryStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
     insert_raw_sql: String,
 }
 
@@ -377,6 +378,7 @@ impl TelemetryStore {
                 last_tested TEXT NOT NULL DEFAULT ''
             );",
         )?;
+        crate::traces::init_trace_schema(&conn)?;
 
         Self::ensure_columns(&conn, "samples_raw", METRIC_COLUMNS)?;
         let rollup_needed: Vec<String> = METRIC_COLUMNS
@@ -718,6 +720,399 @@ impl TelemetryStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Real-world Coding Evals (`coding_evals.jsonl`) & Learned Model Profiles
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodingEvalRecord {
+    pub ts: String,
+    pub node: String,
+    pub model_id: String,
+    pub backend: String,
+    pub task_type: String,
+    pub no_think: bool,
+    pub attempts: u32,
+    pub attempt_1_pass: bool,
+    pub final_pass: bool,
+    pub elapsed_s: f64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub effective_tok_s: f64,
+    pub verify_cmd: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodingTaskBreakdown {
+    pub runs: usize,
+    pub attempt_1_pass_rate: f64,
+    pub final_pass_rate: f64,
+    pub avg_attempts: f64,
+    pub avg_effective_tok_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelProfileEntry {
+    pub aliases: Vec<String>,
+    pub notes: String,
+    pub prefer_no_think: bool,
+    pub scores: BTreeMap<String, f64>,
+    pub source: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodingEvalSummary {
+    pub model_id: String,
+    pub display_name: String,
+    pub aliases: Vec<String>,
+    pub runs: usize,
+    pub attempt_1_pass_rate: f64,
+    pub final_pass_rate: f64,
+    pub avg_attempts: f64,
+    pub avg_effective_tok_s: f64,
+    pub total_output_tokens: u64,
+    pub by_task: BTreeMap<String, CodingTaskBreakdown>,
+    pub best_tasks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_no_think: Option<bool>,
+}
+
+/// Normalizes a raw model identifier from `coding_evals.jsonl`, benchmarks, or remote
+/// endpoints into a stable provider/quant-agnostic key so runs from multiple nodes and
+/// aliases aggregate together cleanly (100% model-agnostic; no hardcoded model names).
+pub fn normalize_eval_model_key(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if let Some(rest) = s.strip_prefix("remote:")
+        && let Some((_, tail)) = rest.split_once(':')
+    {
+        s = tail.trim().to_string();
+    }
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.trim().is_empty()).collect();
+    if parts.len() >= 2 {
+        let last = parts[parts.len() - 1];
+        let prev = parts[parts.len() - 2];
+        if looks_like_quant_segment(last) {
+            s = prev.to_string();
+        } else {
+            s = last.to_string();
+        }
+    }
+    for ext in [".gguf", ".safetensors", ".strata"] {
+        if let Some(base) = s.strip_suffix(ext) {
+            s = base.to_string();
+        }
+    }
+    s = s.trim().to_string();
+    if s.is_empty() {
+        raw.trim().to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn looks_like_quant_segment(seg: &str) -> bool {
+    let u = seg.trim().to_ascii_uppercase();
+    u.starts_with("UD-")
+        || u.starts_with("IQ")
+        || u.starts_with("FP4")
+        || u.starts_with("FP8")
+        || u.starts_with("FP16")
+        || u.starts_with("BF16")
+        || u.starts_with("NVFP")
+        || u.starts_with("AWQ")
+        || u.starts_with("GPTQ")
+        || (u.starts_with('Q')
+            && u.len() <= 12
+            && u.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+}
+
+fn canonical_lookup_token(s: &str) -> String {
+    normalize_eval_model_key(s)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Loads `model_profiles.json` cleanly; missing or malformed files return an empty map.
+pub fn load_model_profiles(path: &Path) -> BTreeMap<String, ModelProfileEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, ModelProfileEntry>>(&raw).unwrap_or_default()
+}
+
+/// Appends one `CodingEvalRecord` as a single JSONL line to `evals_path`.
+pub fn append_coding_eval(evals_path: &Path, record: &CodingEvalRecord) -> CoreResult<()> {
+    if let Some(parent) = evals_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(evals_path)?;
+    file.write_all(line.as_bytes())?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Loads `coding_evals.jsonl` and `model_profiles.json` (either or both may be absent),
+/// aggregating real-world coding evals per normalized model ID and enriching with learned
+/// profile strengths and notes. Returns `(summaries, total_jsonl_records)`.
+pub fn load_coding_evals_and_profiles(
+    evals_path: &Path,
+    profiles_path: &Path,
+) -> (Vec<CodingEvalSummary>, usize) {
+    let profiles = load_model_profiles(profiles_path);
+
+    let mut alias_to_canonical: BTreeMap<String, String> = BTreeMap::new();
+    for (canonical, entry) in &profiles {
+        alias_to_canonical.insert(canonical_lookup_token(canonical), canonical.clone());
+        for alias in &entry.aliases {
+            let tok = canonical_lookup_token(alias);
+            if !tok.is_empty() {
+                alias_to_canonical.insert(tok, canonical.clone());
+            }
+        }
+    }
+
+    let mut records: Vec<CodingEvalRecord> = Vec::new();
+    if let Ok(raw) = fs::read_to_string(evals_path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<CodingEvalRecord>(trimmed)
+                && !rec.model_id.trim().is_empty()
+            {
+                records.push(rec);
+            }
+        }
+    }
+    let total_records = records.len();
+
+    #[derive(Default)]
+    struct TaskAccum {
+        runs: usize,
+        pass1: usize,
+        final_pass: usize,
+        attempts_sum: u64,
+        tok_s_sum: f64,
+        tok_s_count: usize,
+    }
+
+    #[derive(Default)]
+    struct ModelAccum {
+        display_name: String,
+        runs: usize,
+        pass1: usize,
+        final_pass: usize,
+        attempts_sum: u64,
+        tok_s_sum: f64,
+        tok_s_count: usize,
+        total_output_tokens: u64,
+        last_run: Option<String>,
+        tasks: BTreeMap<String, TaskAccum>,
+    }
+
+    let mut accums: BTreeMap<String, ModelAccum> = BTreeMap::new();
+    for rec in &records {
+        let norm = normalize_eval_model_key(&rec.model_id);
+        let tok = canonical_lookup_token(&norm);
+        let canonical = alias_to_canonical
+            .get(&tok)
+            .cloned()
+            .unwrap_or_else(|| norm.clone());
+
+        let entry = accums.entry(canonical.clone()).or_insert_with(|| ModelAccum {
+            display_name: canonical.clone(),
+            ..Default::default()
+        });
+        entry.runs += 1;
+        if rec.attempt_1_pass {
+            entry.pass1 += 1;
+        }
+        if rec.final_pass {
+            entry.final_pass += 1;
+        }
+        let attempts = rec.attempts.max(1) as u64;
+        entry.attempts_sum += attempts;
+        if rec.effective_tok_s.is_finite() && rec.effective_tok_s > 0.0 {
+            entry.tok_s_sum += rec.effective_tok_s;
+            entry.tok_s_count += 1;
+        }
+        entry.total_output_tokens = entry
+            .total_output_tokens
+            .saturating_add(rec.completion_tokens);
+        if !rec.ts.trim().is_empty() {
+            let replace = entry
+                .last_run
+                .as_ref()
+                .is_none_or(|prev| rec.ts.as_str() > prev.as_str());
+            if replace {
+                entry.last_run = Some(rec.ts.clone());
+            }
+        }
+
+        let task_key = {
+            let t = rec.task_type.trim().to_ascii_lowercase();
+            if t.is_empty() { "code".to_string() } else { t }
+        };
+        let ta = entry.tasks.entry(task_key).or_default();
+        ta.runs += 1;
+        if rec.attempt_1_pass {
+            ta.pass1 += 1;
+        }
+        if rec.final_pass {
+            ta.final_pass += 1;
+        }
+        ta.attempts_sum += attempts;
+        if rec.effective_tok_s.is_finite() && rec.effective_tok_s > 0.0 {
+            ta.tok_s_sum += rec.effective_tok_s;
+            ta.tok_s_count += 1;
+        }
+    }
+
+    for canonical in profiles.keys() {
+        accums
+            .entry(canonical.clone())
+            .or_insert_with(|| ModelAccum {
+                display_name: canonical.clone(),
+                ..Default::default()
+            });
+    }
+
+    let mut summaries: Vec<CodingEvalSummary> = accums
+        .into_iter()
+        .map(|(canonical, acc)| {
+            let profile = profiles.get(&canonical);
+            let mut by_task: BTreeMap<String, CodingTaskBreakdown> = BTreeMap::new();
+            for (task, ta) in &acc.tasks {
+                let runs_f = ta.runs.max(1) as f64;
+                by_task.insert(
+                    task.clone(),
+                    CodingTaskBreakdown {
+                        runs: ta.runs,
+                        attempt_1_pass_rate: ta.pass1 as f64 / runs_f,
+                        final_pass_rate: ta.final_pass as f64 / runs_f,
+                        avg_attempts: ta.attempts_sum as f64 / runs_f,
+                        avg_effective_tok_s: if ta.tok_s_count > 0 {
+                            ta.tok_s_sum / ta.tok_s_count as f64
+                        } else {
+                            0.0
+                        },
+                        profile_score: profile.and_then(|p| p.scores.get(task).copied()),
+                    },
+                );
+            }
+            if let Some(p) = profile {
+                for (task, &score) in &p.scores {
+                    by_task
+                        .entry(task.clone())
+                        .and_modify(|tb| tb.profile_score = Some(score))
+                        .or_insert(CodingTaskBreakdown {
+                            runs: 0,
+                            attempt_1_pass_rate: 0.0,
+                            final_pass_rate: 0.0,
+                            avg_attempts: 0.0,
+                            avg_effective_tok_s: 0.0,
+                            profile_score: Some(score),
+                        });
+                }
+            }
+
+            let mut ranked: Vec<(String, f64)> = by_task
+                .iter()
+                .filter_map(|(task, tb)| {
+                    if tb.runs > 0 {
+                        Some((
+                            task.clone(),
+                            tb.attempt_1_pass_rate * 0.65 + tb.final_pass_rate * 0.35,
+                        ))
+                    } else {
+                        tb.profile_score.map(|sc| (task.clone(), sc))
+                    }
+                })
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let best_tasks: Vec<String> = ranked.into_iter().take(2).map(|(t, _)| t).collect();
+
+            let (p1, pf, avg_att, avg_tps) = if acc.runs > 0 {
+                let rf = acc.runs as f64;
+                (
+                    acc.pass1 as f64 / rf,
+                    acc.final_pass as f64 / rf,
+                    acc.attempts_sum as f64 / rf,
+                    if acc.tok_s_count > 0 {
+                        acc.tok_s_sum / acc.tok_s_count as f64
+                    } else {
+                        0.0
+                    },
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+
+            CodingEvalSummary {
+                model_id: canonical.clone(),
+                display_name: acc.display_name,
+                aliases: profile.map(|p| p.aliases.clone()).unwrap_or_default(),
+                runs: acc.runs,
+                attempt_1_pass_rate: p1,
+                final_pass_rate: pf,
+                avg_attempts: avg_att,
+                avg_effective_tok_s: avg_tps,
+                total_output_tokens: acc.total_output_tokens,
+                by_task,
+                best_tasks,
+                last_run: acc.last_run,
+                profile_notes: profile
+                    .map(|p| p.notes.trim().to_string())
+                    .filter(|n| !n.is_empty()),
+                profile_source: profile
+                    .map(|p| p.source.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                prefer_no_think: profile.map(|p| p.prefer_no_think),
+            }
+        })
+        .collect();
+
+    summaries.sort_by(|a, b| {
+        b.runs
+            .cmp(&a.runs)
+            .then_with(|| {
+                b.attempt_1_pass_rate
+                    .partial_cmp(&a.attempt_1_pass_rate)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+
+    (summaries, total_records)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +1251,151 @@ mod tests {
         let re_parsed: BTreeMap<String, BenchmarkRecord> =
             serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
         assert_eq!(re_parsed.get("unsloth:Inkling-2-Mini"), Some(&rec));
+    }
+
+    #[test]
+    fn coding_evals_jsonl_aggregates_merges_profiles_and_handles_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_evals = dir.path().join("missing.jsonl");
+        let missing_profiles = dir.path().join("missing_profiles.json");
+        let (empty, total) = load_coding_evals_and_profiles(&missing_evals, &missing_profiles);
+        assert_eq!(total, 0);
+        assert!(empty.is_empty());
+
+        let evals_path = dir.path().join("coding_evals.jsonl");
+        let profiles_path = dir.path().join("model_profiles.json");
+
+        fs::write(
+            &profiles_path,
+            r#"{
+  "Alpha-122B": {
+    "aliases": ["org/Alpha-122B", "alpha-122b-q4"],
+    "notes": "Reliable refactorer on remote GPUs.",
+    "prefer_no_think": false,
+    "scores": {"code": 0.91, "fix": 0.93, "security": 0.95, "test": 0.88},
+    "source": "seeded",
+    "updated_at": "2026-12-25T00:00:00Z"
+  },
+  "Beta-14B": {
+    "aliases": ["beta14"],
+    "notes": "Fast docs writer.",
+    "prefer_no_think": true,
+    "scores": {"markdown": 0.84, "code": 0.72},
+    "source": "prior",
+    "updated_at": "2026-12-25T00:00:00Z"
+  }
+}"#,
+        )
+        .unwrap();
+
+        let mk_rec = |ts: &str,
+                      node: &str,
+                      model_id: &str,
+                      task: &str,
+                      attempts: u32,
+                      p1: bool,
+                      fin: bool,
+                      toks: u64,
+                      tps: f64| CodingEvalRecord {
+            ts: ts.to_string(),
+            node: node.to_string(),
+            model_id: model_id.to_string(),
+            backend: "openai".to_string(),
+            task_type: task.to_string(),
+            no_think: false,
+            attempts,
+            attempt_1_pass: p1,
+            final_pass: fin,
+            elapsed_s: 4.0,
+            prompt_tokens: 500,
+            completion_tokens: toks,
+            effective_tok_s: tps,
+            verify_cmd: "cargo test".to_string(),
+        };
+
+        append_coding_eval(
+            &evals_path,
+            &mk_rec(
+                "2026-12-25T01:00:00Z",
+                "tunnel",
+                "org/Alpha-122B",
+                "fix",
+                1,
+                true,
+                true,
+                400,
+                40.0,
+            ),
+        )
+        .unwrap();
+        append_coding_eval(
+            &evals_path,
+            &mk_rec(
+                "2026-12-25T01:05:00Z",
+                "local",
+                "Alpha-122B/UD-Q4_K_XL",
+                "fix",
+                2,
+                false,
+                true,
+                600,
+                30.0,
+            ),
+        )
+        .unwrap();
+        append_coding_eval(
+            &evals_path,
+            &mk_rec(
+                "2026-12-25T01:10:00Z",
+                "tunnel",
+                "alpha-122b-q4",
+                "security",
+                1,
+                true,
+                true,
+                500,
+                50.0,
+            ),
+        )
+        .unwrap();
+        // Inject a malformed line to verify graceful resilience.
+        let mut f = fs::OpenOptions::new().append(true).open(&evals_path).unwrap();
+        use std::io::Write;
+        writeln!(f, "{{not valid json").unwrap();
+
+        let (summaries, total_records) = load_coding_evals_and_profiles(&evals_path, &profiles_path);
+        assert_eq!(total_records, 3);
+        assert_eq!(summaries.len(), 2);
+
+        let alpha = summaries
+            .iter()
+            .find(|s| s.model_id == "Alpha-122B")
+            .expect("Alpha-122B summary");
+        assert_eq!(alpha.runs, 3);
+        assert!((alpha.attempt_1_pass_rate - (2.0 / 3.0)).abs() < 0.001);
+        assert!((alpha.final_pass_rate - 1.0).abs() < 0.001);
+        assert!((alpha.avg_attempts - (4.0 / 3.0)).abs() < 0.001);
+        assert!((alpha.avg_effective_tok_s - 40.0).abs() < 0.001);
+        assert_eq!(alpha.total_output_tokens, 1500);
+        assert_eq!(alpha.last_run.as_deref(), Some("2026-12-25T01:10:00Z"));
+        assert_eq!(
+            alpha.profile_notes.as_deref(),
+            Some("Reliable refactorer on remote GPUs.")
+        );
+        assert_eq!(alpha.by_task["fix"].runs, 2);
+        assert!((alpha.by_task["fix"].attempt_1_pass_rate - 0.5).abs() < 0.001);
+        assert_eq!(alpha.by_task["fix"].profile_score, Some(0.93));
+        assert_eq!(alpha.by_task["security"].runs, 1);
+        assert!((alpha.by_task["security"].attempt_1_pass_rate - 1.0).abs() < 0.001);
+        assert_eq!(alpha.best_tasks.first().map(String::as_str), Some("security"));
+
+        // Profile-only model still surfaces cleanly with 0 runs and learned priors.
+        let beta = summaries
+            .iter()
+            .find(|s| s.model_id == "Beta-14B")
+            .expect("Beta-14B profile summary");
+        assert_eq!(beta.runs, 0);
+        assert_eq!(beta.prefer_no_think, Some(true));
+        assert_eq!(beta.by_task["markdown"].profile_score, Some(0.84));
     }
 }

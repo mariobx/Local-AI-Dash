@@ -201,7 +201,7 @@ fn band_activity(rgba: &[u8], width: u32, y_start: u32, y_end: u32, x_start: u32
 struct MeasureTabsApp {
     measured: bool,
     bar_width: f32,
-    btn_ranges: [(f32, f32); 5],
+    btn_ranges: [(f32, f32); 6],
 }
 
 impl Default for MeasureTabsApp {
@@ -209,7 +209,7 @@ impl Default for MeasureTabsApp {
         Self {
             measured: false,
             bar_width: 0.0,
-            btn_ranges: [(0.0, 0.0); 5],
+            btn_ranges: [(0.0, 0.0); 6],
         }
     }
 }
@@ -219,12 +219,13 @@ impl App for MeasureTabsApp {
         if self.measured {
             return;
         }
-        let tabs: [(Icon, &str, Option<usize>); 5] = [
-            (Icon::Flash, "Slots", Some(3)),
+        let tabs: [(Icon, &str, Option<usize>); 6] = [
+            (Icon::Flash, "Slots", Some(4)),
             (Icon::Eye, "Peek", None),
             (Icon::Sliders, "Performance", None),
-            (Icon::Layers, "Models", Some(8)),
-            (Icon::Star, "Benchmarks", Some(6)),
+            (Icon::Layers, "Models", Some(9)),
+            (Icon::Star, "Benchmarks", Some(7)),
+            (Icon::Search, "Traces", Some(42)),
         ];
         region(ctx, "measure_tabs", rect(0.0, 0.0, 1280.0, 800.0), |ui| {
             let active_st = TextStyle::new(12.0).weight(Weight::Semibold);
@@ -287,6 +288,20 @@ fn render_all_tabs_themes_and_compact_size() {
             AccentPreset::ProMonochrome,
             1280,
             800,
+        ),
+        (
+            "tab_5_traces.png",
+            5,
+            AccentPreset::ProMonochrome,
+            1280,
+            800,
+        ),
+        (
+            "tab_5_traces_960x640.png",
+            5,
+            AccentPreset::ProMonochrome,
+            960,
+            640,
         ),
         (
             "tab_2_performance_amber.png",
@@ -390,8 +405,8 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     let (width, height) = (1280u32, 800u32);
 
     // Capture reference frames for each tab via direct DashApp initialization.
-    let mut refs: Vec<Vec<u8>> = Vec::with_capacity(5);
-    for tab in 0..5 {
+    let mut refs: Vec<Vec<u8>> = Vec::with_capacity(6);
+    for tab in 0..6 {
         let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
         let mut app = DashApp::with_demo_data(tab);
         app.set_accent_preset(AccentPreset::ProMonochrome);
@@ -406,11 +421,10 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     measure_host.step(&mut measurer, 1.0 / 60.0, &[]);
     assert!(measurer.measured);
 
-    // Detect the exact recessed top tab bar horizontal span inside y=22..56 if clamped;
-    // otherwise use the mathematically centered x from app.rs.
+    // Compute exact tab bar x matching app.rs clamp logic (`left_rect.max.x + 12.0` .. `right_rect.min.x - 12.0`).
     let ideal_bar_left = (width as f32) * 0.5 - measurer.bar_width * 0.5;
     let tab_center_y = 39.0f32;
-    let tab_centers: [f32; 5] = std::array::from_fn(|i| {
+    let tab_centers: [f32; 6] = std::array::from_fn(|i| {
         let (x0, x1) = measurer.btn_ranges[i];
         ideal_bar_left + (x0 + x1) * 0.5
     });
@@ -445,6 +459,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
         (2usize, "Performance", 1usize),
         (3usize, "Models", 2usize),
         (4usize, "Benchmarks", 3usize),
+        (5usize, "Traces", 4usize),
     ];
 
     for (target, label, prev) in sequence {
@@ -475,7 +490,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
                     }
                 }
             }
-            let d_vs_all: Vec<f64> = (0..5).map(|t| diff_fraction(&frame, &refs[t])).collect();
+            let d_vs_all: Vec<f64> = (0..6).map(|t| diff_fraction(&frame, &refs[t])).collect();
             println!(
                 "DIFF_DIAG {label}: count={count} bbox=({min_x},{min_y})..({max_x},{max_y}) diff_vs_tabs={d_vs_all:.4?} last_partial={} wants_repaint={}",
                 h.last_frame_partial(),
@@ -496,26 +511,26 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     // Probe the bottom edge where a bottom tab bar used to live: clicks must NOT switch tabs.
     for x in [320.0f32, 520.0, 720.0, 920.0] {
         let frame = click_tab(&mut h, &mut app, x, (height - 28) as f32);
-        let d_bench = diff_fraction(&frame, &refs[4]);
+        let d_traces = diff_fraction(&frame, &refs[5]);
         assert!(
-            d_bench < 0.02,
-            "Bottom click at ({x}, {}) unexpectedly altered Benchmarks view (diff={d_bench:.4}) — bottom tab bar may still exist!",
+            d_traces < 0.02,
+            "Bottom click at ({x}, {}) unexpectedly altered Traces view (diff={d_traces:.4}) — bottom tab bar may still exist!",
             height - 28
         );
     }
-    println!("NO_BOTTOM_BAR_CHECK: 4 bottom-edge clicks left Benchmarks view unchanged");
+    println!("NO_BOTTOM_BAR_CHECK: 4 bottom-edge clicks left Traces view unchanged");
 
     // Click back to Slots (tab 0) via the top tab bar.
     let frame_slots = click_tab(&mut h, &mut app, tab_centers[0], tab_center_y);
     let d_slots = diff_fraction(&frame_slots, &refs[0]);
-    let d_bench = diff_fraction(&frame_slots, &refs[4]);
+    let d_traces = diff_fraction(&frame_slots, &refs[5]);
     println!(
-        "CLICK_TOP_TAB Slots ({:.1},{tab_center_y:.1}): diff_vs_target={d_slots:.4} diff_vs_prev={d_bench:.4}",
+        "CLICK_TOP_TAB Slots ({:.1},{tab_center_y:.1}): diff_vs_target={d_slots:.4} diff_vs_prev={d_traces:.4}",
         tab_centers[0]
     );
     assert!(
-        d_slots < 0.02 && d_bench > 0.05,
-        "Clicking top tab 'Slots' did not return to tab 0 (d_slots={d_slots:.4}, d_bench={d_bench:.4})"
+        d_slots < 0.02 && d_traces > 0.05,
+        "Clicking top tab 'Slots' did not return to tab 0 (d_slots={d_slots:.4}, d_traces={d_traces:.4})"
     );
     assert!(
         !h.ctx.wants_repaint(),
@@ -565,5 +580,44 @@ fn render_peek_scrolled_with_scrollbar() {
     assert!(
         !wants_repaint,
         "Runaway repaint detected on tab_1_peek_scrolled.png"
+    );
+}
+
+#[test]
+fn render_benchmarks_expanded_task_drawer() {
+    let (out_dir, _tmp_guard) = screenshot_output_dir();
+    let (width, height) = (1280u32, 800u32);
+    let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
+    let mut app = DashApp::with_demo_data(4);
+    app.set_accent_preset(AccentPreset::ProMonochrome);
+    app.setup(&mut h.ctx);
+    h.settle(&mut app, 2.0);
+    let before = h.pixels();
+
+    // Click the Remote-122B row (row 5, y ~= 542) to expand its per-task breakdown drawer.
+    let click_pos = vec2(260.0, 542.0);
+    h.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(click_pos)]);
+    h.step(&mut app, 1.0 / 60.0, &[Event::PointerDown]);
+    h.step(&mut app, 1.0 / 60.0, &[Event::PointerUp]);
+    h.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(vec2(4.0, 4.0))]);
+    h.settle(&mut app, 2.0);
+
+    let wants_repaint = h.ctx.wants_repaint();
+    let after = h.pixels();
+    let changed = diff_fraction(&before, &after);
+    assert!(
+        changed > 0.01,
+        "Expected clicking a benchmark row to expand per-task breakdown drawer (diff={changed:.4})"
+    );
+    assert_oled_black_gutters("tab_4_benchmarks_drawer.png", &after, width, height);
+    let out_path = out_dir.join("tab_4_benchmarks_drawer.png");
+    let (luma_mean, luma_std, luma_min, luma_max, distinct_colors) =
+        save_and_verify_png(&out_path, width, height, &after);
+    println!(
+        "RENDERED tab_4_benchmarks_drawer.png ({width}x{height}): diff={changed:.3} mean={luma_mean:.2} std={luma_std:.2} range=[{luma_min},{luma_max}] distinct>={distinct_colors} wants_repaint={wants_repaint}"
+    );
+    assert!(
+        !wants_repaint,
+        "Runaway repaint detected on tab_4_benchmarks_drawer.png"
     );
 }

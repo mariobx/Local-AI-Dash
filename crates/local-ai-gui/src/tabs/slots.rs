@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
-use local_ai_core::{ModelSlotInfo, SlotResidencyStatus};
-use rust_glass::prelude::*;
+use local_ai_core::{BackendKind, ModelSlotInfo, SlotResidencyStatus};
 use rust_glass::context::Cursor;
+use rust_glass::prelude::*;
 
 use crate::client::{ClientCommand, LiveDataState};
+use crate::fleet_strip::draw_fleet_strip;
 use crate::theme::{
     BG_ACTIVE, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, BORDER_SUBTLE, DOT_BAD,
-    DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     backend_short_label, draw_rfc_pill, draw_rfc_pill_at, format_gb, format_tps,
     slot_status_label, truncate_chars,
 };
@@ -26,6 +27,10 @@ pub fn show_slots_tab(
 ) {
     let snap = live.snapshot.as_ref();
     let slots: &[ModelSlotInfo] = snap.map(|s| s.slots.as_slice()).unwrap_or(&[]);
+
+    // Always-visible Fleet Strip (local + all remote/ephemeral GPU nodes)
+    draw_fleet_strip(ui, snap, live, None);
+    ui.space(6.0);
 
     // Summary KPI strip: monochrome bordered pills with subtle 6px semantic dots
     ui.horizontal(|ui| {
@@ -162,15 +167,37 @@ pub fn show_slots_tab(
                 let mono_st = TextStyle::new(12.0).weight(Weight::Medium).mono();
                 let badge_st = TextStyle::new(10.5).weight(Weight::Medium).mono();
 
+                let is_remote = slot.backend == BackendKind::Remote;
                 let display = if slot.display_name.is_empty() {
                     truncate_chars(&slot.id, 30)
                 } else {
                     truncate_chars(&slot.display_name, 30)
                 };
-                let sub_id = truncate_chars(&slot.id, 34);
-                let b_label = backend_short_label(slot.backend);
+                let sub_id = if is_remote && slot.active_requests > 0 {
+                    format!(
+                        "{} · {} active",
+                        truncate_chars(&slot.id, 24),
+                        slot.active_requests
+                    )
+                } else {
+                    truncate_chars(&slot.id, 34)
+                };
+                let b_label_owned = if is_remote {
+                    slot.node
+                        .as_deref()
+                        .map(|n| truncate_chars(n, 11))
+                        .unwrap_or_else(|| "Remote".to_string())
+                } else {
+                    backend_short_label(slot.backend).to_string()
+                };
                 let s_label = slot_status_label(slot.status);
-                let vram_text = if slot.vram_gb > 0.0 && slot.size_gb > 0.0 {
+                let vram_text = if is_remote && slot.vram_gb <= 0.0 && slot.size_gb <= 0.0 {
+                    if slot.ephemeral {
+                        "EPHEMERAL".to_string()
+                    } else {
+                        "REMOTE GPU".to_string()
+                    }
+                } else if slot.vram_gb > 0.0 && slot.size_gb > 0.0 {
                     format!("{} / {}", format_gb(slot.vram_gb), format_gb(slot.size_gb))
                 } else if slot.vram_gb > 0.0 {
                     format_gb(slot.vram_gb)
@@ -191,7 +218,7 @@ pub fn show_slots_tab(
 
                 let name_lay = ui.layout_text(&display, &name_st);
                 let sub_lay = ui.layout_text(&sub_id, &sub_st);
-                let b_lay = ui.layout_text(b_label, &badge_st);
+                let b_lay = ui.layout_text(&b_label_owned, &badge_st);
                 let s_lay = ui.layout_text(s_label, &badge_st);
                 let vram_lay = ui.layout_text(&vram_text, &mono_st);
                 let ctx_lay = ui.layout_text(&ctx_text, &mono_st);
@@ -217,11 +244,18 @@ pub fn show_slots_tab(
                     p.text(vec2(x0, row_rect.min.y + 7.0), &name_lay, TEXT_PRIMARY);
                     p.text(vec2(x0, row_rect.min.y + 25.0), &sub_lay, TEXT_MUTED);
 
+                    let b_extra = if is_remote { 24.0 } else { 16.0 };
                     let b_rect = Rect::from_min_size(
                         vec2(x0 + col_model, cy - 11.0),
-                        vec2((b_lay.size.x + 16.0).min(col_backend - 8.0), 22.0),
+                        vec2((b_lay.size.x + b_extra).min(col_backend - 8.0), 22.0),
                     );
-                    draw_rfc_pill_at(&mut p, b_rect, &b_lay, None, false);
+                    draw_rfc_pill_at(
+                        &mut p,
+                        b_rect,
+                        &b_lay,
+                        if is_remote { Some(SEMANTIC_TEAL) } else { None },
+                        false,
+                    );
 
                     let s_rect = Rect::from_min_size(
                         vec2(x0 + col_model + col_backend, cy - 11.0),
@@ -273,22 +307,33 @@ pub fn show_slots_tab(
                 );
                 let is_loaded = slot.status != SlotResidencyStatus::Idle;
                 ui.in_rect(("slot_act", idx), act_rect, |ui| {
-                    let clicked = if is_loaded {
-                        rfc_action_button(ui, "Unload", Some(DOT_BAD), act_w, true, false)
+                    if is_remote {
+                        rfc_action_button(
+                            ui,
+                            if slot.ephemeral { "Ephemeral" } else { "Remote" },
+                            Some(SEMANTIC_TEAL),
+                            act_w,
+                            false,
+                            false,
+                        );
                     } else {
-                        rfc_action_button(ui, "Load", Some(DOT_OK), act_w, true, true)
-                    };
-                    if clicked {
-                        if is_loaded {
-                            pending_cmds.push(ClientCommand::UnloadModel {
-                                model: slot.id.clone(),
-                                backend: Some(slot.backend),
-                            });
+                        let clicked = if is_loaded {
+                            rfc_action_button(ui, "Unload", Some(DOT_BAD), act_w, true, false)
                         } else {
-                            pending_cmds.push(ClientCommand::LoadModel {
-                                model: slot.id.clone(),
-                                backend: Some(slot.backend),
-                            });
+                            rfc_action_button(ui, "Load", Some(DOT_OK), act_w, true, true)
+                        };
+                        if clicked {
+                            if is_loaded {
+                                pending_cmds.push(ClientCommand::UnloadModel {
+                                    model: slot.id.clone(),
+                                    backend: Some(slot.backend),
+                                });
+                            } else {
+                                pending_cmds.push(ClientCommand::LoadModel {
+                                    model: slot.id.clone(),
+                                    backend: Some(slot.backend),
+                                });
+                            }
                         }
                     }
                 });

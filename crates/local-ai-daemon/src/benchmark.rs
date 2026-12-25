@@ -16,6 +16,8 @@ pub struct BenchmarkConfig {
     pub model: String,
     pub display_name: String,
     pub backend: BackendKind,
+    /// Optional explicit engine identifier (e.g. `remote:colab`) for `BenchmarkRecord.engine`.
+    pub engine_override: Option<String>,
     pub base_url: String,
     pub api_key: Option<SecretString>,
     pub max_tokens: u32,
@@ -28,6 +30,14 @@ pub struct BenchmarkConfig {
 }
 
 impl BenchmarkConfig {
+    pub fn engine_name(&self) -> String {
+        self.engine_override
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.backend.to_string())
+    }
+
     pub fn record_key_model_id(&self) -> &str {
         if self.model.trim().is_empty() {
             self.display_name.as_str()
@@ -303,7 +313,7 @@ where
     }
 
     Ok(BenchmarkRecord {
-        engine: cfg.backend.to_string(),
+        engine: cfg.engine_name(),
         model_id: cfg.model.clone(),
         display_name: if cfg.display_name.trim().is_empty() {
             cfg.model.clone()
@@ -494,7 +504,7 @@ where
     };
 
     Ok(BenchmarkRecord {
-        engine: cfg.backend.to_string(),
+        engine: cfg.engine_name(),
         model_id: cfg.model.clone(),
         display_name: if cfg.display_name.trim().is_empty() {
             cfg.model.clone()
@@ -654,6 +664,7 @@ mod tests {
             model: "qwen-test".to_string(),
             display_name: "Qwen Test".to_string(),
             backend: BackendKind::Unsloth,
+            engine_override: None,
             base_url,
             api_key: Some(SecretString::new("sk-top-secret-999")),
             max_tokens: 64,
@@ -732,6 +743,7 @@ mod tests {
             model: "local-test".to_string(),
             display_name: String::new(),
             backend: BackendKind::LlamaServer,
+            engine_override: None,
             base_url,
             api_key: Some(SecretString::new("   ")),
             max_tokens: 16,
@@ -785,6 +797,7 @@ mod tests {
             model: "qwen3:14b".to_string(),
             display_name: String::new(),
             backend: BackendKind::Ollama,
+            engine_override: None,
             base_url,
             api_key: None,
             max_tokens: 32,
@@ -829,6 +842,7 @@ mod tests {
             model: "test-model".to_string(),
             display_name: String::new(),
             backend: BackendKind::Unsloth,
+            engine_override: None,
             base_url,
             api_key: Some(SecretString::new("sk-echoed-secret-123")),
             max_tokens: 32,
@@ -857,6 +871,7 @@ mod tests {
             model: "test-model".to_string(),
             display_name: String::new(),
             backend: BackendKind::Ollama,
+            engine_override: None,
             base_url: "http://127.0.0.1:1".to_string(),
             api_key: None,
             max_tokens: 16,
@@ -898,6 +913,7 @@ mod tests {
             model: "qwen4-35b-a3b-ultra".to_string(),
             display_name: "qwen4-strata".to_string(),
             backend: BackendKind::Strata,
+            engine_override: None,
             base_url,
             api_key: None,
             max_tokens: 256,
