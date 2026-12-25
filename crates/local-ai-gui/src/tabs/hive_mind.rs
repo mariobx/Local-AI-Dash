@@ -1274,7 +1274,7 @@ impl HiveGraph {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(|s| truncate_chars(s, 14))
+                        .map(|s| short_agent_badge(s, 14))
                         .unwrap_or_else(|| format!("#{sibling_num}"));
 
                     self.petals.insert(
@@ -7583,7 +7583,7 @@ fn draw_endpoint_inspector_body(
                             .get(rid)
                             .and_then(|r| r.agent_name.as_deref())
                             .filter(|s| !s.is_empty())
-                            .map(|s| truncate_chars(s, 12))
+                            .map(|s| short_agent_badge(s, 12))
                             .unwrap_or_else(|| "worker".to_string());
                         let lbl = format!("#{num} {name}");
                         let is_cur = *rid == active_req_id;
@@ -9370,6 +9370,26 @@ fn extract_rolling_lines(text: &str, max_lines: usize, max_chars: usize) -> Vec<
     }
 }
 
+/// Extracts a concise human-readable subagent/thread badge from colon- or path-delimited
+/// agent identifiers (e.g. `"local-coder:code:test_crash_clusterer.py"` -> `"test_crash_cl…"`).
+fn short_agent_badge(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tail = trimmed
+        .rsplit(':')
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or(trimmed)
+        .trim();
+    let basename = tail
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or(tail)
+        .trim();
+    truncate_chars(basename, max_chars)
+}
+
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
@@ -9923,5 +9943,17 @@ mod tests {
             state.tick(0.05, None);
         }
         assert!(!state.live_graph.pods.contains_key(&ep_id));
+    }
+
+    #[test]
+    fn short_agent_badge_extracts_meaningful_tail_from_delimited_names() {
+        assert_eq!(short_agent_badge("local-coder:code:app.py", 14), "app.py");
+        assert_eq!(
+            short_agent_badge("local-coder:fix:src/cli/monitor_cmd.py", 14),
+            "monitor_cmd.py"
+        );
+        assert_eq!(short_agent_badge("lead-coder", 14), "lead-coder");
+        let long = short_agent_badge("local-coder:code:test_crash_clusterer.py", 14);
+        assert!(long.starts_with("test_crash_c"), "got {long}");
     }
 }
