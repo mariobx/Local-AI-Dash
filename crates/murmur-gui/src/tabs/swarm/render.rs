@@ -378,6 +378,21 @@ pub(super) fn draw_task_orb_conduits(
         if fade <= 0.02 {
             continue;
         }
+        if let TaskOrbAnchor::Core(ck) = &orb.anchor
+            && !cores.iter().any(|(k, _, _)| k == ck)
+        {
+            continue;
+        }
+        let owner_core_key = match &orb.anchor {
+            TaskOrbAnchor::Core(ck) => Some(ck.as_str()),
+            _ => None,
+        };
+        let focus_dim = state
+            .focused_core_key
+            .as_deref()
+            .and_then(|fk| owner_core_key.map(|ck| if ck == fk { 1.0 } else { 0.16 }))
+            .unwrap_or(1.0);
+        let fade = fade * focus_dim;
         let sc = ease_out_cubic(orb.spawn_t).max(0.25);
         let anchor_c = graph.task_orb_anchor_pos(&orb.anchor);
         let anchor_s = graph.task_orb_anchor_size(&orb.anchor);
@@ -1030,7 +1045,7 @@ pub(super) fn draw_center_core(
         let sub_line = if let Some(hero) = core_orch.hero_subtitle()
             && (is_active || state.mode == SwarmMode::Replay || core_orch.status_report.is_some())
         {
-            truncate_chars(hero, 34)
+            truncate_chars(hero, 72)
         } else if peer_count > 0 && !multi_core {
             format!(
                 "{online_nodes} nodes online · {peer_count} peer{}",
@@ -1069,9 +1084,10 @@ pub(super) fn draw_center_core(
         let badge_st = TextStyle::new((8.2 * z).clamp(6.8, 11.2))
             .weight(Weight::Semibold)
             .mono();
-        let sub_st = TextStyle::new((9.4 * z).clamp(7.5, 13.0))
-            .wrap((core_rect.width() - 26.0 * z).max(40.0))
+        let sub_st = TextStyle::new((9.2 * z).clamp(7.5, 12.8))
+            .wrap((core_rect.width() - 32.0 * z).max(40.0))
             .align(TextAlign::Center);
+        let sub_single_st = TextStyle::new((9.2 * z).clamp(7.5, 12.8));
         let foot_st = TextStyle::new((9.0 * z).clamp(6.4, 13.0))
             .weight(Weight::Semibold)
             .mono();
@@ -1080,6 +1096,7 @@ pub(super) fn draw_center_core(
         let name_lay = ui.layout_text(&name_text, &name_st);
         let meta_lay = meta_badge.as_deref().map(|m| ui.layout_text(m, &badge_st));
         let sub_lay = ui.layout_text(&sub_line, &sub_st);
+        let sub_single_lay = ui.layout_text(&sub_line, &sub_single_st);
         let mut foot_lay = ui.layout_text(&footer_text, &foot_st);
         let max_foot_w = (core_rect.width() * 0.76).max(32.0);
         if foot_lay.size.x > max_foot_w && core_active_routes > 0 {
@@ -1103,90 +1120,160 @@ pub(super) fn draw_center_core(
             )
         });
 
-        let mut p = ui.ctx.painter(ui.layer, inner_clip);
-        p.opacity = focus_alpha;
-        let cx = core_rect.center().x;
+        let mut needs_marquee_repaint = false;
+        {
+            let mut p = ui.ctx.painter(ui.layer, inner_clip);
+            p.opacity = focus_alpha;
+            let cx = core_rect.center().x;
 
-        let pill_w = status_lay.size.x + 20.0 * z;
-        let pill_h = (17.0 * z).clamp(12.0, 22.0);
-        let pill_y = core_rect.min.y + 15.0 * z;
-        let pill_rect =
-            Rect::from_center_size(vec2(cx, pill_y + pill_h * 0.5), vec2(pill_w, pill_h));
-        p.fill(pill_rect, Corner::Capsule, BG_BLACK.alpha(0.76));
-        p.stroke(pill_rect, Corner::Capsule, 1.0, status_col.alpha(0.45));
-        let dot_r = (3.0 * z).clamp(2.0, 4.5);
-        let dot_pos = vec2(pill_rect.min.x + 8.0 * z, pill_rect.center().y);
-        p.fill(
-            Rect::from_center_size(dot_pos, Vec2::splat(dot_r * 2.0)),
-            Corner::Capsule,
-            status_col,
-        );
-        p.text(
-            vec2(
-                dot_pos.x + 5.5 * z,
-                pill_rect.center().y - status_lay.size.y * 0.5,
-            ),
-            &status_lay,
-            if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
-        );
-
-        // Real full-color harness logo medallion + Hero Title centered cleanly
-        let emb_r = (8.8 * z).clamp(5.4, 12.0);
-        let max_row_w = (core_rect.width() - 22.0 * z).max(40.0);
-        let row_w = (emb_r * 2.0 + 5.5 * z + name_lay.size.x).min(max_row_w);
-        let name_y = pill_rect.max.y + 8.0 * z;
-        let row_cy = name_y + name_lay.size.y * 0.5;
-        let start_x = cx - row_w * 0.5;
-        draw_brand_emblem(
-            &mut p,
-            vec2(start_x + emb_r, row_cy),
-            emb_r,
-            core_brand,
-            core_brand_tex,
-            core_rim_col,
-            mono_lay.as_ref(),
-        );
-        p.text(
-            vec2(start_x + emb_r * 2.0 + 5.5 * z, name_y),
-            &name_lay,
-            TEXT_PRIMARY,
-        );
-
-        let mut cursor_y = name_y + name_lay.size.y + 4.5 * z;
-        if let Some(ref ml) = meta_lay {
-            let mh = (14.5 * z).clamp(11.0, 19.0);
-            let mw = (ml.size.x + 12.0 * z).min(core_rect.width() - 26.0 * z);
-            let mr = Rect::from_center_size(vec2(cx, cursor_y + mh * 0.5), vec2(mw, mh));
-            p.fill(mr, Corner::Capsule, BG_BLACK.lerp(core_rim_col, 0.16).alpha(0.84));
-            p.stroke(mr, Corner::Capsule, 0.9, core_rim_col.alpha(0.62));
-            p.text_centered(mr, ml, core_rim_col.lerp(TEXT_PRIMARY, 0.45), 1.0);
-            cursor_y = mr.max.y + 4.0 * z;
-        }
-
-        let foot_y = core_rect.max.y - 24.0 * z - foot_lay.size.y * 0.5;
-        let foot_col = if core_active_routes > 0 {
-            DOT_OK
-        } else {
-            TEXT_MUTED
-        };
-
-        let sub_max_y = foot_y - 4.0 * z;
-        if sub_max_y - cursor_y >= 10.0 {
-            let old_clip = p.clip;
-            p.clip = Rect {
-                min: vec2(inner_clip.min.x, cursor_y),
-                max: vec2(inner_clip.max.x, sub_max_y),
+            let pill_w = (status_lay.size.x + 20.0 * z).min(core_rect.width() - 30.0 * z);
+            let pill_h = (17.0 * z).clamp(12.0, 22.0);
+            let pill_y = core_rect.min.y + 15.0 * z;
+            let pill_rect =
+                Rect::from_center_size(vec2(cx, pill_y + pill_h * 0.5), vec2(pill_w, pill_h));
+            p.fill(pill_rect, Corner::Capsule, BG_BLACK.alpha(0.76));
+            p.stroke(pill_rect, Corner::Capsule, 1.0, status_col.alpha(0.45));
+            let dot_r = (3.0 * z).clamp(2.0, 4.5);
+            let dot_pos = vec2(pill_rect.min.x + 8.0 * z, pill_rect.center().y);
+            p.fill(
+                Rect::from_center_size(dot_pos, Vec2::splat(dot_r * 2.0)),
+                Corner::Capsule,
+                status_col,
+            );
+            let status_clip = Rect {
+                min: vec2(dot_pos.x + 4.5 * z, pill_rect.min.y),
+                max: vec2(pill_rect.max.x - 5.0 * z, pill_rect.max.y),
             }
             .intersect(inner_clip);
-            p.text(
-                vec2(cx - sub_lay.size.x * 0.5, cursor_y),
-                &sub_lay,
-                TEXT_SECONDARY,
-            );
-            p.clip = old_clip;
-        }
+            if status_clip.is_positive() {
+                let saved = p.clip;
+                p.clip = status_clip;
+                p.text(
+                    vec2(
+                        dot_pos.x + 5.5 * z,
+                        pill_rect.center().y - status_lay.size.y * 0.5,
+                    ),
+                    &status_lay,
+                    if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                );
+                p.clip = saved;
+            }
 
-        p.text(vec2(cx - foot_lay.size.x * 0.5, foot_y), &foot_lay, foot_col);
+            // Real full-color harness logo medallion + Hero Title centered cleanly
+            let emb_r = (8.8 * z).clamp(5.4, 12.0);
+            let max_row_w = (core_rect.width() - 24.0 * z).max(40.0);
+            let row_w = (emb_r * 2.0 + 5.5 * z + name_lay.size.x).min(max_row_w);
+            let name_y = pill_rect.max.y + 8.0 * z;
+            let row_cy = name_y + name_lay.size.y * 0.5;
+            let start_x = cx - row_w * 0.5;
+            draw_brand_emblem(
+                &mut p,
+                vec2(start_x + emb_r, row_cy),
+                emb_r,
+                core_brand,
+                core_brand_tex,
+                core_rim_col,
+                mono_lay.as_ref(),
+            );
+            let name_clip = Rect {
+                min: vec2(start_x + emb_r * 2.0 + 4.0 * z, name_y - 2.0),
+                max: vec2(cx + max_row_w * 0.5 + 2.0, name_y + name_lay.size.y + 2.0),
+            }
+            .intersect(inner_clip);
+            if name_clip.is_positive() {
+                let saved = p.clip;
+                p.clip = name_clip;
+                p.text(
+                    vec2(start_x + emb_r * 2.0 + 5.5 * z, name_y),
+                    &name_lay,
+                    TEXT_PRIMARY,
+                );
+                p.clip = saved;
+            }
+
+            // Meta badge pill under folder title: strictly clipped inside pill with smooth
+            // continuous sliding marquee whenever text exceeds the pill's inner window!
+            let mut cursor_y = name_y + name_lay.size.y + 4.5 * z;
+            if let Some(ref ml) = meta_lay {
+                let mh = (14.5 * z).clamp(11.0, 19.0);
+                let max_mw = (core_rect.width() - 30.0 * z).max(36.0);
+                let mw = (ml.size.x + 12.0 * z).min(max_mw);
+                let mr = Rect::from_center_size(vec2(cx, cursor_y + mh * 0.5), vec2(mw, mh));
+                p.fill(mr, Corner::Capsule, BG_BLACK.lerp(core_rim_col, 0.16).alpha(0.84));
+                p.stroke(mr, Corner::Capsule, 0.9, core_rim_col.alpha(0.62));
+                let text_win = mr.shrink2(vec2((6.0 * z).clamp(3.0, 8.0), 0.5)).intersect(inner_clip);
+                if text_win.is_positive() {
+                    let badge_col = core_rim_col.lerp(TEXT_PRIMARY, 0.45);
+                    if draw_marquee_text(
+                        &mut p,
+                        text_win,
+                        ml,
+                        badge_col,
+                        state.anim_time,
+                        (26.0 * z).clamp(16.0, 38.0),
+                    ) {
+                        needs_marquee_repaint = true;
+                    }
+                }
+                cursor_y = mr.max.y + 4.0 * z;
+            }
+
+            let foot_y = core_rect.max.y - 24.0 * z - foot_lay.size.y * 0.5;
+            let foot_col = if core_active_routes > 0 {
+                DOT_OK
+            } else {
+                TEXT_MUTED
+            };
+
+            let sub_max_y = foot_y - 4.0 * z;
+            let sub_avail_h = sub_max_y - cursor_y;
+            if sub_avail_h >= 10.0 {
+                let sub_win = Rect {
+                    min: vec2(core_rect.min.x + 16.0 * z, cursor_y),
+                    max: vec2(core_rect.max.x - 16.0 * z, sub_max_y),
+                }
+                .intersect(inner_clip);
+                if sub_win.is_positive() {
+                    if sub_lay.size.y > sub_avail_h + 1.5 && sub_single_lay.size.x > sub_win.width() {
+                        // Overflowing status/prompt text: smooth rolling single-line marquee!
+                        if draw_marquee_text(
+                            &mut p,
+                            sub_win,
+                            &sub_single_lay,
+                            TEXT_SECONDARY,
+                            state.anim_time + 0.6,
+                            (30.0 * z).clamp(18.0, 44.0),
+                        ) {
+                            needs_marquee_repaint = true;
+                        }
+                    } else {
+                        let old_clip = p.clip;
+                        p.clip = sub_win;
+                        p.text(
+                            vec2(cx - sub_lay.size.x * 0.5, cursor_y),
+                            &sub_lay,
+                            TEXT_SECONDARY,
+                        );
+                        p.clip = old_clip;
+                    }
+                }
+            }
+
+            let foot_clip = Rect {
+                min: vec2(core_rect.min.x + 18.0 * z, foot_y - 2.0),
+                max: vec2(core_rect.max.x - 18.0 * z, core_rect.max.y - 8.0 * z),
+            }
+            .intersect(inner_clip);
+            if foot_clip.is_positive() {
+                let saved = p.clip;
+                p.clip = foot_clip;
+                p.text(vec2(cx - foot_lay.size.x * 0.5, foot_y), &foot_lay, foot_col);
+                p.clip = saved;
+            }
+        }
+        if needs_marquee_repaint {
+            ui.ctx.request_repaint();
+        }
     }
 }
 
@@ -2290,9 +2377,51 @@ fn task_orb_cycle_progress(task: &ScheduledTaskRecord, now_ms: i64) -> f32 {
     (1.0 - (remaining / period_ms)).clamp(0.06, 1.0) as f32
 }
 
+/// Draws text strictly clipped inside `win`. If the text fits, centers it; if wider than
+/// `win`, smoothly scrolls it left in a seamless continuous marquee loop and returns `true`.
+fn draw_marquee_text(
+    p: &mut Painter<'_>,
+    win: Rect,
+    lay: &Rc<TextLayout>,
+    color: Color,
+    anim_time: f32,
+    speed_px: f32,
+) -> bool {
+    let saved = p.clip;
+    p.clip = win.intersect(saved);
+    if !p.clip.is_positive() {
+        p.clip = saved;
+        return false;
+    }
+    if lay.size.x <= win.width() + 0.5 {
+        p.text_centered(win, lay, color, 1.0);
+        p.clip = saved;
+        return false;
+    }
+    let gap = 24.0_f32.max(win.width() * 0.28);
+    let period = lay.size.x + gap;
+    let offset = (anim_time.max(0.0) * speed_px) % period;
+    let y = win.center().y - lay.size.y * 0.5;
+    let x1 = win.min.x - offset;
+    p.text(vec2(x1, y), lay, color);
+    p.text(vec2(x1 + period, y), lay, color);
+    p.clip = saved;
+    true
+}
+
 fn compact_ring_countdown(task: &ScheduledTaskRecord, now_ms: i64) -> String {
     match task.state {
-        TaskOrbState::Running => "RUN".to_string(),
+        TaskOrbState::Running => {
+            let started = task.last_run_at_ms.unwrap_or(task.created_at_ms);
+            let elapsed_s = (now_ms.saturating_sub(started) / 1_000).max(0);
+            if elapsed_s < 60 {
+                format!("{elapsed_s}s")
+            } else if elapsed_s < 3_600 {
+                format!("{}m", elapsed_s / 60)
+            } else {
+                "RUN".to_string()
+            }
+        }
         TaskOrbState::Paused => "II".to_string(),
         TaskOrbState::Done => "OK".to_string(),
         TaskOrbState::Failed => "ERR".to_string(),
@@ -2341,6 +2470,20 @@ pub(super) fn draw_task_orbs(
         if fade <= 0.02 {
             continue;
         }
+        if let TaskOrbAnchor::Core(ck) = &orb.anchor
+            && !cores.iter().any(|(k, _, _)| k == ck)
+        {
+            continue;
+        }
+        let focus_dim = state
+            .focused_core_key
+            .as_deref()
+            .and_then(|fk| match &orb.anchor {
+                TaskOrbAnchor::Core(ck) => Some(if ck == fk { 1.0 } else { 0.16 }),
+                _ => None,
+            })
+            .unwrap_or(1.0);
+        let fade = fade * focus_dim;
         let sc = lerp(0.84, 1.0, ease_out_cubic(orb.spawn_t));
         let orb_rect = state
             .camera
@@ -2398,15 +2541,27 @@ pub(super) fn draw_task_orbs(
         };
         let hi_col = accent_col.lerp(Color::WHITE, if is_pulsing { 0.42 } else { 0.22 });
 
-        let kind_tag = match orb.task.trigger_kind {
-            TaskTriggerKind::Cron => "CRON",
-            TaskTriggerKind::ConditionCheck => "WATCH",
-            TaskTriggerKind::Daemon => "DAEMON",
-            TaskTriggerKind::OneShot => "ONCE",
-            TaskTriggerKind::ExternalHook => "HOOK",
+        let is_shell_cmd = orb.task.action_kind == murmur_core::TaskActionKind::Shell
+            && orb.task.trigger_kind == TaskTriggerKind::OneShot;
+        let kind_tag = if is_shell_cmd {
+            "CMD"
+        } else {
+            match orb.task.trigger_kind {
+                TaskTriggerKind::Cron => "CRON",
+                TaskTriggerKind::ConditionCheck => "WATCH",
+                TaskTriggerKind::Daemon => "DAEMON",
+                TaskTriggerKind::OneShot => "ONCE",
+                TaskTriggerKind::ExternalHook => "HOOK",
+            }
         };
         let status_word = match orb.task.state {
-            TaskOrbState::Running => "FIRING",
+            TaskOrbState::Running => {
+                if is_shell_cmd {
+                    "RUNNING"
+                } else {
+                    "FIRING"
+                }
+            }
             TaskOrbState::Paused => "PAUSED",
             TaskOrbState::Done => "DONE",
             TaskOrbState::Failed => "FAILED",
@@ -2419,7 +2574,14 @@ pub(super) fn draw_task_orbs(
                 }
             }
         };
-        let detail_sub = if orb.task.run_count > 0 {
+        let detail_sub = if is_shell_cmd {
+            orb.task
+                .command
+                .as_deref()
+                .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "shell command".to_string())
+        } else if orb.task.run_count > 0 {
             format!("{} · {}x", orb.task.cadence_label(), orb.task.run_count)
         } else if let Some(next_ms) = orb.task.next_run_at_ms {
             format!("{} · {}", orb.task.cadence_label(), format_countdown(next_ms, now_ms))
@@ -2623,58 +2785,75 @@ pub(super) fn draw_task_orbs(
             accent_col.alpha(if is_pulsing { 0.88 } else { 0.52 }),
         );
         let icon_col = accent_col.lerp(Color::WHITE, if is_pulsing { 0.45 } else { 0.25 });
-        match orb.task.trigger_kind {
-            TaskTriggerKind::ConditionCheck => {
-                p.fill(
-                    Rect::from_center_size(med_c, Vec2::splat((2.8 * z).clamp(1.8, 3.8))),
-                    Corner::Capsule,
-                    icon_col,
-                );
-                p.arc(
-                    med_c,
-                    med_r * 0.58,
-                    (1.1 * z).clamp(0.8, 1.6),
-                    -0.9,
-                    1.8,
-                    icon_col,
-                    icon_col.alpha(0.4),
-                );
-            }
-            TaskTriggerKind::Daemon => {
-                p.arc(
-                    med_c,
-                    med_r * 0.52,
-                    (1.2 * z).clamp(0.8, 1.7),
-                    -0.4,
-                    2.2,
-                    icon_col,
-                    icon_col,
-                );
-                p.arc(
-                    med_c,
-                    med_r * 0.52,
-                    (1.2 * z).clamp(0.8, 1.7),
-                    PI - 0.4,
-                    2.2,
-                    icon_col.alpha(0.65),
-                    icon_col.alpha(0.65),
-                );
-            }
-            _ => {
-                let h_len = med_r * 0.48;
-                let m_len = med_r * 0.62;
-                p.line(
-                    med_c,
-                    med_c + vec2(0.0, -m_len),
-                    (1.2 * z).clamp(0.9, 1.8),
-                    icon_col,
-                );
-                p.line(
-                    med_c,
-                    med_c + vec2(h_len * 0.85, h_len * 0.45),
-                    (1.2 * z).clamp(0.9, 1.8),
-                    icon_col,
-                );
+        if is_shell_cmd {
+            // Crisp vector terminal `>_` prompt chevron for live running shell commands
+            let s = med_r * 0.42;
+            let lw = (1.25 * z).clamp(0.9, 1.8);
+            let p_top = med_c + vec2(-s * 0.9, -s * 0.65);
+            let p_mid = med_c + vec2(-s * 0.1, 0.0);
+            let p_bot = med_c + vec2(-s * 0.9, s * 0.65);
+            p.line(p_top, p_mid, lw, icon_col);
+            p.line(p_mid, p_bot, lw, icon_col);
+            p.line(
+                med_c + vec2(s * 0.15, s * 0.55),
+                med_c + vec2(s * 0.95, s * 0.55),
+                lw,
+                icon_col,
+            );
+        } else {
+            match orb.task.trigger_kind {
+                TaskTriggerKind::ConditionCheck => {
+                    p.fill(
+                        Rect::from_center_size(med_c, Vec2::splat((2.8 * z).clamp(1.8, 3.8))),
+                        Corner::Capsule,
+                        icon_col,
+                    );
+                    p.arc(
+                        med_c,
+                        med_r * 0.58,
+                        (1.1 * z).clamp(0.8, 1.6),
+                        -0.9,
+                        1.8,
+                        icon_col,
+                        icon_col.alpha(0.4),
+                    );
+                }
+                TaskTriggerKind::Daemon => {
+                    p.arc(
+                        med_c,
+                        med_r * 0.52,
+                        (1.2 * z).clamp(0.8, 1.7),
+                        -0.4,
+                        2.2,
+                        icon_col,
+                        icon_col,
+                    );
+                    p.arc(
+                        med_c,
+                        med_r * 0.52,
+                        (1.2 * z).clamp(0.8, 1.7),
+                        PI - 0.4,
+                        2.2,
+                        icon_col.alpha(0.65),
+                        icon_col.alpha(0.65),
+                    );
+                }
+                _ => {
+                    let h_len = med_r * 0.48;
+                    let m_len = med_r * 0.62;
+                    p.line(
+                        med_c,
+                        med_c + vec2(0.0, -m_len),
+                        (1.2 * z).clamp(0.9, 1.8),
+                        icon_col,
+                    );
+                    p.line(
+                        med_c,
+                        med_c + vec2(h_len * 0.85, h_len * 0.45),
+                        (1.2 * z).clamp(0.9, 1.8),
+                        icon_col,
+                    );
+                }
             }
         }
 

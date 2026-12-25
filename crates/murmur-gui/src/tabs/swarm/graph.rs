@@ -505,16 +505,37 @@ impl SwarmGraph {
         }
         let core_key = Self::normalize_orch_key(&task.orchestrator);
         if self.orchestrators.contains_key(&core_key) {
-            TaskOrbAnchor::Core(core_key)
-        } else {
-            let fallback = self
-                .orchestrators
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or(core_key);
-            TaskOrbAnchor::Core(fallback)
+            return TaskOrbAnchor::Core(core_key);
         }
+        // Match by workspace folder basename only (never steal an unrelated project's Core!)
+        if let Some(ws_base) = task
+            .workspace
+            .as_deref()
+            .and_then(|w| std::path::Path::new(w).file_name().and_then(|s| s.to_str()))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            && let Some(matched_key) = self.orchestrators.iter().find_map(|(k, st)| {
+                let st_ws = st
+                    .workspace
+                    .as_deref()
+                    .or_else(|| split_orchestrator_id(&st.name).1.as_deref().map(|_| ""))
+                    .map(str::to_ascii_lowercase);
+                let parsed_ws = split_orchestrator_id(&st.name)
+                    .1
+                    .map(|w| w.to_ascii_lowercase());
+                if st_ws.as_deref() == Some(ws_base.as_str())
+                    || parsed_ws.as_deref() == Some(ws_base.as_str())
+                {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+        {
+            return TaskOrbAnchor::Core(matched_key);
+        }
+        // Always stay anchored to this task's OWN rightful orchestrator key!
+        TaskOrbAnchor::Core(core_key)
     }
 
     pub(super) fn task_orb_anchor_pos(&self, anchor: &TaskOrbAnchor) -> Vec2 {
@@ -532,6 +553,38 @@ impl SwarmGraph {
         let anchor = self.resolve_task_orb_anchor(&task);
         let is_pulse = heartbeat || task.state == TaskOrbState::Running;
         let is_killed = task.state == TaskOrbState::Killed;
+
+        // If a live Task Card belongs to a rightful Orchestrator Core not yet materialized
+        // (e.g. startup hydration or after idle sleep), synthesize its standby Core so it
+        // NEVER orphans onto an unrelated project Core like FuzzerLLM.
+        if !is_killed
+            && let TaskOrbAnchor::Core(ref ck) = anchor
+            && !ck.is_empty()
+            && !self.orchestrators.contains_key(ck)
+        {
+            let ws_name = task
+                .workspace
+                .as_deref()
+                .and_then(|w| std::path::Path::new(w).file_name().and_then(|s| s.to_str()))
+                .map(ToString::to_string)
+                .or_else(|| split_orchestrator_id(&task.orchestrator).1);
+            let display_name = if task.orchestrator.trim().is_empty() {
+                "Orchestrator".to_string()
+            } else {
+                task.orchestrator.clone()
+            };
+            self.orchestrators.insert(
+                ck.clone(),
+                SwarmOrchestratorState {
+                    name: display_name,
+                    workspace: ws_name,
+                    status: "standby".to_string(),
+                    updated_at_ms: task.updated_at_ms,
+                    ..Default::default()
+                },
+            );
+            self.core_fade.insert(ck.clone(), 1.0);
+        }
         if let Some(existing) = self.task_orbs.get_mut(&task.id) {
             existing.task = task;
             existing.anchor = anchor;
@@ -2905,13 +2958,21 @@ impl SwarmGraph {
                     if !is_held {
                         orb.cooldown_elapsed += dt;
                     }
-                    let fade_start = LIVE_ONESHOT_TASK_EXIT_SECS - 1.5;
-                    if orb.cooldown_elapsed >= LIVE_ONESHOT_TASK_EXIT_SECS {
+                    let fast_ok_shell = orb.task.action_kind == murmur_core::TaskActionKind::Shell
+                        && orb.task.last_ok == Some(true)
+                        && orb.task.updated_at_ms.saturating_sub(orb.task.created_at_ms) < 2_000;
+                    let exit_secs = if fast_ok_shell {
+                        3.0
+                    } else {
+                        LIVE_ONESHOT_TASK_EXIT_SECS
+                    };
+                    let fade_dur = if fast_ok_shell { 1.0 } else { 1.5 };
+                    let fade_start = exit_secs - fade_dur;
+                    if orb.cooldown_elapsed >= exit_secs {
                         expired_tasks.push(tid);
                     } else if orb.cooldown_elapsed >= fade_start {
-                        let rem = (LIVE_ONESHOT_TASK_EXIT_SECS - orb.cooldown_elapsed)
-                            .clamp(0.0, 1.5);
-                        orb.fade_t = (rem / 1.5).clamp(0.0, 1.0);
+                        let rem = (exit_secs - orb.cooldown_elapsed).clamp(0.0, fade_dur);
+                        orb.fade_t = (rem / fade_dur).clamp(0.0, 1.0);
                         needs_fast_repaint = true;
                     } else {
                         orb.fade_t = 1.0;
@@ -2961,7 +3022,12 @@ impl SwarmGraph {
                         .is_some_and(|r| Self::normalize_orch_key(&r.orchestrator) == ck)
                 })
             });
-            if has_live_run || has_live_pod {
+            let has_live_task = self.task_orbs.values().any(|orb| {
+                orb.fade_t > 0.05
+                    && orb.task.state != TaskOrbState::Killed
+                    && matches!(&orb.anchor, TaskOrbAnchor::Core(k) if *k == ck)
+            });
+            if has_live_run || has_live_pod || has_live_task {
                 self.core_quiet_secs.insert(ck.clone(), 0.0);
                 self.core_cooldowns.insert(ck.clone(), 0.0);
                 let fade = self.core_fade.entry(ck).or_insert(1.0);

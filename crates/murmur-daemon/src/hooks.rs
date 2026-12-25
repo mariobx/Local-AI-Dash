@@ -435,6 +435,18 @@ pub async fn antigravity_hook(
                     }
                 }
                 "PreToolUse" if !tool_name.is_empty() => {
+                    capture_antigravity_external_task_orb(
+                        &state,
+                        hook_event,
+                        &tool_name,
+                        tool_id.as_deref(),
+                        args,
+                        &payload,
+                        &sub.parent_orch,
+                        sub.workspace.as_deref().or(ws_path.as_deref()),
+                        Some(&sub.request_id),
+                        now_ms,
+                    );
                     let label = format_tool_label(&tool_name, args);
                     let detail = extract_tool_detail(args, &payload).unwrap_or_default();
                     state.record_swarm_event(SwarmEvent::Token {
@@ -449,6 +461,18 @@ pub async fn antigravity_hook(
                     });
                 }
                 "PostToolUse" => {
+                    capture_antigravity_external_task_orb(
+                        &state,
+                        hook_event,
+                        &tool_name,
+                        tool_id.as_deref(),
+                        args,
+                        &payload,
+                        &sub.parent_orch,
+                        sub.workspace.as_deref().or(ws_path.as_deref()),
+                        Some(&sub.request_id),
+                        now_ms,
+                    );
                     let error = non_empty_str(payload.get("error"));
                     if is_antigravity_subagent_tool(&tool_name, args) {
                         if let Some(err_msg) = error
@@ -508,6 +532,18 @@ pub async fn antigravity_hook(
                     }
                 }
                 "Stop" => {
+                    capture_antigravity_external_task_orb(
+                        &state,
+                        hook_event,
+                        "",
+                        None,
+                        None,
+                        &payload,
+                        &sub.parent_orch,
+                        sub.workspace.as_deref().or(ws_path.as_deref()),
+                        Some(&sub.request_id),
+                        now_ms,
+                    );
                     if let Some(done) = state.complete_subagent_conversation(cid) {
                         state.record_swarm_event(SwarmEvent::Complete {
                             ts_ms: now_ms,
@@ -757,6 +793,7 @@ pub async fn claude_code_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    capture_vendor_shell_task_orb(&state, "Claude Code", "cc-sub-", &payload, now_ms);
     let events = normalize_claude_code_hook(&payload, now_ms);
     record_events_and_sync_external_subagents(&state, "cc", events, now_ms);
     (StatusCode::OK, Json(json!({})))
@@ -768,6 +805,7 @@ pub async fn kimi_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    capture_vendor_shell_task_orb(&state, "Kimi Code", "kimi-sub-", &payload, now_ms);
     let events = normalize_kimi_hook(&payload, now_ms);
     record_events_and_sync_external_subagents(&state, "kimi", events, now_ms);
     (StatusCode::OK, Json(json!({})))
@@ -779,6 +817,7 @@ pub async fn codex_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    capture_vendor_shell_task_orb(&state, "Codex", "codex-sub-", &payload, now_ms);
     let events = normalize_codex_hook(&payload, now_ms);
     record_events_and_sync_external_subagents(&state, "codex", events, now_ms);
     (StatusCode::OK, Json(json!({})))
@@ -790,6 +829,7 @@ pub async fn cursor_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    capture_vendor_shell_task_orb(&state, "Cursor", "cursor-sub-", &payload, now_ms);
     let events = normalize_cursor_hook(&payload, now_ms);
     record_events_and_sync_external_subagents(&state, "cursor", events, now_ms);
     (StatusCode::OK, Json(json!({})))
@@ -801,6 +841,7 @@ pub async fn hermes_hook(
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
     let now_ms = now_epoch_ms();
+    capture_vendor_shell_task_orb(&state, "Hermes", "hermes-sub-", &payload, now_ms);
     let events = normalize_hermes_hook(&payload, now_ms);
     record_events_and_sync_external_subagents(&state, "hermes", events, now_ms);
     (StatusCode::OK, Json(json!({})))
@@ -2032,6 +2073,82 @@ pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<
     }
 }
 
+fn extract_shell_cmd_title(cmd_line: &str) -> String {
+    let trimmed = cmd_line.trim();
+    if trimmed.is_empty() {
+        return "Shell Command".to_string();
+    }
+    // Skip leading `set -e`, `cd ... &&`, or `echo ...` lines to find the active command
+    let candidate = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.starts_with("set ")
+                && !line.starts_with("echo ")
+        })
+        .unwrap_or(trimmed);
+    let without_cd = candidate
+        .split("&&")
+        .map(str::trim)
+        .find(|seg| !seg.is_empty() && !seg.starts_with("cd ") && !seg.starts_with("echo "))
+        .unwrap_or(candidate);
+    truncate_utf8(without_cd, 44)
+}
+
+fn extract_shell_command_arg(args: Option<&Value>) -> Option<String> {
+    non_empty_str(args.and_then(|a| a.get("CommandLine")))
+        .or_else(|| non_empty_str(args.and_then(|a| a.get("command"))))
+        .or_else(|| non_empty_str(args.and_then(|a| a.get("cmd"))))
+}
+
+fn capture_vendor_shell_task_orb(
+    state: &Arc<DaemonState>,
+    harness_name: &str,
+    sub_prefix: &str,
+    payload: &Value,
+    now_ms: i64,
+) {
+    let raw_event = payload_event_name(payload);
+    let event_lower = raw_event.to_ascii_lowercase();
+    let norm_event = match event_lower.as_str() {
+        "pretooluse" | "toolstart" | "beforemcpexecution" => "PreToolUse",
+        "posttooluse" | "toolend" | "aftermcpexecution" => "PostToolUse",
+        "stop" => "Stop",
+        _ => return,
+    };
+    let tool_name = payload_tool_name(payload);
+    if norm_event != "Stop" && !is_shell_tool(&tool_name) {
+        return;
+    }
+    let tool_input = payload_tool_input(payload);
+    let tool_id = non_empty_str(payload.get("tool_use_id"))
+        .or_else(|| non_empty_str(payload.get("toolUseId")))
+        .or_else(|| non_empty_str(payload.get("toolCall").and_then(|t| t.get("id"))))
+        .or_else(|| non_empty_str(payload.get("call_id")));
+    let ws_path = extract_workspace_path_from_payload(payload);
+    let workspace = extract_workspace_from_payload(payload);
+    let orchestrator = compose_orchestrator_id(harness_name, workspace.as_deref(), None);
+    let agent_id = non_empty_str(payload.get("agent_id"))
+        .or_else(|| non_empty_str(payload.get("agentId")))
+        .or_else(|| non_empty_str(payload.get("subagent_id")));
+    let parent_req = agent_id.map(|aid| format_prefixed_id(sub_prefix, &aid));
+
+    capture_antigravity_external_task_orb(
+        state,
+        norm_event,
+        &tool_name,
+        tool_id.as_deref(),
+        tool_input,
+        payload,
+        &orchestrator,
+        ws_path.as_deref(),
+        parent_req.as_deref(),
+        now_ms,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_antigravity_external_task_orb(
     state: &Arc<DaemonState>,
@@ -2112,38 +2229,62 @@ fn capture_antigravity_external_task_orb(
                 updated_at_ms: now_ms,
             };
             state.upsert_scheduled_task(&task, true);
-        } else if tool_name == "run_command"
-            && args
+        } else if is_shell_tool(tool_name) {
+            let is_daemon = args
                 .and_then(|a| a.get("IsDaemon"))
                 .and_then(Value::as_bool)
-                == Some(true)
-        {
-            let name = non_empty_str(args.and_then(|a| a.get("toolSummary")))
-                .or_else(|| {
-                    non_empty_str(args.and_then(|a| a.get("CommandLine")))
-                        .map(|c| truncate_utf8(&c, 48))
-                })
-                .unwrap_or_else(|| "Background Daemon".to_string());
-            let command = non_empty_str(args.and_then(|a| a.get("CommandLine")));
+                == Some(true);
+            let cmd_line = extract_shell_command_arg(args).unwrap_or_default();
+            let summary = non_empty_str(args.and_then(|a| a.get("toolSummary")))
+                .or_else(|| non_empty_str(args.and_then(|a| a.get("description"))));
+            let name = summary
+                .map(|s| truncate_utf8(&s, 48))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if !cmd_line.is_empty() {
+                        extract_shell_cmd_title(&cmd_line)
+                    } else if is_daemon {
+                        "Background Daemon".to_string()
+                    } else {
+                        "Shell Command".to_string()
+                    }
+                });
+            let id = if is_daemon {
+                format!("ext-daemon-{suffix}")
+            } else {
+                format!("ext-cmd-{suffix}")
+            };
             let task = ScheduledTaskRecord {
-                id: format!("ext-daemon-{suffix}"),
+                id,
                 name,
                 orchestrator: orchestrator.to_string(),
                 workspace: workspace.map(ToString::to_string),
                 parent_request_id: parent_request_id.map(ToString::to_string),
-                trigger_kind: TaskTriggerKind::Daemon,
-                action_kind: TaskActionKind::External,
+                trigger_kind: if is_daemon {
+                    TaskTriggerKind::Daemon
+                } else {
+                    TaskTriggerKind::OneShot
+                },
+                action_kind: if is_daemon {
+                    TaskActionKind::External
+                } else {
+                    TaskActionKind::Shell
+                },
                 state: TaskOrbState::Running,
                 is_external: true,
-                ephemeral_oneshot: false,
+                ephemeral_oneshot: !is_daemon,
                 cron_expr: None,
                 check_cmd: None,
                 check_match_pattern: None,
-                command,
+                command: (!cmd_line.is_empty()).then(|| truncate_utf8(&cmd_line, 240)),
                 prompt: None,
                 model: None,
                 target_file: None,
-                timeout_secs: 0,
+                timeout_secs: args
+                    .and_then(|a| a.get("WaitMsBeforeAsync"))
+                    .and_then(Value::as_u64)
+                    .map(|ms| ms.div_ceil(1_000))
+                    .unwrap_or(0),
                 next_run_at_ms: None,
                 last_run_at_ms: Some(now_ms),
                 run_count: 1,
@@ -2177,20 +2318,113 @@ fn capture_antigravity_external_task_orb(
                 state.upsert_scheduled_task(&task, false);
             }
         }
-    } else if matches!(hook_event, "PreInvocation" | "SessionStart")
-        && let Some(input) = non_empty_str(payload.get("lastUserInput"))
-    {
-        let input_lower = input.to_ascii_lowercase();
-        let has_tag = input_lower.contains("[5-min") || input_lower.contains("[20-min");
+    } else if hook_event == "PostToolUse" && is_shell_tool(tool_name) {
+        let is_daemon = args
+            .and_then(|a| a.get("IsDaemon"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if is_daemon {
+            return;
+        }
+        let cmd_id = format!("ext-cmd-{suffix}");
+        let target_task = state.get_task(&cmd_id).or_else(|| {
+            state.list_all_tasks().into_iter().find(|t| {
+                t.is_external
+                    && t.id.starts_with("ext-cmd-")
+                    && t.state == TaskOrbState::Running
+                    && t.orchestrator.eq_ignore_ascii_case(orchestrator)
+                    && t.parent_request_id.as_deref() == parent_request_id
+            })
+        });
+        if let Some(mut task) = target_task
+            && task.state == TaskOrbState::Running
+        {
+            let error = non_empty_str(payload.get("error"));
+            let wait_ms = args
+                .and_then(|a| a.get("WaitMsBeforeAsync"))
+                .and_then(Value::as_u64);
+            let elapsed_ms = now_ms.saturating_sub(task.created_at_ms).max(0) as u64;
+            let likely_backgrounded = error.is_none()
+                && wait_ms.is_some_and(|w| w > 0 && w <= 10_000 && elapsed_ms + 300 >= w);
+            if likely_backgrounded {
+                task.last_output = "background".to_string();
+                task.updated_at_ms = now_ms;
+                state.upsert_scheduled_task(&task, true);
+            } else {
+                let ok = error.is_none();
+                task.state = if ok {
+                    TaskOrbState::Done
+                } else {
+                    TaskOrbState::Failed
+                };
+                task.last_ok = Some(ok);
+                task.last_output = error
+                    .map(|e| truncate_utf8(&e, 240))
+                    .unwrap_or_else(|| format!("completed in {:.1}s", elapsed_ms as f64 / 1_000.0));
+                task.updated_at_ms = now_ms;
+                state.upsert_scheduled_task(&task, true);
+            }
+        }
+    } else if hook_event == "Stop" {
+        let fully_idle = payload
+            .get("fullyIdle")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         for mut task in state.list_all_tasks() {
-            if !task.is_external || task.state != TaskOrbState::Armed {
+            if !task.is_external
+                || !task.id.starts_with("ext-cmd-")
+                || task.state != TaskOrbState::Running
+                || !task.orchestrator.eq_ignore_ascii_case(orchestrator)
+                || task.parent_request_id.as_deref() != parent_request_id
+            {
+                continue;
+            }
+            if fully_idle || task.last_output != "background" {
+                task.state = TaskOrbState::Done;
+                task.last_ok = Some(true);
+                task.updated_at_ms = now_ms;
+                state.upsert_scheduled_task(&task, false);
+            }
+        }
+    } else if matches!(hook_event, "PreInvocation" | "SessionStart") {
+        let input_opt = non_empty_str(payload.get("lastUserInput"));
+        let input_lower = input_opt
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let has_tag = input_lower.contains("[5-min") || input_lower.contains("[20-min");
+        let bg_finished = input_lower.contains("finished with result")
+            || input_lower.contains("command exited with code");
+        let bg_failed = bg_finished
+            && input_lower.contains("command exited with code")
+            && !input_lower.contains("command exited with code 0");
+
+        for mut task in state.list_all_tasks() {
+            if !task.is_external || !task.orchestrator.eq_ignore_ascii_case(orchestrator) {
+                continue;
+            }
+            if task.id.starts_with("ext-cmd-") && task.state == TaskOrbState::Running {
+                let stale = now_ms.saturating_sub(task.updated_at_ms) > 900_000;
+                if (bg_finished && task.last_output == "background") || stale {
+                    task.state = if bg_failed {
+                        TaskOrbState::Failed
+                    } else {
+                        TaskOrbState::Done
+                    };
+                    task.last_ok = Some(!bg_failed);
+                    task.updated_at_ms = now_ms;
+                    state.upsert_scheduled_task(&task, true);
+                }
+                continue;
+            }
+            if task.state != TaskOrbState::Armed || input_lower.is_empty() {
                 continue;
             }
             let prompt_matches = task.prompt.as_deref().is_some_and(|p| {
                 let prefix: String = p.trim().chars().take(24).collect();
                 !prefix.is_empty() && input_lower.contains(&prefix.to_ascii_lowercase())
             });
-            if prompt_matches || (has_tag && task.orchestrator.eq_ignore_ascii_case(orchestrator)) {
+            if prompt_matches || has_tag {
                 task.run_count = task.run_count.saturating_add(1);
                 task.last_run_at_ms = Some(now_ms);
                 task.updated_at_ms = now_ms;
@@ -2741,5 +2975,95 @@ mod tests {
 
         let killed = state.get_task("ext-sched-sched-42").expect("task updated to killed");
         assert_eq!(killed.state, murmur_core::TaskOrbState::Killed);
+    }
+
+    #[tokio::test]
+    async fn antigravity_running_shell_command_stays_live_while_backgrounded_and_closes_on_fully_idle_stop() {
+        let state = test_state();
+
+        // 1. PreToolUse(run_command) spawns a live Running [CMD] task anchored strictly to FuzzerLLM
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PreToolUse",
+                "conversationId": "fuzz-parent-1",
+                "workspacePaths": ["/home/mario/Work/FuzzerLLM"],
+                "toolCall": {
+                    "id": "cmd-99",
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "timeout 38 colab new -s a100",
+                        "toolSummary": "Provision Colab A100",
+                        "WaitMsBeforeAsync": 500
+                    }
+                }
+            })),
+        )
+        .await;
+
+        let cmd_task = state
+            .get_task("ext-cmd-cmd-99")
+            .expect("running shell command task created");
+        assert_eq!(cmd_task.state, murmur_core::TaskOrbState::Running);
+        assert_eq!(cmd_task.orchestrator, "Antigravity · FuzzerLLM");
+        assert_eq!(cmd_task.name, "Provision Colab A100");
+        assert_eq!(cmd_task.action_kind, murmur_core::TaskActionKind::Shell);
+
+        // 2. PostToolUse arriving at the WaitMsBeforeAsync boundary with no error -> stays Running (backgrounded)
+        let mut aged = cmd_task.clone();
+        aged.created_at_ms -= 600;
+        state.upsert_scheduled_task(&aged, false);
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "fuzz-parent-1",
+                "workspacePaths": ["/home/mario/Work/FuzzerLLM"],
+                "toolCall": {
+                    "id": "cmd-99",
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "timeout 38 colab new -s a100",
+                        "WaitMsBeforeAsync": 500
+                    }
+                }
+            })),
+        )
+        .await;
+        let bg = state.get_task("ext-cmd-cmd-99").expect("task still present");
+        assert_eq!(bg.state, murmur_core::TaskOrbState::Running);
+        assert_eq!(bg.last_output, "background");
+
+        // 3. Stop(fullyIdle: false) keeps background command Running
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "Stop",
+                "conversationId": "fuzz-parent-1",
+                "workspacePaths": ["/home/mario/Work/FuzzerLLM"],
+                "fullyIdle": false
+            })),
+        )
+        .await;
+        assert_eq!(
+            state.get_task("ext-cmd-cmd-99").unwrap().state,
+            murmur_core::TaskOrbState::Running
+        );
+
+        // 4. Stop(fullyIdle: true) marks background command Done cleanly
+        let _ = antigravity_hook(
+            State(Arc::clone(&state)),
+            Json(json!({
+                "hookEventName": "Stop",
+                "conversationId": "fuzz-parent-1",
+                "workspacePaths": ["/home/mario/Work/FuzzerLLM"],
+                "fullyIdle": true
+            })),
+        )
+        .await;
+        assert_eq!(
+            state.get_task("ext-cmd-cmd-99").unwrap().state,
+            murmur_core::TaskOrbState::Done
+        );
     }
 }

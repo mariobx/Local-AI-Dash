@@ -1739,7 +1739,7 @@ fn task_orb_lifecycle_and_heartbeat() {
     }
     assert!(!graph.task_orbs.contains_key("t-cron"));
 
-    // One-shot terminal task fades out after ~8s
+    // One-shot terminal task fades out cleanly after cooldown
     let oneshot = ScheduledTaskRecord {
         id: "t-once".to_string(),
         name: "One-shot Build".to_string(),
@@ -1767,4 +1767,69 @@ fn task_orb_lifecycle_and_heartbeat() {
         let _ = graph.tick(0.5, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
     }
     assert!(!graph.task_orbs.contains_key("t-once"));
+}
+
+#[test]
+fn task_orb_never_steals_unrelated_orchestrator_core_and_keeps_owning_core_alive() {
+    let mut graph = SwarmGraph::default();
+    let mut sel: Option<SwarmSelection> = None;
+    let mut focused: Option<String> = None;
+    let hovered = HitTarget::Background;
+
+    // FuzzerLLM is active; Local-AI-Dash has NOT pulsed yet when its cron arrives
+    graph.ingest_event(
+        &SwarmEvent::OrchestratorPulse {
+            ts_ms: 1000,
+            orchestrator: "Antigravity · FuzzerLLM".to_string(),
+            goal: Some("Fuzzing".to_string()),
+            status: "active".to_string(),
+            active_task: Some("Running".to_string()),
+            detail: None,
+            session_id: Some("fuzz-1".to_string()),
+        },
+        None,
+    );
+
+    let dash_cron = ScheduledTaskRecord {
+        id: "ext-sched-log".to_string(),
+        name: "Log Scanner (5m)".to_string(),
+        orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+        workspace: Some("/home/mario/Work/Local-AI-Dash".to_string()),
+        trigger_kind: TaskTriggerKind::Cron,
+        action_kind: TaskActionKind::External,
+        cron_expr: Some("*/5 * * * *".to_string()),
+        state: TaskOrbState::Armed,
+        ephemeral_oneshot: false,
+        ..Default::default()
+    };
+    graph.ingest_event(
+        &SwarmEvent::TaskOrb {
+            ts_ms: 1500,
+            task: Box::new(dash_cron),
+            heartbeat: true,
+        },
+        None,
+    );
+
+    let orb = graph.task_orbs.get("ext-sched-log").expect("cron orb present");
+    assert_eq!(
+        orb.anchor,
+        TaskOrbAnchor::Core("antigravity · local-ai-dash".to_string()),
+        "cron must anchor strictly to Local-AI-Dash, never stealing FuzzerLLM"
+    );
+    assert!(
+        graph.orchestrators.contains_key("antigravity · local-ai-dash"),
+        "owning standby Core should materialize for its armed task"
+    );
+
+    // Even after 12 seconds while Local-AI-Dash is idle and FuzzerLLM is active,
+    // Local-AI-Dash stays alive because it holds an armed Task Card!
+    for _ in 0..24 {
+        let _ = graph.tick(0.5, 0.0, 1.0, None, &hovered, &mut sel, &mut focused);
+    }
+    assert!(graph.orchestrators.contains_key("antigravity · local-ai-dash"));
+    assert_eq!(
+        graph.task_orbs.get("ext-sched-log").unwrap().anchor,
+        TaskOrbAnchor::Core("antigravity · local-ai-dash".to_string())
+    );
 }

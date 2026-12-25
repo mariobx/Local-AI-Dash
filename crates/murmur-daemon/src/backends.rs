@@ -649,9 +649,11 @@ impl Default for BackendProber {
     }
 }
 
-const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_CACHE_TTL: Duration = Duration::from_secs(5);
 const REMOTE_OFFLINE_TTL: Duration = Duration::from_secs(8);
+const REMOTE_RETRY_GRACE_TTL: Duration = Duration::from_secs(3);
 const REMOTE_CLOUD_CACHE_TTL: Duration = Duration::from_secs(300);
 const REMOTE_CLOUD_ERROR_TTL: Duration = Duration::from_secs(120);
 const REMOTE_CLOUD_RATE_LIMIT_TTL: Duration = Duration::from_secs(300);
@@ -664,6 +666,7 @@ struct RemoteNodeCacheEntry {
     latency_ms: f64,
     models: Vec<String>,
     error: Option<String>,
+    consecutive_timeouts: u8,
     next_probe_after: Instant,
 }
 
@@ -701,7 +704,7 @@ impl RemoteNodeProber {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .user_agent(crate::state::GATEWAY_USER_AGENT)
-            .connect_timeout(REMOTE_PROBE_TIMEOUT)
+            .connect_timeout(REMOTE_CONNECT_TIMEOUT)
             .timeout(REMOTE_PROBE_TIMEOUT)
             .pool_max_idle_per_host(4)
             .build()
@@ -839,9 +842,27 @@ impl RemoteNodeProber {
             let probed_list = join_all(futs).await;
             let finished = Instant::now();
             let mut cache = self.cache.lock().await;
-            for (idx, node, is_dynamic, (online, latency_ms, models, error)) in probed_list {
+            for (idx, node, is_dynamic, (mut online, mut latency_ms, mut models, mut error)) in
+                probed_list
+            {
                 let key = node.name.to_ascii_lowercase();
-                let ttl = remote_probe_ttl(&node.url, online, error.as_deref());
+                let is_single_timeout_grace = !online
+                    && !node.ephemeral
+                    && error.as_deref() == Some("timeout")
+                    && cache.get(&key).is_some_and(|prev| {
+                        prev.url == node.url && prev.online && prev.consecutive_timeouts == 0
+                    });
+                let (consecutive_timeouts, ttl) = if is_single_timeout_grace {
+                    let prev = cache.get(&key).expect("checked above");
+                    online = true;
+                    latency_ms = prev.latency_ms;
+                    models = prev.models.clone();
+                    error = None;
+                    (1u8, REMOTE_RETRY_GRACE_TTL)
+                } else {
+                    let ct = if online { 0 } else { 2 };
+                    (ct, remote_probe_ttl(&node.url, online, error.as_deref()))
+                };
                 cache.insert(
                     key,
                     RemoteNodeCacheEntry {
@@ -850,6 +871,7 @@ impl RemoteNodeProber {
                         latency_ms,
                         models: models.clone(),
                         error: error.clone(),
+                        consecutive_timeouts,
                         next_probe_after: finished + ttl,
                     },
                 );
