@@ -1493,13 +1493,7 @@ async fn proxy_openai_request(
     let upstream_resp = match req_builder.body(rewritten_body).send().await {
         Ok(resp) => resp,
         Err(err) => {
-            let reason = if err.is_connect() {
-                "connection refused".to_string()
-            } else if err.is_timeout() {
-                "upstream timed out".to_string()
-            } else {
-                err.without_url().to_string()
-            };
+            let (reason, is_connect) = format_upstream_error_reason(err);
             let is_ephemeral_remote = remote_info.as_ref().is_some_and(|(_, eph, _)| *eph);
             let err_status = if is_ephemeral_remote {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -1514,7 +1508,7 @@ async fn proxy_openai_request(
                 t.record_error(Some(err_status.as_u16()), &reason);
                 t.finish();
             }
-            if is_ephemeral_remote {
+            if is_ephemeral_remote && is_connect {
                 debug!(provider = %provider_label, model = %target_model, reason = %reason, "ephemeral remote node offline");
             } else {
                 warn!(provider = %provider_label, model = %target_model, reason = %reason, "upstream proxy error");
@@ -2070,6 +2064,57 @@ fn process_sse_line(
     }
 }
 
+/// Formats an upstream `reqwest::Error` into a concise, secret-free diagnostic string.
+fn summarize_upstream_error(is_connect: bool, is_timeout: bool, detail: &str) -> String {
+    let clean = detail.trim();
+    if is_connect {
+        if clean.is_empty() {
+            "connection refused".to_string()
+        } else {
+            format!("connection refused ({clean})")
+        }
+    } else if is_timeout {
+        if clean.is_empty() || clean.eq_ignore_ascii_case("operation timed out") {
+            "upstream timed out".to_string()
+        } else {
+            format!("upstream timed out ({clean})")
+        }
+    } else if clean.is_empty() {
+        "upstream request failed".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+fn format_upstream_error_reason(err: reqwest::Error) -> (String, bool) {
+    use std::error::Error as StdError;
+    let is_connect = err.is_connect();
+    let is_timeout = err.is_timeout();
+    let err = err.without_url();
+    let mut parts: Vec<String> = Vec::new();
+    let base = err.to_string();
+    if !base.is_empty() {
+        parts.push(base);
+    }
+    let mut cur = err.source();
+    let mut depth = 0usize;
+    while let Some(src) = cur
+        && depth < 3
+    {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.iter().any(|p| p.contains(&s)) {
+            parts.push(s);
+        }
+        cur = src.source();
+        depth += 1;
+    }
+    let detail = parts.join(": ");
+    (
+        summarize_upstream_error(is_connect, is_timeout, &detail),
+        is_connect,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2360,5 +2405,29 @@ mod tests {
         );
         let with_ws = SwarmHeaders::from_request(&hdrs, None, None, 1_000, 8);
         assert_eq!(with_ws.orchestrator, "Antigravity · FuzzerLLM");
+    }
+
+    #[test]
+    fn summarize_upstream_error_preserves_prefix_and_source_detail() {
+        assert_eq!(
+            summarize_upstream_error(true, false, ""),
+            "connection refused"
+        );
+        assert_eq!(
+            summarize_upstream_error(true, false, "tcp connect error"),
+            "connection refused (tcp connect error)"
+        );
+        assert_eq!(
+            summarize_upstream_error(false, true, "operation timed out"),
+            "upstream timed out"
+        );
+        assert_eq!(
+            summarize_upstream_error(false, true, "error sending request: connection reset"),
+            "upstream timed out (error sending request: connection reset)"
+        );
+        assert_eq!(
+            summarize_upstream_error(false, false, "broken pipe"),
+            "broken pipe"
+        );
     }
 }

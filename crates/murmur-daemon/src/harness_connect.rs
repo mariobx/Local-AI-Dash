@@ -741,46 +741,176 @@ fn connect_cursor(home: &Path, req: &HarnessConnectRequest, port: u16) -> Harnes
     }
 }
 
-fn connect_hermes(home: &Path, req: &HarnessConnectRequest, port: u16) -> HarnessConnectResponse {
-    let mut files_updated: Vec<String> = Vec::new();
-    let config_path = home.join(".hermes").join("config.yaml");
-    let url = mcp_url(port);
-    let hook_url = format!("http://127.0.0.1:{port}{HERMES_HOOK}");
+fn is_top_level_yaml_key(line: &str) -> bool {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return false;
+    }
+    let trimmed = line.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('-')
+}
 
-    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
-    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+fn is_top_level_mcp_servers(line: &str) -> bool {
+    is_top_level_yaml_key(line)
+        && line
+            .trim_start()
+            .strip_prefix("mcp_servers:")
+            .is_some_and(|rest| {
+                let r = rest.trim();
+                r.is_empty() || r.starts_with('#') || r == "{}" || r == "null" || r == "~"
+            })
+}
 
-    let mut found_mcp = false;
-    let mut found_hook = false;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        let indent_len = line.len() - trimmed.len();
-        let indent = &line[..indent_len];
-        if trimmed.starts_with("murmur:") {
-            *line = format!("{indent}murmur: {{ url: \"{url}\" }}");
-            found_mcp = true;
-        } else if req.enable_hooks && trimmed.starts_with("murmur_hook_url:") {
-            *line = format!("{indent}murmur_hook_url: \"{hook_url}\"");
-            found_hook = true;
+/// Inserts or updates `murmur` inside the single top-level `mcp_servers:` mapping in
+/// `~/.hermes/config.yaml` (healing any duplicate `mcp_servers:` stanza containing only
+/// `murmur:`) so YAML parsers never reject duplicate mapping keys.
+fn upsert_hermes_config_yaml(existing: &str, url: &str, hook_url: Option<&str>) -> String {
+    let raw_lines: Vec<String> = existing.lines().map(str::to_string).collect();
+
+    // Locate all top-level `mcp_servers:` blocks as `(start_idx, end_idx)` ranges.
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < raw_lines.len() {
+        if is_top_level_mcp_servers(&raw_lines[i]) {
+            let start = i;
+            let mut end = i + 1;
+            while end < raw_lines.len() && !is_top_level_yaml_key(&raw_lines[end]) {
+                end += 1;
+            }
+            blocks.push((start, end));
+            i = end;
+        } else {
+            i += 1;
         }
     }
 
-    if !found_mcp {
-        if !lines.is_empty() && !lines.last().is_some_and(String::is_empty) {
+    // Drop any duplicate trailing `mcp_servers:` block that only held Murmur's entry.
+    let mut drop_ranges: Vec<(usize, usize)> = Vec::new();
+    if blocks.len() > 1 {
+        for &(start, end) in &blocks[1..] {
+            let only_murmur = raw_lines[start + 1..end].iter().all(|l| {
+                let t = l.trim();
+                t.is_empty()
+                    || t.starts_with('#')
+                    || t.starts_with("murmur:")
+                    || (l.starts_with("    ") && t.starts_with("url:"))
+            });
+            if only_murmur {
+                let drop_start = if start > 0 && raw_lines[start - 1].trim().is_empty() {
+                    start - 1
+                } else {
+                    start
+                };
+                drop_ranges.push((drop_start, end));
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = raw_lines
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !drop_ranges.iter().any(|&(s, e)| *idx >= s && *idx < e))
+        .map(|(_, l)| l)
+        .collect();
+
+    // Update or insert `murmur:` under the existing top-level `mcp_servers:` mapping.
+    let mcp_start = lines.iter().position(|l| is_top_level_mcp_servers(l));
+    if let Some(start) = mcp_start {
+        let mut end = start + 1;
+        while end < lines.len() && !is_top_level_yaml_key(&lines[end]) {
+            end += 1;
+        }
+
+        // Normalize `mcp_servers: {}` / `mcp_servers: null` to block mapping header.
+        if lines[start].trim() != "mcp_servers:" {
+            lines[start] = "mcp_servers:".to_string();
+        }
+
+        // Detect child indentation inside this `mcp_servers:` block (default 2 spaces).
+        let child_indent_len = lines[start + 1..end]
+            .iter()
+            .filter_map(|l| {
+                let t = l.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    None
+                } else {
+                    Some(l.len() - l.trim_start().len())
+                }
+            })
+            .min()
+            .filter(|&n| n > 0)
+            .unwrap_or(2);
+        let child_indent = " ".repeat(child_indent_len);
+
+        // Look for an existing `murmur:` key at child indentation within `start + 1..end`.
+        let existing_murmur = (start + 1..end).find(|&idx| {
+            let l = &lines[idx];
+            let indent = l.len() - l.trim_start().len();
+            indent == child_indent_len && l.trim_start().starts_with("murmur:")
+        });
+
+        let murmur_line = format!("{child_indent}murmur: {{ url: \"{url}\" }}");
+        if let Some(m_idx) = existing_murmur {
+            // Remove any multi-line sub-keys indented deeper than `murmur:`.
+            let mut m_end = m_idx + 1;
+            while m_end < end {
+                let t = lines[m_end].trim();
+                let ind = lines[m_end].len() - lines[m_end].trim_start().len();
+                if t.is_empty() || ind > child_indent_len {
+                    m_end += 1;
+                } else {
+                    break;
+                }
+            }
+            lines[m_idx] = murmur_line;
+            if m_end > m_idx + 1 {
+                lines.drain(m_idx + 1..m_end);
+            }
+        } else {
+            // Insert right after the last non-blank line inside `mcp_servers:`.
+            let mut insert_at = end;
+            while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+            }
+            lines.insert(insert_at, murmur_line);
+        }
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
             lines.push(String::new());
         }
         lines.push("mcp_servers:".to_string());
         lines.push(format!("  murmur: {{ url: \"{url}\" }}"));
     }
 
-    if req.enable_hooks && !found_hook {
-        lines.push(format!("murmur_hook_url: \"{hook_url}\""));
+    if let Some(h_url) = hook_url {
+        let mut found_hook = false;
+        for line in &mut lines {
+            if is_top_level_yaml_key(line) && line.trim_start().starts_with("murmur_hook_url:") {
+                *line = format!("murmur_hook_url: \"{h_url}\"");
+                found_hook = true;
+            }
+        }
+        if !found_hook {
+            lines.push(format!("murmur_hook_url: \"{h_url}\""));
+        }
     }
 
     let mut output = lines.join("\n");
     if !output.ends_with('\n') {
         output.push('\n');
     }
+    output
+}
+
+fn connect_hermes(home: &Path, req: &HarnessConnectRequest, port: u16) -> HarnessConnectResponse {
+    let mut files_updated: Vec<String> = Vec::new();
+    let config_path = home.join(".hermes").join("config.yaml");
+    let url = mcp_url(port);
+    let hook_url = req
+        .enable_hooks
+        .then(|| format!("http://127.0.0.1:{port}{HERMES_HOOK}"));
+
+    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let output = upsert_hermes_config_yaml(&existing, &url, hook_url.as_deref());
     if write_atomic(&config_path, &output).is_ok() {
         files_updated.push(config_path.to_string_lossy().to_string());
     }
@@ -978,5 +1108,42 @@ mod tests {
             assert!(st.mcp_configured, "{:?} mcp should be configured", kind);
             assert!(st.hooks_configured, "{:?} hooks should be configured", kind);
         }
+    }
+
+    #[test]
+    fn test_connect_hermes_merges_existing_mcp_servers_and_heals_duplicate_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".hermes")).unwrap();
+        let existing = concat!(
+            "model:\n",
+            "  default: test\n",
+            "mcp_servers:\n",
+            "  ghidra:\n",
+            "    command: /usr/bin/env\n",
+            "plugins:\n",
+            "  enabled: []\n",
+        );
+        std::fs::write(home.join(".hermes/config.yaml"), existing).unwrap();
+
+        let resp1 = connect_harness_in_home(home, &request(HarnessKind::Hermes, true, false), 11435);
+        assert!(resp1.ok);
+        let yaml1 = std::fs::read_to_string(home.join(".hermes/config.yaml")).unwrap();
+        assert_eq!(yaml1.matches("\nmcp_servers:").count(), 1);
+        assert!(yaml1.contains("  ghidra:\n"));
+        assert!(yaml1.contains("  murmur: { url: \"http://127.0.0.1:11435/mcp\" }\nplugins:"));
+        assert!(yaml1.contains("murmur_hook_url: \"http://127.0.0.1:11435/api/v1/hooks/hermes\""));
+
+        // Re-running is idempotent and also heals a previously duplicated `mcp_servers:` stanza.
+        let duplicated = format!(
+            "{existing}\nmcp_servers:\n  murmur: {{ url: \"http://127.0.0.1:11435/mcp\" }}\nmurmur_hook_url: \"http://127.0.0.1:11435/api/v1/hooks/hermes\"\n"
+        );
+        std::fs::write(home.join(".hermes/config.yaml"), duplicated).unwrap();
+        let resp2 = connect_harness_in_home(home, &request(HarnessKind::Hermes, true, false), 11435);
+        assert!(resp2.ok);
+        let yaml2 = std::fs::read_to_string(home.join(".hermes/config.yaml")).unwrap();
+        assert_eq!(yaml2.matches("\nmcp_servers:").count(), 1);
+        assert_eq!(yaml2.matches("murmur: {").count(), 1);
+        assert_eq!(yaml2.matches("murmur_hook_url:").count(), 1);
     }
 }

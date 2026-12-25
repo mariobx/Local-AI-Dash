@@ -717,6 +717,8 @@ fn resolve_gateway_model(node: &str, model: &str) -> String {
 }
 
 /// Build the JSON request body for Murmur's loopback `/v1/chat/completions`.
+/// Always requests SSE streaming (`"stream": true`) so intermediate NAT/Cloudflare/Tailscale
+/// connections stay active during long generations and Murmur Swarm displays live tok/s & peek.
 fn build_loopback_body(
     node: &str,
     model: &str,
@@ -733,7 +735,7 @@ fn build_loopback_body(
             {"role": "user", "content": user}
         ],
         "max_tokens": max_tokens,
-        "stream": false,
+        "stream": true,
         "no_think": no_think,
     });
     if no_think && let Some(obj) = body.as_object_mut() {
@@ -743,6 +745,89 @@ fn build_loopback_body(
         );
     }
     body
+}
+
+/// Accumulate one SSE line (`data: {...}`) into content and usage counters.
+fn accumulate_sse_line(
+    line: &str,
+    content: &mut String,
+    prompt_tokens: &mut u64,
+    completion_tokens: &mut u64,
+) {
+    let trimmed = line.trim();
+    let Some(payload) = trimmed.strip_prefix("data:") else {
+        return;
+    };
+    let payload = payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return;
+    };
+    if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+        if let Some(piece) = choice
+            .get("delta")
+            .and_then(|d| d.get("content"))
+            .and_then(|c| c.as_str())
+        {
+            content.push_str(piece);
+        } else if let Some(piece) = choice
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+        {
+            content.push_str(piece);
+        }
+    }
+    if let Some(usage) = val.get("usage") {
+        if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64())
+            && pt > 0
+        {
+            *prompt_tokens = pt;
+        }
+        if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64())
+            && ct > 0
+        {
+            *completion_tokens = ct;
+        }
+    }
+}
+
+/// Parse a non-streaming JSON response (or fallback SSE payload) into `ModelCallResult`.
+fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
+    if text.lines().any(|l| l.trim_start().starts_with("data:")) {
+        let mut content = String::new();
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        for line in text.lines() {
+            accumulate_sse_line(line, &mut content, &mut prompt_tokens, &mut completion_tokens);
+        }
+        if completion_tokens == 0 && !content.is_empty() {
+            completion_tokens = ((content.len() as f64) / 3.6).ceil() as u64;
+        }
+        return Ok(ModelCallResult {
+            content,
+            prompt_tokens,
+            completion_tokens,
+        });
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid JSON from loopback: {e}"))?;
+
+    let content = json["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let prompt_tokens = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+    let completion_tokens = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+
+    Ok(ModelCallResult {
+        content,
+        prompt_tokens,
+        completion_tokens,
+    })
 }
 
 /// Strip fences/`<think>` blocks and reject empty output so the retry/failover loop continues.
@@ -777,10 +862,9 @@ async fn call_loopback(
     );
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", state.config.port);
-    let client = reqwest::Client::new();
     let orch_name =
         state.resolve_workspace_orchestrator(&req.workspace, req.orchestrator.as_deref());
-    let mut rb = client.post(&url).json(&body);
+    let mut rb = state.client.post(&url).json(&body);
     rb = with_sanitized_header(
         rb,
         reqwest::header::HeaderName::from_static(MURMUR_HDR_ORCHESTRATOR),
@@ -834,36 +918,63 @@ async fn call_loopback(
         );
     }
 
-    let resp = rb
+    let mut resp = rb
         .send()
         .await
         .map_err(|e| format!("loopback request failed: {e}"))?;
 
     let status = resp.status();
+    if !status.is_success() {
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed to read loopback error body: {e}"))?;
+        return Err(format!("loopback returned {status}: {text}"));
+    }
+
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if is_sse {
+        let mut content = String::new();
+        let mut prompt_tokens = 0u64;
+        let mut completion_tokens = 0u64;
+        let mut pending: Vec<u8> = Vec::new();
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("failed reading loopback SSE chunk: {e}"))?
+        {
+            pending.extend_from_slice(&chunk);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                accumulate_sse_line(&line, &mut content, &mut prompt_tokens, &mut completion_tokens);
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            accumulate_sse_line(&line, &mut content, &mut prompt_tokens, &mut completion_tokens);
+        }
+        if completion_tokens == 0 && !content.is_empty() {
+            completion_tokens = ((content.len() as f64) / 3.6).ceil() as u64;
+        }
+        return Ok(ModelCallResult {
+            content,
+            prompt_tokens,
+            completion_tokens,
+        });
+    }
+
     let text = resp
         .text()
         .await
         .map_err(|e| format!("failed to read loopback response body: {e}"))?;
-
-    if !status.is_success() {
-        return Err(format!("loopback returned {status}: {text}"));
-    }
-
-    let json: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("invalid JSON from loopback: {e}"))?;
-
-    let content = json["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let prompt_tokens = json["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-    let completion_tokens = json["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-
-    Ok(ModelCallResult {
-        content,
-        prompt_tokens,
-        completion_tokens,
-    })
+    parse_loopback_text_response(&text)
 }
 
 /// Call a logged-in subscription CLI bridge.
@@ -1072,6 +1183,7 @@ mod tests {
         let with_no_think =
             build_loopback_body("nous", "deepseek/deepseek-v4-flash", "sys", "usr", 512, true);
         assert_eq!(with_no_think["model"], "nous/deepseek/deepseek-v4-flash");
+        assert_eq!(with_no_think["stream"], true);
         assert_eq!(
             with_no_think["chat_template_kwargs"]["enable_thinking"],
             false
@@ -1079,7 +1191,29 @@ mod tests {
 
         let with_think = build_loopback_body("local", "qwen3-coder", "sys", "usr", 512, false);
         assert_eq!(with_think["model"], "qwen3-coder");
+        assert_eq!(with_think["stream"], true);
         assert!(with_think.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn test_parse_loopback_sse_and_json_responses() {
+        let sse = concat!(
+            ": keepalive\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"fn hi() \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{ println!(\\\"ok\\\"); }\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":9}}\n\n",
+            "data: [DONE]\n"
+        );
+        let parsed = parse_loopback_text_response(sse).unwrap();
+        assert_eq!(parsed.content, "fn hi() { println!(\"ok\"); }");
+        assert_eq!(parsed.prompt_tokens, 42);
+        assert_eq!(parsed.completion_tokens, 9);
+
+        let json = r#"{"choices":[{"message":{"content":"plain json"}}],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#;
+        let parsed_json = parse_loopback_text_response(json).unwrap();
+        assert_eq!(parsed_json.content, "plain json");
+        assert_eq!(parsed_json.prompt_tokens, 10);
+        assert_eq!(parsed_json.completion_tokens, 3);
     }
 
     #[test]

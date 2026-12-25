@@ -1397,6 +1397,8 @@ impl DaemonState {
         let client = reqwest::Client::builder()
             .user_agent(GATEWAY_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
+            .tcp_keepalive(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let prober = BackendProber::new();
