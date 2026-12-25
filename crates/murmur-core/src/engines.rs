@@ -167,6 +167,35 @@ pub struct AutoConfigureResponse {
     pub message: String,
 }
 
+pub const GCLOUD_ADC_ENV_MARKER: &str = "GCLOUD_ADC";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoogleCloudStatusResponse {
+    pub gcloud_installed: bool,
+    pub authenticated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub region: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertex_openai_url: Option<String>,
+    pub colab_notebook_url: String,
+    pub colab_local_online: bool,
+    pub ai_studio_key_set: bool,
+    pub ai_studio_key_url: String,
+    pub gcloud_install_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoogleLoginResponse {
+    pub ok: bool,
+    pub started: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OnboardingStatusResponse {
     pub setup_completed: bool,

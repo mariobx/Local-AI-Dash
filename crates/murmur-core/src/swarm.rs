@@ -8,6 +8,8 @@ use crate::models::BackendKind;
 /// custom scripts) can optionally attach to `/v1/chat/completions` or `/v1/completions`
 /// requests to enrich the live Swarm topology visualizer.
 pub const MURMUR_HDR_ORCHESTRATOR: &str = "x-murmur-orchestrator";
+pub const MURMUR_HDR_WORKSPACE: &str = "x-murmur-workspace";
+pub const MURMUR_HDR_SESSION: &str = "x-murmur-session";
 pub const MURMUR_HDR_AGENT: &str = "x-murmur-agent";
 pub const MURMUR_HDR_PARENT: &str = "x-murmur-parent";
 pub const MURMUR_HDR_TASK: &str = "x-murmur-task";
@@ -15,6 +17,93 @@ pub const MURMUR_HDR_GOAL: &str = "x-murmur-goal";
 pub const MURMUR_HDR_REASON: &str = "x-murmur-reason";
 pub const MURMUR_HDR_ATTEMPT: &str = "x-murmur-attempt";
 pub const MURMUR_HDR_CORRELATION: &str = "x-murmur-correlation-id";
+
+/// Normalizes harness / MCP client identifiers (e.g. `"antigravity-client"` -> `"Antigravity"`,
+/// `"claude-code"` -> `"Claude Code"`, `"cursor-vscode"` -> `"Cursor"`) so hooks, MCP calls,
+/// and HTTP headers map to the same canonical harness name.
+pub fn normalize_harness_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Orchestrator".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "antigravity"
+        || lower.starts_with("antigravity-")
+        || lower.starts_with("antigravity_")
+        || lower == "agy"
+    {
+        return "Antigravity".to_string();
+    }
+    if lower == "claude-code" || lower == "claude_code" || lower == "claude code" {
+        return "Claude Code".to_string();
+    }
+    if lower == "claude-desktop" || lower == "claude_desktop" || lower == "claude desktop" {
+        return "Claude Desktop".to_string();
+    }
+    if lower == "cursor" || lower.starts_with("cursor-") || lower.starts_with("cursor_") {
+        return "Cursor".to_string();
+    }
+    if lower == "gemini-cli" || lower == "gemini_cli" || lower == "gemini cli" {
+        return "Gemini CLI".to_string();
+    }
+    if lower == "codex" || lower == "codex-cli" || lower == "openai-codex" {
+        return "Codex".to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Extracts a clean project/workspace folder basename from an absolute path or plain project name.
+pub fn workspace_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == "~" {
+        return None;
+    }
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")?;
+    Some(truncate_utf8(base, 48))
+}
+
+/// Splits a canonical orchestrator label (`"Antigravity · Local-AI-Dash"`) into `(harness, Some(workspace))`.
+pub fn split_orchestrator_id(name: &str) -> (String, Option<String>) {
+    let trimmed = name.trim();
+    if let Some((head, tail)) = trimmed.split_once(" · ") {
+        let h = normalize_harness_name(head);
+        let ws = workspace_basename(tail);
+        return (h, ws);
+    }
+    if let Some((head, tail)) = trimmed.split_once("·") {
+        let h = normalize_harness_name(head);
+        let ws = workspace_basename(tail);
+        return (h, ws);
+    }
+    (normalize_harness_name(trimmed), None)
+}
+
+/// Builds a canonical orchestrator identifier (`"Harness · Workspace"` when a workspace folder
+/// is known, or normalized `"Harness"` otherwise).
+pub fn compose_orchestrator_id(
+    harness: &str,
+    workspace: Option<&str>,
+    session_id: Option<&str>,
+) -> String {
+    let (base_harness, existing_ws) = split_orchestrator_id(harness);
+    let clean_ws = workspace
+        .and_then(workspace_basename)
+        .or(existing_ws);
+    if let Some(ws) = clean_ws {
+        format!("{base_harness} · {ws}")
+    } else if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
+        && base_harness == "Orchestrator"
+    {
+        let short: String = sid.chars().take(8).collect();
+        format!("{base_harness} · {short}")
+    } else {
+        base_harness
+    }
+}
 
 /// Lifecycle phase of an active or completed endpoint/subagent request in the Swarm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +297,10 @@ impl SwarmEvent {
 pub struct SwarmOrchestratorState {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +316,8 @@ impl Default for SwarmOrchestratorState {
     fn default() -> Self {
         Self {
             name: "Orchestrator".to_string(),
+            workspace: None,
+            active_sessions: Vec::new(),
             goal: None,
             status: "idle".to_string(),
             active_task: None,

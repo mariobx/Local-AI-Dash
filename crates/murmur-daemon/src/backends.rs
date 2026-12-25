@@ -821,7 +821,7 @@ impl RemoteNodeProber {
                 let secret = node
                     .api_key_env
                     .as_deref()
-                    .and_then(|k| config.resolve_env_secret(k));
+                    .and_then(|k| crate::google_auth::resolve_node_api_key(config, k));
                 to_probe.push((idx, node.clone(), *is_dynamic, secret));
             }
         }

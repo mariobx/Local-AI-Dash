@@ -4,16 +4,17 @@ use std::collections::BTreeMap;
 
 use murmur_core::{
     AppConfig, BackendHealth, BackendKind, BenchmarkRecord, CloudSavingsEstimate,
-    CodingEvalSummary, CodingTaskBreakdown, DashboardSnapshot, HardwareSnapshot, HistoryBucket,
-    HostProfile, InferenceMetrics, LlmSpanRecord, LlmSpanSummary, LocalEngineStatus,
-    MemoryHeadroom, ModelSlotInfo, ModelType, RemoteNode, RemoteNodeStatus, SlotResidencyStatus,
-    TelemetrySample, TraceAnalyticsResponse, TraceBreakdownRow, TraceDetailResponse, TraceFacets,
-    TraceHardwareContext, TraceHardwarePoint, TraceTimeBucket, TracesListResponse,
-    UnifiedModelInfo, WakeLockMode, WakeLockStatus, default_cloud_price_tiers,
-    default_local_engine_presets, estimate_cloud_cost_usd,
+    CodingEvalSummary, CodingTaskBreakdown, DashboardSnapshot, GoogleCloudStatusResponse,
+    HardwareSnapshot, HistoryBucket, HostProfile, InferenceMetrics, LlmSpanRecord, LlmSpanSummary,
+    LocalEngineStatus, MemoryHeadroom, ModelSlotInfo, ModelType, RemoteNode, RemoteNodeStatus,
+    SlotResidencyStatus, TelemetrySample, TraceAnalyticsResponse, TraceBreakdownRow,
+    TraceDetailResponse, TraceFacets, TraceHardwareContext, TraceHardwarePoint, TraceTimeBucket,
+    TracesListResponse, UnifiedModelInfo, WakeLockMode, WakeLockStatus,
+    default_cloud_price_tiers, default_local_engine_presets, estimate_cloud_cost_usd,
 };
 use rust_glass::prelude::*;
 
+use crate::brands::BrandTextureAtlas;
 use crate::client::{ClientCommand, DaemonClientHandle, LiveDataState, NodeTarget};
 use crate::tabs::benchmarks::{BenchTabState, show_benchmarks_tab};
 use crate::tabs::swarm::{SwarmAction, SwarmCanvasState, show_swarm_fullscreen};
@@ -54,6 +55,7 @@ pub struct MurmurApp {
     traces_state: TracesTabState,
     wizard_state: SetupWizardState,
     logo_id: Option<ImageId>,
+    brands: BrandTextureAtlas,
     client: Option<DaemonClientHandle>,
     demo_state: Option<LiveDataState>,
     waker_registered: bool,
@@ -98,6 +100,7 @@ impl MurmurApp {
             traces_state: TracesTabState::default(),
             wizard_state: SetupWizardState::default(),
             logo_id: None,
+            brands: BrandTextureAtlas::default(),
             client: Some(client),
             demo_state: None,
             waker_registered: false,
@@ -137,6 +140,7 @@ impl MurmurApp {
                 ..Default::default()
             },
             logo_id: None,
+            brands: BrandTextureAtlas::default(),
             client: None,
             demo_state: Some(build_demo_live_state()),
             waker_registered: true,
@@ -270,6 +274,9 @@ impl App for MurmurApp {
         {
             self.logo_id = Some(ctx.add_image(w, h, rgba));
         }
+        if !self.brands.is_loaded() {
+            self.brands = BrandTextureAtlas::load(ctx);
+        }
         if let Some(ref client) = self.client {
             client.set_waker(ctx.waker());
             self.waker_registered = true;
@@ -341,6 +348,7 @@ impl App for MurmurApp {
                 peek_rect,
                 header_mat,
                 self.appearance.accent_preset,
+                &self.brands,
                 &mut self.swarm_state,
                 &live,
             ) {
@@ -380,6 +388,7 @@ impl App for MurmurApp {
                         ),
                         3 => show_models_settings_tab(
                             ui,
+                            &self.brands,
                             &mut self.models_state,
                             &mut self.appearance,
                             &self.config,
@@ -776,6 +785,7 @@ impl App for MurmurApp {
             header_mat,
             self.appearance.accent_preset,
             self.logo_id,
+            &self.brands,
             &mut self.wizard_state,
             &self.config,
             &live,
@@ -935,6 +945,9 @@ impl App for MurmurApp {
                     }
                     ClientCommand::PruneTraces { .. } => {
                         ctx.toast(Some(Icon::Info), "Demo: trace retention prune simulated");
+                    }
+                    ClientCommand::TriggerGoogleLogin => {
+                        ctx.toast(Some(Icon::Link), "Demo: official Google Cloud ADC sign-in");
                     }
                     _ => {}
                 }
@@ -2132,6 +2145,24 @@ Verification passed across **all 11 local models** with zero memory growth and l
         active_node_url: "http://127.0.0.1:11435".to_string(),
         swarm_replay_spans: demo_replay_spans,
         swarm_replay_gen: 1,
+        google_status: Some(GoogleCloudStatusResponse {
+            gcloud_installed: true,
+            authenticated: true,
+            account: Some("dev@example.com".to_string()),
+            project_id: Some("murmur-ai-lab".to_string()),
+            region: "us-central1".to_string(),
+            vertex_openai_url: Some(
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/murmur-ai-lab/locations/us-central1/endpoints/openapi"
+                    .to_string(),
+            ),
+            colab_notebook_url:
+                "https://colab.research.google.com/github/mariobx/Murmur/blob/main/contrib/colab-serve.ipynb"
+                    .to_string(),
+            colab_local_online: true,
+            ai_studio_key_set: true,
+            ai_studio_key_url: "https://aistudio.google.com/apikey".to_string(),
+            gcloud_install_url: "https://cloud.google.com/sdk/docs/install".to_string(),
+        }),
         ..Default::default()
     }
 }

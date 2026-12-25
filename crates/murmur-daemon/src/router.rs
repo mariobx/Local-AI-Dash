@@ -14,11 +14,12 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use murmur_core::{
-    AliasEntryInfo, AliasesResponse, BackendHealth, BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT,
-    MURMUR_HDR_CORRELATION, MURMUR_HDR_GOAL, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON,
-    MURMUR_HDR_TASK, HealthResponse, SwarmEvent, SwarmTokenKind, ModelsListResponse, OpenAiErrorBody,
-    OpenAiErrorResponse, RemoteNode, RemoteProtocol, RouteDecision, scan_folder_readiness,
-    truncate_utf8,
+    AliasEntryInfo, AliasesResponse, BackendHealth, BackendKind, HealthResponse, MURMUR_HDR_AGENT,
+    MURMUR_HDR_ATTEMPT, MURMUR_HDR_CORRELATION, MURMUR_HDR_GOAL, MURMUR_HDR_ORCHESTRATOR,
+    MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_SESSION, MURMUR_HDR_TASK,
+    MURMUR_HDR_WORKSPACE, ModelsListResponse, OpenAiErrorBody, OpenAiErrorResponse, RemoteNode,
+    RemoteProtocol, RouteDecision, SwarmEvent, SwarmTokenKind, compose_orchestrator_id,
+    scan_folder_readiness, truncate_utf8,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -463,7 +464,14 @@ impl SwarmHeaders {
         req_seq: u64,
     ) -> Self {
         let explicit_orchestrator = header_str(headers, MURMUR_HDR_ORCHESTRATOR);
-        let orchestrator = infer_orchestrator(headers, client_ip);
+        let workspace = header_str(headers, MURMUR_HDR_WORKSPACE);
+        let session = header_str(headers, MURMUR_HDR_SESSION);
+        let raw_orch = infer_orchestrator(headers, client_ip);
+        let orchestrator = if explicit_orchestrator.is_some() || workspace.is_some() {
+            compose_orchestrator_id(&raw_orch, workspace.as_deref(), session.as_deref())
+        } else {
+            raw_orch
+        };
         let parent_request_id = header_str(headers, MURMUR_HDR_PARENT)
             .or_else(|| parent_span_id.map(str::to_string));
         let correlation_id = header_str(headers, MURMUR_HDR_CORRELATION)
@@ -479,6 +487,18 @@ impl SwarmHeaders {
             attempt: header_str(headers, MURMUR_HDR_ATTEMPT).and_then(|s| s.parse::<u32>().ok()),
             correlation_id,
         }
+    }
+
+    /// Smart 5-second auto-correlation: if the request carried no explicit orchestrator header
+    /// and fell back to `"Local Client"`, snap it to the most recently active Project Core.
+    pub(crate) fn with_smart_correlation(mut self, state: &DaemonState) -> Self {
+        if self.explicit_orchestrator.is_none()
+            && self.orchestrator == "Local Client"
+            && let Some(active) = state.recent_active_orchestrator(5_000)
+        {
+            self.orchestrator = active;
+        }
+        self
     }
 
     pub(crate) fn emit_goal_pulse_if_set(&self, state: &DaemonState, now_ms: i64) {
@@ -960,7 +980,8 @@ async fn proxy_openai_request(
                     parent_ctx.as_ref().and_then(|(_, p)| p.as_deref()),
                     now_ms,
                     req_seq,
-                );
+                )
+                .with_smart_correlation(&state);
                 swarm_hdrs.emit_goal_pulse_if_set(&state, now_ms);
                 state.record_swarm_event(SwarmEvent::Dispatch {
                     ts_ms: now_ms,
@@ -1091,13 +1112,16 @@ async fn proxy_openai_request(
     let req_seq = state.next_request_id();
     let dispatch_now_ms = now_epoch_ms();
     let swarm_hdrs = if is_llm_endpoint {
-        Some(SwarmHeaders::from_request(
-            &incoming_headers,
-            client_ip,
-            parent_ctx.as_ref().and_then(|(_, p)| p.as_deref()),
-            dispatch_now_ms,
-            req_seq,
-        ))
+        Some(
+            SwarmHeaders::from_request(
+                &incoming_headers,
+                client_ip,
+                parent_ctx.as_ref().and_then(|(_, p)| p.as_deref()),
+                dispatch_now_ms,
+                req_seq,
+            )
+            .with_smart_correlation(&state),
+        )
     } else {
         None
     };
@@ -1167,7 +1191,7 @@ async fn proxy_openai_request(
     {
         req_builder = req_builder.bearer_auth(api_key.expose());
     } else if let Some((_, _, Some(ref env_key))) = remote_info
-        && let Some(api_key) = state.config.resolve_env_secret(env_key)
+        && let Some(api_key) = crate::google_auth::resolve_node_api_key(&state.config, env_key)
         && !api_key.is_empty()
     {
         req_builder = req_builder.bearer_auth(api_key.expose());

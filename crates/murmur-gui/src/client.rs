@@ -9,12 +9,12 @@ use futures_util::StreamExt;
 use murmur_core::{
     AutoConfigureRequest, AutoConfigureResponse, BackendKind, BenchmarkRecord,
     BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse, CodingEvalSummary,
-    CodingEvalsResponse, DashboardSnapshot, HistoryBucket, HistoryResponse, LlmSpanSummary,
-    LocalEngineStatus, ModelActionRequest, ModelActionResponse, OnboardingStatusResponse,
-    ProviderTestRequest, ProviderTestResponse, ProvidersResponse, RemoteNode, RemoteNodeStatus,
-    SecretSaveRequest, StreamEvent, SwarmEvent, SwarmOrchestratorState, SwarmRunSummary,
-    SwarmSnapshotResponse, TraceAnalyticsResponse, TraceDetailResponse, TraceFilter,
-    TracePruneResponse, TracesListResponse,
+    CodingEvalsResponse, DashboardSnapshot, GoogleCloudStatusResponse, GoogleLoginResponse,
+    HistoryBucket, HistoryResponse, LlmSpanSummary, LocalEngineStatus, ModelActionRequest,
+    ModelActionResponse, OnboardingStatusResponse, ProviderTestRequest, ProviderTestResponse,
+    ProvidersResponse, RemoteNode, RemoteNodeStatus, SecretSaveRequest, StreamEvent, SwarmEvent,
+    SwarmOrchestratorState, SwarmRunSummary, SwarmSnapshotResponse, TraceAnalyticsResponse,
+    TraceDetailResponse, TraceFilter, TracePruneResponse, TracesListResponse,
 };
 use rust_glass::Waker;
 use tokio::sync::mpsc;
@@ -107,6 +107,9 @@ pub struct LiveDataState {
     /// Latest dry-run preview or applied result from `/api/v1/onboarding/auto-configure`.
     pub auto_config_preview: Option<AutoConfigureResponse>,
     pub auto_config_busy: bool,
+    /// Official Google Cloud CLI ADC + AI Studio + Colab Companion status from `/api/v1/google/status`.
+    pub google_status: Option<GoogleCloudStatusResponse>,
+    pub google_login_msg: Option<String>,
 }
 
 impl Default for LiveDataState {
@@ -153,6 +156,8 @@ impl Default for LiveDataState {
             provider_testing: false,
             auto_config_preview: None,
             auto_config_busy: false,
+            google_status: None,
+            google_login_msg: None,
         }
     }
 }
@@ -216,6 +221,8 @@ pub enum ClientCommand {
         target: String,
         dry_run: bool,
     },
+    FetchGoogleStatus,
+    TriggerGoogleLogin,
     RefreshNow,
     Shutdown,
 }
@@ -744,7 +751,37 @@ async fn fetch_providers_and_onboarding_inner(
         g.onboarding = Some(o);
         changed = true;
     }
+    if let Ok(resp) = http.get(format!("{base_url}/api/v1/google/status")).send().await
+        && resp.status().is_success()
+        && let Ok(gs) = resp.json::<GoogleCloudStatusResponse>().await
+        && let Ok(mut g) = state.lock()
+        && g.google_status.as_ref() != Some(&gs)
+    {
+        g.google_status = Some(gs);
+        changed = true;
+    }
     changed
+}
+
+async fn trigger_google_login_task(
+    http: reqwest::Client,
+    base_url: String,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    let msg = match http.post(format!("{base_url}/api/v1/google/login")).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<GoogleLoginResponse>().await {
+            Ok(r) => r.message,
+            Err(_) => "Started Google sign-in".to_string(),
+        },
+        Ok(resp) => format!("Google sign-in HTTP {}", resp.status().as_u16()),
+        Err(_) => "Daemon offline while starting Google sign-in".to_string(),
+    };
+    if let Ok(mut g) = state.lock() {
+        g.google_login_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
 }
 
 async fn refresh_engines_task(
@@ -2361,6 +2398,25 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
+                                Some(ClientCommand::FetchGoogleStatus) => {
+                                    let h = http.clone();
+                                    let b = base_url.clone();
+                                    let s = Arc::clone(&state);
+                                    let w = Arc::clone(&waker);
+                                    tokio::spawn(async move {
+                                        if fetch_providers_and_onboarding_inner(&h, &b, &s).await {
+                                            wake_ui(&w);
+                                        }
+                                    });
+                                }
+                                Some(ClientCommand::TriggerGoogleLogin) => {
+                                    tokio::spawn(trigger_google_login_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
                                 Some(ClientCommand::RefreshNow) => {
                                     fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
                                     peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
@@ -2477,7 +2533,9 @@ async fn worker_loop(
                     | Some(ClientCommand::SaveRemoteNode(_))
                     | Some(ClientCommand::DeleteRemoteNode(_))
                     | Some(ClientCommand::CompleteOnboarding)
-                    | Some(ClientCommand::AutoConfigure { .. }) => {}
+                    | Some(ClientCommand::AutoConfigure { .. })
+                    | Some(ClientCommand::FetchGoogleStatus)
+                    | Some(ClientCommand::TriggerGoogleLogin) => {}
                 }
             }
         }
@@ -3128,6 +3186,7 @@ mod tests {
                 detail: None,
                 session_id: None,
                 updated_at_ms: 1000,
+                ..Default::default()
             },
             orchestrators: Vec::new(),
             runs: vec![make_run_summary(
@@ -3334,6 +3393,7 @@ mod tests {
                     detail: None,
                     session_id: None,
                     updated_at_ms: 5000,
+                    ..Default::default()
                 },
                 orchestrators: Vec::new(),
                 runs: vec![make_run_summary(
@@ -3383,6 +3443,7 @@ mod tests {
                     detail: None,
                     session_id: None,
                     updated_at_ms: 9000,
+                    ..Default::default()
                 },
                 orchestrators: Vec::new(),
                 runs: vec![],

@@ -24,10 +24,11 @@ pub use config::{
     WakeLockMode, load_dynamic_nodes,
 };
 pub use engines::{
-    AutoConfigureFilePreview, AutoConfigureRequest, AutoConfigureResponse, LocalEnginePreset,
-    LocalEngineStatus, OnboardingStatusResponse, ProviderTestRequest, ProviderTestResponse,
-    SecretActionResponse, SecretSaveRequest, SecretsListResponse, default_local_engine_presets,
-    delete_secret_env_var, list_secret_env_keys, save_secret_env_var, validate_env_key,
+    AutoConfigureFilePreview, AutoConfigureRequest, AutoConfigureResponse, GCLOUD_ADC_ENV_MARKER,
+    GoogleCloudStatusResponse, GoogleLoginResponse, LocalEnginePreset, LocalEngineStatus,
+    OnboardingStatusResponse, ProviderTestRequest, ProviderTestResponse, SecretActionResponse,
+    SecretSaveRequest, SecretsListResponse, default_local_engine_presets, delete_secret_env_var,
+    list_secret_env_keys, save_secret_env_var, validate_env_key,
 };
 pub use error::{CoreError, CoreResult};
 pub use fit::{
@@ -35,10 +36,12 @@ pub use fit::{
     evaluate_model_fit,
 };
 pub use swarm::{
-    MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_CORRELATION, MURMUR_HDR_GOAL, MURMUR_HDR_ORCHESTRATOR,
-    MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_TASK, SwarmEvent, SwarmEventIngestRequest,
+    MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_CORRELATION, MURMUR_HDR_GOAL,
+    MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_SESSION,
+    MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, SwarmEvent, SwarmEventIngestRequest,
     SwarmEventIngestResponse, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary,
-    SwarmSnapshotResponse, SwarmTokenKind, truncate_utf8,
+    SwarmSnapshotResponse, SwarmTokenKind, compose_orchestrator_id, normalize_harness_name,
+    split_orchestrator_id, truncate_utf8, workspace_basename,
 };
 pub use models::{
     BackendKind, BackendProbeState, BackendProbes, FolderReadiness, ModelRegistry,

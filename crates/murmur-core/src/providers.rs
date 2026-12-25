@@ -101,6 +101,26 @@ pub fn default_provider_presets() -> Vec<ProviderPreset> {
                 .to_string(),
         },
         ProviderPreset {
+            id: "vertex".to_string(),
+            label: "Google Vertex AI".to_string(),
+            default_url: "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT_ID/locations/us-central1/endpoints/openapi".to_string(),
+            protocol: RemoteProtocol::OpenAi,
+            env_keys: vec!["GCLOUD_ADC".to_string()],
+            category: "Google Cloud".to_string(),
+            description: "Official Vertex AI & Colab Enterprise via gcloud OAuth ADC (no API key file)"
+                .to_string(),
+        },
+        ProviderPreset {
+            id: "colab".to_string(),
+            label: "Google Colab GPU".to_string(),
+            default_url: "http://127.0.0.1:8000/v1".to_string(),
+            protocol: RemoteProtocol::OpenAi,
+            env_keys: Vec::new(),
+            category: "Cloud GPU".to_string(),
+            description: "Interactive Colab GPU notebook via VS Code / SSH forward or tunnel"
+                .to_string(),
+        },
+        ProviderPreset {
             id: "anthropic".to_string(),
             label: "Anthropic Claude".to_string(),
             default_url: "https://api.anthropic.com".to_string(),

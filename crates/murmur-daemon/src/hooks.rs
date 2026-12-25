@@ -6,7 +6,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use murmur_core::{BackendKind, SwarmEvent, SwarmTokenKind, truncate_utf8};
+use murmur_core::{
+    BackendKind, SwarmEvent, SwarmTokenKind, compose_orchestrator_id, truncate_utf8,
+    workspace_basename,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -52,6 +55,10 @@ pub struct GenericHookPayload {
     pub event: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
@@ -118,6 +125,26 @@ fn looks_like_verify_cmd(cmd: &str) -> bool {
         || l.contains("go test")
 }
 
+fn extract_workspace_from_payload(payload: &Value) -> Option<String> {
+    if let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && let Some(ws) = workspace_basename(s)
+            {
+                return Some(ws);
+            }
+        }
+    }
+    for key in ["workspace", "project", "cwd", "workingDirectory"] {
+        if let Some(s) = non_empty_str(payload.get(key))
+            && let Some(ws) = workspace_basename(&s)
+        {
+            return Some(ws);
+        }
+    }
+    None
+}
+
 pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEvent> {
     let hook_event = payload
         .get("hookEventName")
@@ -125,6 +152,8 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         .unwrap_or("")
         .trim();
     let session_id = non_empty_str(payload.get("conversationId"));
+    let workspace = extract_workspace_from_payload(payload);
+    let orchestrator = compose_orchestrator_id("Antigravity", workspace.as_deref(), None);
     let goal = non_empty_str(payload.get("lastUserInput")).map(|s| truncate_utf8(&s, 180));
     let model_name = non_empty_str(payload.get("modelName"));
 
@@ -133,7 +162,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         "SessionStart" => {
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Antigravity".to_string(),
+                orchestrator,
                 goal,
                 status: "idle".to_string(),
                 active_task: None,
@@ -144,7 +173,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         "PreInvocation" => {
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Antigravity".to_string(),
+                orchestrator,
                 goal,
                 status: "planning".to_string(),
                 active_task: Some("Reasoning next step".to_string()),
@@ -155,7 +184,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         "PostInvocation" => {
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Antigravity".to_string(),
+                orchestrator,
                 goal,
                 status: "active".to_string(),
                 active_task: None,
@@ -197,7 +226,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
 
                 out.push(SwarmEvent::OrchestratorPulse {
                     ts_ms: now_ms,
-                    orchestrator: "Antigravity".to_string(),
+                    orchestrator: orchestrator.clone(),
                     goal,
                     status: "active".to_string(),
                     active_task: Some(format!("Spawned {role}")),
@@ -209,7 +238,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                     request_id,
                     correlation_id: None,
                     parent_request_id: None,
-                    orchestrator: "Antigravity".to_string(),
+                    orchestrator,
                     agent_name: Some(role),
                     node: "antigravity".to_string(),
                     backend: BackendKind::Remote,
@@ -239,7 +268,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 };
                 out.push(SwarmEvent::OrchestratorPulse {
                     ts_ms: now_ms,
-                    orchestrator: "Antigravity".to_string(),
+                    orchestrator,
                     goal,
                     status: status.to_string(),
                     active_task: Some(tool_name),
@@ -285,7 +314,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                     let label = if ok { "verify pass" } else { "verify fail" };
                     out.push(SwarmEvent::OrchestratorPulse {
                         ts_ms: now_ms,
-                        orchestrator: "Antigravity".to_string(),
+                        orchestrator,
                         goal,
                         status: if ok { "verifying" } else { "error" }.to_string(),
                         active_task: Some(label.to_string()),
@@ -295,7 +324,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 } else if let Some(err) = error {
                     out.push(SwarmEvent::OrchestratorPulse {
                         ts_ms: now_ms,
-                        orchestrator: "Antigravity".to_string(),
+                        orchestrator,
                         goal,
                         status: "error".to_string(),
                         active_task: Some("run_command".to_string()),
@@ -308,7 +337,7 @@ pub fn normalize_antigravity_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         "Stop" => {
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Antigravity".to_string(),
+                orchestrator,
                 goal: None,
                 status: "idle".to_string(),
                 active_task: None,
@@ -328,6 +357,8 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         .unwrap_or("")
         .trim();
     let session_id = non_empty_str(payload.get("session_id"));
+    let workspace = extract_workspace_from_payload(payload);
+    let orchestrator = compose_orchestrator_id("Claude Code", workspace.as_deref(), None);
     let tool_name = non_empty_str(payload.get("tool_name")).unwrap_or_default();
     let tool_use_id = non_empty_str(payload.get("tool_use_id"));
     let tool_input = payload.get("tool_input");
@@ -339,7 +370,7 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         "SessionStart" => {
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Claude Code".to_string(),
+                orchestrator,
                 goal: None,
                 status: "idle".to_string(),
                 active_task: None,
@@ -365,7 +396,7 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
 
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Claude Code".to_string(),
+                orchestrator: orchestrator.clone(),
                 goal: None,
                 status: "active".to_string(),
                 active_task: Some(format!("Spawned {agent_name}")),
@@ -377,7 +408,7 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 request_id: format!("cc-sub-{sub_id}"),
                 correlation_id: None,
                 parent_request_id: None,
-                orchestrator: "Claude Code".to_string(),
+                orchestrator,
                 agent_name: Some(agent_name),
                 node: "anthropic".to_string(),
                 backend: BackendKind::Remote,
@@ -466,7 +497,7 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
             };
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Claude Code".to_string(),
+                orchestrator,
                 goal: None,
                 status: status.to_string(),
                 active_task: Some(mapped_task.to_string()),
@@ -480,7 +511,7 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
                 let ok = error.is_none();
                 out.push(SwarmEvent::OrchestratorPulse {
                     ts_ms: now_ms,
-                    orchestrator: "Claude Code".to_string(),
+                    orchestrator,
                     goal: None,
                     status: if ok { "verifying" } else { "error" }.to_string(),
                     active_task: Some(if ok { "verify pass" } else { "verify fail" }.to_string()),
@@ -490,7 +521,7 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
             } else if let Some(err) = error {
                 out.push(SwarmEvent::OrchestratorPulse {
                     ts_ms: now_ms,
-                    orchestrator: "Claude Code".to_string(),
+                    orchestrator,
                     goal: None,
                     status: "error".to_string(),
                     active_task: (!tool_name.is_empty()).then_some(tool_name),
@@ -502,7 +533,7 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
         "Stop" => {
             out.push(SwarmEvent::OrchestratorPulse {
                 ts_ms: now_ms,
-                orchestrator: "Claude Code".to_string(),
+                orchestrator,
                 goal: None,
                 status: "idle".to_string(),
                 active_task: None,
@@ -516,14 +547,12 @@ pub fn normalize_claude_code_hook(payload: &Value, now_ms: i64) -> Vec<SwarmEven
 }
 
 pub fn normalize_generic_hook(payload: &GenericHookPayload, now_ms: i64) -> Vec<SwarmEvent> {
-    let orchestrator = {
-        let s = payload.orchestrator.trim();
-        if s.is_empty() {
-            "Orchestrator".to_string()
-        } else {
-            s.to_string()
-        }
-    };
+    let ws = payload
+        .workspace
+        .as_deref()
+        .or(payload.cwd.as_deref())
+        .and_then(workspace_basename);
+    let orchestrator = compose_orchestrator_id(&payload.orchestrator, ws.as_deref(), None);
     let clean = |o: &Option<String>| {
         o.as_deref()
             .map(str::trim)
@@ -781,6 +810,8 @@ mod tests {
             orchestrator: "Kimi".to_string(),
             event: "subagent_start".to_string(),
             session_id: Some("k-1".to_string()),
+            workspace: None,
+            cwd: None,
             id: Some("kimi-sub-1".to_string()),
             parent_id: Some("agy-req-1".to_string()),
             agent_name: Some("code-reviewer".to_string()),

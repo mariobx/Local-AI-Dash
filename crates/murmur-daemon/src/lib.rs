@@ -3,6 +3,7 @@
 pub mod api;
 pub mod backends;
 pub mod benchmark;
+pub mod google_auth;
 pub mod hooks;
 pub mod mcp;
 pub mod onboarding;

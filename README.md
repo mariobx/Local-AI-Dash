@@ -17,7 +17,7 @@
 ## Highlights
 
 - **Zero-Config Local Engine Discovery (8 Runtimes):** Auto-probes **Ollama**, **LM Studio**, **llama.cpp Server**, **vLLM**, **SGLang**, **MLX LM Server**, **Unsloth Studio**, and **Strata Engine** on localhost, surfacing online models immediately and offering 1-click official install links for runtimes you have not installed yet.
-- **15 BYOK Cloud Vendors + Custom Inference Links:** Built-in presets for **Nous Research**, **OpenRouter**, **Kimi**, **Moonshot**, **Anthropic Claude**, **Google Gemini**, **OpenAI**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together**, **Fireworks**, **Cerebras**, and **LiteLLM**, plus a **"+ Custom Endpoint"** form for any OpenAI-, Anthropic-, or Gemini-compatible URL.
+- **17 BYOK Cloud Vendors + Official Google Cloud & Colab Companion:** Built-in presets for **Nous Research**, **OpenRouter**, **Kimi**, **Moonshot**, **Anthropic Claude**, **Google Gemini**, **Google Vertex AI** (`gcloud` ADC OAuth2 — zero static API keys), **Google Colab GPU** (1-click official [`contrib/colab-serve.ipynb`](contrib/colab-serve.ipynb) launcher + `:8000` auto-detect), **OpenAI**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together**, **Fireworks**, **Cerebras**, and **LiteLLM**, plus a **"+ Custom Endpoint"** form for any OpenAI-, Anthropic-, or Gemini-compatible URL.
 - **Multi-Protocol Translation Gateway (`:11435`):**
   - OpenAI Chat Completions (`/v1/chat/completions`) and Responses API (`/v1/responses`)
   - Native Anthropic Messages API (`/v1/messages`)
@@ -25,8 +25,9 @@
   - Route explicitly via `<node>/<model>` (e.g. `nous/Hermes-4-70B`, `kimi/kimi-k2.5`, `gpu-box/gemma-4-26b`) or seamlessly across local runtimes.
 - **Built-In Streamable HTTP MCP Server (`/mcp`):** Exposes `list_fleet`, `delegate`, `delegate_parallel`, and `report_status` over JSON-RPC 2.0 so any MCP-compatible client can discover and delegate to your entire fleet out of the box.
 - **Agent Lifecycle Hooks (`/api/v1/hooks/{antigravity,claude-code,generic}`):** Fail-open telemetry receivers let cloud-hosted orchestrators and subagents bloom live on the Swarm canvas even when they do not proxy inference through localhost.
-- **Elastic Multi-Core Liquid Glass Swarm Visualizer:**
-  - Single centered Core when one orchestrator is active; automatically splits into independent branded Cores when two or more orchestrators work concurrently.
+- **Elastic Multi-Project Swarm Visualizer with Official Full-Color Brand Logos:**
+  - Canonical `(Harness, Workspace)` Core identity automatically separates concurrent tabs across different projects (e.g. `Antigravity · Local-AI-Dash` vs `Antigravity · FuzzerLLM`), merges same-project chats into a single Core with a live `N chats` badge, and renders **ONE shared Endpoint Pod** with dual color-coded wires whenever multiple projects hit the same GPU simultaneously.
+  - Draggable Orchestrator Cores, Pods, and Petals; 1-click **Focus Core** filtering; ballistic **flint-and-steel command sparks** tethered directly to the owning Core/Pod rim; and 22 bundled offline full-color dark-mode vendor/engine brand icons.
   - Causal lineage tracking promotes delegating endpoints into **Sub-Orchestrators** with Ring-2 branded Subagent Petals, braided throughput conduits, traveling prompt capsules, and live `<think>` / output / TTFT-vs-Decode / 1-click `Copy curl` inspectors.
   - Built-in **Quick-Timelapse Replay** over SQLite history with idle-gap compression.
 - **Built-In SQLite Tracing & OTLP Ingest (`POST /v1/traces`):** Always-on local span storage with FTS5 full-text search, parent/child waterfalls, correlated GPU power/temperature/VRAM snapshots, cloud-spend-saved analytics, and JSONL/CSV export — no separate tracing server required.
@@ -148,6 +149,8 @@ protocol = "openai"
 
 ---
 
-## License
+## License & Attribution
 
 Released under the **MIT + NO CLAUDE License (`MITNC-1.0`)**. See [LICENSE](LICENSE) for full terms.
+
+Bundled vendor, engine, and harness brand icons (`assets/brands/*.png`) are sourced from the MIT-licensed [`@lobehub/icons`](https://github.com/lobehub/lobe-icons) collection. All trademarks belong to their respective owners.

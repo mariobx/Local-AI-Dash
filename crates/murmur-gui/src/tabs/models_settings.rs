@@ -11,8 +11,9 @@ use murmur_core::{
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;
 
+use crate::brands::BrandTextureAtlas;
 use crate::client::{ClientCommand, LiveDataState, NodeTarget};
-use crate::wizard::open_https_url;
+use crate::wizard::{draw_google_colab_companion_card, open_https_url};
 use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_BLACK, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
     BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_PURPLE,
@@ -103,6 +104,7 @@ impl Default for ModelsSettingsState {
 #[allow(clippy::too_many_arguments)]
 pub fn show_models_settings_tab(
     ui: &mut Ui,
+    brands: &BrandTextureAtlas,
     state: &mut ModelsSettingsState,
     appearance: &mut UiAppearanceState,
     config: &AppConfig,
@@ -534,6 +536,7 @@ pub fn show_models_settings_tab(
             } else {
                 draw_remote_nodes_section(
                     ui,
+                    brands,
                     state,
                     config,
                     live,
@@ -550,6 +553,7 @@ pub fn show_models_settings_tab(
         ui.space(8.0);
         draw_remote_nodes_section(
             ui,
+            brands,
             state,
             config,
             live,
@@ -820,6 +824,7 @@ fn draw_backends_section(
 #[allow(clippy::too_many_arguments)]
 fn draw_remote_nodes_section(
     ui: &mut Ui,
+    brands: &BrandTextureAtlas,
     state: &mut ModelsSettingsState,
     config: &AppConfig,
     live: &LiveDataState,
@@ -1110,11 +1115,17 @@ fn draw_remote_nodes_section(
             ui.spacing = old_spacing;
         }
 
-        // 1-Click BYOK Provider Preset Strip
+        // Official Hybrid Google Cloud (gcloud ADC / Vertex / AI Studio) & Colab Companion
         ui.space(4.0);
         draw_rfc_divider(ui);
+        ui.space(6.0);
+        draw_google_colab_companion_card(ui, brands, live, pending_cmds);
+
+        // 1-Click BYOK Provider Preset Strip (with full-color vendor logos!)
+        ui.space(6.0);
+        draw_rfc_divider(ui);
         ui.space(4.0);
-        draw_provider_preset_strip(ui, state, providers);
+        draw_provider_preset_strip(ui, brands, state, providers);
 
         // 2-Row Add Remote / Custom Node Form + Inline Secret Key Input & Live Test
         ui.space(6.0);
@@ -1126,6 +1137,7 @@ fn draw_remote_nodes_section(
 
 fn draw_provider_preset_strip(
     ui: &mut Ui,
+    brands: &BrandTextureAtlas,
     state: &mut ModelsSettingsState,
     providers: &[ProviderStatusEntry],
 ) {
@@ -1224,24 +1236,33 @@ fn draw_provider_preset_strip(
     let added_lay = ui.layout_text("added", &added_st);
 
     let mut layouts = Vec::with_capacity(providers.len());
+    let mut imgs = Vec::with_capacity(providers.len());
     let mut placements = Vec::with_capacity(providers.len());
     let mut cur_x = 0.0_f32;
     let mut cur_y = 0.0_f32;
 
     for (idx, entry) in providers.iter().enumerate() {
         let lbl = ui.layout_text(&entry.preset.label, &label_st);
+        let b_img = brands.image_for(
+            &entry.preset.id,
+            &entry.preset.label,
+            Some(&entry.preset.default_url),
+            None,
+        );
         let extra_added = if entry.configured {
             6.0 + 10.0 + 3.0 + added_lay.size.x
         } else {
             0.0
         };
-        let chip_w = (9.0 + 6.0 + 6.0 + lbl.size.x + extra_added + 9.0).min(flow_w);
+        let extra_icon = if b_img.is_some() { 16.0 } else { 0.0 };
+        let chip_w = (9.0 + 6.0 + 6.0 + extra_icon + lbl.size.x + extra_added + 9.0).min(flow_w);
         if cur_x > 0.0 && cur_x + chip_w > flow_w {
             cur_x = 0.0;
             cur_y += chip_h + gap_y;
         }
         placements.push((idx, cur_x, cur_y, chip_w));
         layouts.push(lbl);
+        imgs.push(b_img);
         cur_x += chip_w + gap_x;
     }
 
@@ -1255,6 +1276,7 @@ fn draw_provider_preset_strip(
     for (idx, rx, ry, rw) in placements {
         let entry = &providers[idx];
         let lbl = &layouts[idx];
+        let b_img = imgs[idx];
         let chip_rect = Rect::from_min_size(
             vec2(flow_rect.min.x + rx, flow_rect.min.y + ry),
             vec2(rw, chip_h),
@@ -1305,13 +1327,18 @@ fn draw_provider_preset_strip(
             p.stroke(chip_rect, corner, 1.0, border);
 
             let cy = chip_rect.center().y;
-            let mut tx = chip_rect.min.x + 9.0;
+            let mut tx = chip_rect.min.x + 8.0;
             p.fill(
-                Rect::from_center_size(vec2(tx + 3.0, cy), Vec2::splat(6.0)),
+                Rect::from_center_size(vec2(tx + 3.0, cy), Vec2::splat(5.5)),
                 Corner::Capsule,
                 dot_col,
             );
-            tx += 12.0;
+            tx += 10.0;
+            if let Some(img) = b_img {
+                let ir = Rect::from_center_size(vec2(tx + 7.0, cy), Vec2::splat(13.0));
+                p.image(ir, Corner::Radius(2.0), img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                tx += 17.0;
+            }
             p.text(vec2(tx, cy - lbl.size.y * 0.5), lbl, fg);
             tx += lbl.size.x;
 

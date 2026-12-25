@@ -77,6 +77,8 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/onboarding", get(onboarding_status_handler))
         .route("/api/v1/onboarding/complete", post(complete_onboarding_handler))
         .route("/api/v1/onboarding/auto-configure", post(auto_configure_handler))
+        .route("/api/v1/google/status", get(google_status_handler))
+        .route("/api/v1/google/login", post(google_login_handler))
         .route("/api/v1/stream", get(stream_ws_handler))
 }
 
@@ -254,7 +256,7 @@ async fn test_provider_handler(
         .or_else(|| {
             req.api_key_env
                 .as_deref()
-                .and_then(|k| state.config.resolve_env_secret(k))
+                .and_then(|k| crate::google_auth::resolve_node_api_key(&state.config, k))
                 .map(|s| s.expose().to_string())
         });
 
@@ -538,6 +540,31 @@ async fn auto_configure_handler(
         StatusCode::BAD_REQUEST
     };
     (code, Json(resp)).into_response()
+}
+
+async fn google_status_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Json<murmur_core::GoogleCloudStatusResponse> {
+    let eff = state.effective_config();
+    Json(crate::google_auth::probe_google_cloud_status(&state.client, &eff).await)
+}
+
+async fn google_login_handler(
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let resp = tokio::task::spawn_blocking(crate::google_auth::trigger_gcloud_adc_login)
+        .await
+        .unwrap_or(murmur_core::GoogleLoginResponse {
+            ok: false,
+            started: false,
+            message: "gcloud login task interrupted".to_string(),
+            install_url: None,
+        });
+    Json(resp).into_response()
 }
 
 async fn providers_handler(State(state): State<Arc<DaemonState>>) -> Json<ProvidersResponse> {
@@ -917,7 +944,7 @@ async fn run_benchmark_handler(
         let api_key = remote_node
             .api_key_env
             .as_deref()
-            .and_then(|k| state.config.resolve_env_secret(k));
+            .and_then(|k| crate::google_auth::resolve_node_api_key(&state.config, k));
         let max_tokens = req
             .max_tokens
             .unwrap_or(DEFAULT_BENCH_MAX_TOKENS)

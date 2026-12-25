@@ -10,8 +10,9 @@ use axum::{
 };
 use futures_util::future::join_all;
 use murmur_core::{
-    BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT,
-    MURMUR_HDR_REASON, MURMUR_HDR_TASK, SwarmEvent, truncate_utf8,
+    BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON,
+    MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, SwarmEvent, compose_orchestrator_id,
+    normalize_harness_name, truncate_utf8,
 };
 use serde_json::{Value, json};
 
@@ -42,6 +43,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "model": { "type": "string", "default": "auto", "description": "Target model ID or 'auto'." },
                     "system": { "type": "string", "description": "Optional system message." },
                     "orchestrator": { "type": "string", "description": "Orchestrator name for tracing." },
+                    "workspace": { "type": "string", "description": "Optional project/workspace folder name for multi-project Core attribution." },
+                    "session_id": { "type": "string", "description": "Optional conversation/tab session ID." },
                     "agent_name": { "type": "string", "description": "Agent name for tracing." },
                     "parent_request_id": { "type": "string", "description": "Parent request ID for nested calls." },
                     "task_type": { "type": "string", "description": "Task type for routing." },
@@ -77,6 +80,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                         }
                     },
                     "orchestrator": { "type": "string" },
+                    "workspace": { "type": "string" },
+                    "session_id": { "type": "string" },
                     "parent_request_id": { "type": "string" }
                 },
                 "required": ["tasks"],
@@ -90,6 +95,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "orchestrator": { "type": "string", "description": "Orchestrator name." },
+                    "workspace": { "type": "string", "description": "Optional project/workspace folder name." },
                     "status": { "type": "string", "enum": ["active", "planning", "verifying", "triage", "idle", "error"] },
                     "goal": { "type": "string" },
                     "active_task": { "type": "string" },
@@ -182,13 +188,12 @@ pub async fn mcp_post_handler(
 
     match method.as_str() {
         "initialize" => {
-            // Record OrchestratorPulse so onboarding detects connection
-            let client_name = params
+            let raw_client = params
                 .get("clientInfo")
                 .and_then(|ci| ci.get("name"))
                 .and_then(|n| n.as_str())
-                .unwrap_or("MCP Client")
-                .to_string();
+                .unwrap_or("MCP Client");
+            let client_name = normalize_harness_name(raw_client);
             let pulse = SwarmEvent::OrchestratorPulse {
                 ts_ms: now_epoch_ms(),
                 orchestrator: client_name,
@@ -389,10 +394,19 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
     };
 
     let system = args.get("system").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let orchestrator = args
+    let workspace = args
+        .get("workspace")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let explicit_orch = args
         .get("orchestrator")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .map(|s| compose_orchestrator_id(s, workspace.as_deref(), session_id.as_deref()));
+    let orchestrator = explicit_orch.or_else(|| state.recent_active_orchestrator(5_000));
     let agent_name = args
         .get("agent_name")
         .and_then(|v| v.as_str())
@@ -438,6 +452,12 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
     let mut req = state.client.post(&url).json(&body);
     if let Some(ref orch) = orchestrator {
         req = req.header(MURMUR_HDR_ORCHESTRATOR, orch);
+    }
+    if let Some(ref ws) = workspace {
+        req = req.header(MURMUR_HDR_WORKSPACE, ws);
+    }
+    if let Some(ref sid) = session_id {
+        req = req.header(MURMUR_HDR_SESSION, sid);
     }
     if let Some(ref agent) = agent_name {
         req = req.header(MURMUR_HDR_AGENT, agent);
@@ -518,6 +538,8 @@ async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Val
     };
 
     let top_orch = args.get("orchestrator").and_then(|v| v.as_str());
+    let top_ws = args.get("workspace").and_then(|v| v.as_str());
+    let top_sid = args.get("session_id").and_then(|v| v.as_str());
     let top_parent = args.get("parent_request_id").and_then(|v| v.as_str());
 
     let capped: Vec<Value> = tasks
@@ -530,6 +552,16 @@ async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Val
                     && let Some(o) = top_orch
                 {
                     obj.insert("orchestrator".to_string(), json!(o));
+                }
+                if !obj.contains_key("workspace")
+                    && let Some(w) = top_ws
+                {
+                    obj.insert("workspace".to_string(), json!(w));
+                }
+                if !obj.contains_key("session_id")
+                    && let Some(s) = top_sid
+                {
+                    obj.insert("session_id".to_string(), json!(s));
                 }
                 if !obj.contains_key("parent_request_id")
                     && let Some(p) = top_parent
@@ -565,7 +597,7 @@ async fn handle_delegate_parallel(state: &Arc<DaemonState>, args: &Value) -> Val
 }
 
 async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
-    let orchestrator = match args.get("orchestrator").and_then(|v| v.as_str()) {
+    let raw_orch = match args.get("orchestrator").and_then(|v| v.as_str()) {
         Some(o) => o.to_string(),
         None => {
             return json!({
@@ -574,6 +606,12 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
             })
         }
     };
+    let workspace = args.get("workspace").and_then(|v| v.as_str());
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let orchestrator = compose_orchestrator_id(&raw_orch, workspace, session_id.as_deref());
 
     let status = args
         .get("status")
@@ -586,10 +624,6 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
     let detail = args.get("detail").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let session_id = args
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
     let subagent_event = args
         .get("subagent_event")
         .and_then(|v| v.as_str())

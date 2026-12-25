@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
 use murmur_core::{
-    AppConfig, LocalEngineStatus, OrchestratorPreset, ProviderStatusEntry, ProviderTestRequest,
-    RemoteNode, RemoteProtocol, default_local_engine_presets, default_orchestrator_presets,
-    evaluate_provider_statuses,
+    AppConfig, GCLOUD_ADC_ENV_MARKER, GoogleCloudStatusResponse, LocalEngineStatus,
+    OrchestratorPreset, ProviderStatusEntry, ProviderTestRequest, RemoteNode, RemoteProtocol,
+    default_local_engine_presets, default_orchestrator_presets, evaluate_provider_statuses,
 };
 use rust_glass::context::Cursor;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
+use crate::brands::{BrandIconKey, BrandTextureAtlas};
 use crate::client::{ClientCommand, LiveDataState};
 use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
@@ -139,6 +140,7 @@ pub fn show_setup_wizard(
     glass_mat: Material,
     accent: AccentPreset,
     logo_id: Option<ImageId>,
+    brands: &BrandTextureAtlas,
     state: &mut SetupWizardState,
     config: &AppConfig,
     live: &LiveDataState,
@@ -319,9 +321,10 @@ pub fn show_setup_wizard(
                             };
                             let (_, used) = ui.in_rect_sized("wiz_scroll_pad", pad_r, |ui| {
                                 match state.step {
-                                    0 => draw_step1_local_engines(ui, &engines, pending_cmds),
+                                    0 => draw_step1_local_engines(ui, brands, &engines, pending_cmds),
                                     1 => draw_step2_cloud_byok(
                                         ui,
+                                        brands,
                                         state,
                                         config,
                                         live,
@@ -330,6 +333,7 @@ pub fn show_setup_wizard(
                                     ),
                                     _ => draw_step3_orchestrators(
                                         ui,
+                                        brands,
                                         state,
                                         live,
                                         &gateway_base_url,
@@ -394,6 +398,7 @@ pub fn show_setup_wizard(
 
 fn draw_step1_local_engines(
     ui: &mut Ui,
+    brands: &BrandTextureAtlas,
     engines: &[LocalEngineStatus],
     pending_cmds: &mut Vec<ClientCommand>,
 ) {
@@ -433,20 +438,21 @@ fn draw_step1_local_engines(
     for row in engines.chunks(2) {
         ui.grid(2, 10.0, |ui, col| {
             if let Some(eng) = row.get(col) {
-                draw_engine_card(ui, eng);
+                draw_engine_card(ui, brands, eng);
             }
         });
         ui.space(8.0);
     }
 }
 
-fn draw_engine_card(ui: &mut Ui, eng: &LocalEngineStatus) {
+fn draw_engine_card(ui: &mut Ui, brands: &BrandTextureAtlas, eng: &LocalEngineStatus) {
     let w = ui.available_width();
     let card_h = 84.0;
     let card_r = ui.allocate(vec2(w, card_h));
     let id = ui.make_id(("wiz_eng_card", eng.id.as_str()));
     let resp = ui.interact(id, card_r, Sense::Hover);
 
+    let brand_img = brands.image_for(&eng.id, &eng.label, Some(&eng.url), None);
     let title_lay = ui.layout_text(&eng.label, &TextStyle::new(12.5).weight(Weight::Semibold));
     let cat_lay = ui.layout_text(&eng.category, &TextStyle::new(9.5).mono());
     let status_txt = if eng.online {
@@ -475,13 +481,19 @@ fn draw_engine_card(ui: &mut Ui, eng: &LocalEngineStatus) {
         let x0 = card_r.min.x + 12.0;
         let y0 = card_r.min.y + 10.0;
 
-        // Line 1: dot + label + category + status pill
+        // Line 1: dot + optional full-color engine logo + label + category + status pill
         p.fill(
             Rect::from_center_size(vec2(x0 + 3.5, y0 + 8.0), Vec2::splat(7.0)),
             Corner::Capsule,
             if eng.online { DOT_OK } else { DOT_IDLE },
         );
-        p.text(vec2(x0 + 13.0, y0), &title_lay, TEXT_PRIMARY);
+        let mut tx = x0 + 13.0;
+        if let Some(img) = brand_img {
+            let ir = Rect::from_min_size(vec2(tx, y0), vec2(16.0, 16.0));
+            p.image(ir, Corner::Radius(3.0), img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+            tx += 21.0;
+        }
+        p.text(vec2(tx, y0), &title_lay, TEXT_PRIMARY);
 
         let st_w = (status_lay.size.x + 22.0).min(card_r.width() * 0.52);
         let st_r = Rect::from_min_size(
@@ -496,7 +508,7 @@ fn draw_engine_card(ui: &mut Ui, eng: &LocalEngineStatus) {
             eng.online,
         );
 
-        let cat_x = x0 + 13.0 + title_lay.size.x + 8.0;
+        let cat_x = tx + title_lay.size.x + 8.0;
         if cat_x + cat_lay.size.x + 6.0 < st_r.min.x {
             p.text(vec2(cat_x, y0 + 2.0), &cat_lay, TEXT_MUTED);
         }
@@ -529,27 +541,265 @@ fn draw_engine_card(ui: &mut Ui, eng: &LocalEngineStatus) {
     });
 }
 
+fn default_google_status() -> GoogleCloudStatusResponse {
+    GoogleCloudStatusResponse {
+        gcloud_installed: false,
+        authenticated: false,
+        account: None,
+        project_id: None,
+        region: "us-central1".to_string(),
+        vertex_openai_url: None,
+        colab_notebook_url:
+            "https://colab.research.google.com/github/mariobx/Murmur/blob/main/contrib/colab-serve.ipynb"
+                .to_string(),
+        colab_local_online: false,
+        ai_studio_key_set: false,
+        ai_studio_key_url: "https://aistudio.google.com/apikey".to_string(),
+        gcloud_install_url: "https://cloud.google.com/sdk/docs/install".to_string(),
+    }
+}
+
+/// Official Hybrid Google Cloud (Vertex AI / `gcloud` ADC + AI Studio) & 1-Click Colab Companion card.
+pub(crate) fn draw_google_colab_companion_card(
+    ui: &mut Ui,
+    brands: &BrandTextureAtlas,
+    live: &LiveDataState,
+    pending_cmds: &mut Vec<ClientCommand>,
+) {
+    let fallback = default_google_status();
+    let gs = live.google_status.as_ref().unwrap_or(&fallback);
+
+    let card_w = ui.available_width();
+    let card_start = ui.next_pos();
+    let card_id = ui.make_id("google_colab_companion_card");
+    let prev_h: f32 = ui.ctx.get(card_id);
+    if prev_h > 0.0 {
+        let cr = Rect::from_min_size(card_start, vec2(card_w, prev_h));
+        let mut p = ui.painter();
+        draw_glass_card_frame(&mut p, cr, 12.0, false);
+        p.stroke(cr, 12.0, 1.0, Color::hex(0x4E8CFF).alpha(0.32));
+    }
+    let inner = Rect {
+        min: card_start + vec2(12.0, 10.0),
+        max: vec2(card_start.x + card_w - 12.0, ui.max_rect.max.y),
+    };
+    let (_, used) = ui.in_rect_sized("google_colab_inner", inner, |ui| {
+        // Header row with Gemini + Colab + Vertex full-color icons
+        let hdr_w = ui.available_width();
+        let hdr_r = ui.allocate(vec2(hdr_w, 22.0));
+        let title_lay = ui.layout_text(
+            "Google Cloud, Gemini & Colab GPU Companion",
+            &TextStyle::new(12.0).weight(Weight::Semibold),
+        );
+        let badge_lay = ui.layout_text(
+            "OFFICIAL OAUTH · ZERO SCRAPING",
+            &TextStyle::new(9.0).weight(Weight::Medium).mono(),
+        );
+        {
+            let mut p = ui.painter();
+            let cy = hdr_r.center().y;
+            let mut x = hdr_r.min.x;
+            for key in [BrandIconKey::Gemini, BrandIconKey::Colab, BrandIconKey::Vertex] {
+                if let Some(img) = brands.get(key) {
+                    let ir = Rect::from_center_size(vec2(x + 8.0, cy), Vec2::splat(16.0));
+                    p.image(ir, Corner::Radius(3.0), img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                    x += 20.0;
+                }
+            }
+            p.text(vec2(x + 4.0, cy - title_lay.size.y * 0.5), &title_lay, TEXT_PRIMARY);
+            let bw = badge_lay.size.x + 16.0;
+            if x + 4.0 + title_lay.size.x + 10.0 + bw <= hdr_r.max.x {
+                let br = Rect::from_min_size(vec2(hdr_r.max.x - bw, cy - 9.0), vec2(bw, 18.0));
+                draw_rfc_pill_at(&mut p, br, &badge_lay, None, false);
+            }
+        }
+        ui.space(6.0);
+
+        // Row 1: Official Google Cloud (`gcloud` ADC -> Vertex AI / Colab Enterprise)
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            let status_txt = if gs.authenticated {
+                let acct = gs.account.as_deref().unwrap_or("Signed in");
+                let proj = gs.project_id.as_deref().unwrap_or("no project");
+                format!("ADC: {} · {}", truncate_chars(acct, 18), truncate_chars(proj, 14))
+            } else if gs.gcloud_installed {
+                "gcloud installed · not signed in".to_string()
+            } else {
+                "gcloud CLI not installed".to_string()
+            };
+            draw_rfc_pill(
+                ui,
+                &status_txt,
+                Some(if gs.authenticated {
+                    DOT_OK
+                } else if gs.gcloud_installed {
+                    DOT_WARN
+                } else {
+                    DOT_IDLE
+                }),
+                gs.authenticated,
+            );
+
+            if gs.gcloud_installed {
+                let btn_lbl = if gs.authenticated {
+                    "Re-auth Google"
+                } else {
+                    "Sign in with Google"
+                };
+                if wizard_button(
+                    ui,
+                    btn_lbl,
+                    Some(Color::hex(0x4E8CFF)),
+                    136.0,
+                    true,
+                    !gs.authenticated,
+                ) {
+                    pending_cmds.push(ClientCommand::TriggerGoogleLogin);
+                }
+                if let Some(ref vurl) = gs.vertex_openai_url
+                    && wizard_button(ui, "Add Vertex AI", Some(DOT_OK), 110.0, true, true)
+                {
+                    pending_cmds.push(ClientCommand::SaveRemoteNode(RemoteNode {
+                        name: "vertex".to_string(),
+                        url: vurl.clone(),
+                        ephemeral: true,
+                        api_key_env: Some(GCLOUD_ADC_ENV_MARKER.to_string()),
+                        protocol: RemoteProtocol::OpenAi,
+                    }));
+                }
+            } else if wizard_button(
+                ui,
+                "Install gcloud →",
+                Some(Color::hex(0x4E8CFF)),
+                122.0,
+                true,
+                false,
+            ) {
+                if open_https_url(&gs.gcloud_install_url) {
+                    ui.ctx.toast(Some(Icon::Link), "Opened Google Cloud SDK install page");
+                } else {
+                    ui.ctx.copy_text(gs.gcloud_install_url.clone());
+                }
+            }
+
+            if wizard_button(
+                ui,
+                if gs.ai_studio_key_set {
+                    "AI Studio Key ✓"
+                } else {
+                    "Get Gemini Key →"
+                },
+                Some(if gs.ai_studio_key_set {
+                    DOT_OK
+                } else {
+                    SEMANTIC_PURPLE
+                }),
+                128.0,
+                true,
+                false,
+            ) && open_https_url(&gs.ai_studio_key_url)
+            {
+                ui.ctx.toast(Some(Icon::Link), "Opened Google AI Studio API keys");
+            }
+        });
+
+        ui.space(6.0);
+
+        // Row 2: 1-Click Official Google Colab GPU Companion Notebook + :8000 Auto-Detect
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            let colab_txt = if gs.colab_local_online {
+                "Colab :8000 ONLINE".to_string()
+            } else {
+                "Colab GPU (:8000 standby)".to_string()
+            };
+            draw_rfc_pill(
+                ui,
+                &colab_txt,
+                Some(if gs.colab_local_online {
+                    DOT_OK
+                } else {
+                    SEMANTIC_AMBER
+                }),
+                gs.colab_local_online,
+            );
+            if wizard_button(
+                ui,
+                "Open in Colab →",
+                Some(SEMANTIC_AMBER),
+                126.0,
+                true,
+                true,
+            ) {
+                if open_https_url(&gs.colab_notebook_url) {
+                    ui.ctx.toast(
+                        Some(Icon::Link),
+                        "Opened Murmur Colab GPU launcher notebook",
+                    );
+                } else {
+                    ui.ctx.copy_text(gs.colab_notebook_url.clone());
+                }
+            }
+            if wizard_button(
+                ui,
+                "Add Colab (:8000)",
+                Some(DOT_OK),
+                126.0,
+                true,
+                gs.colab_local_online,
+            ) {
+                pending_cmds.push(ClientCommand::SaveRemoteNode(RemoteNode {
+                    name: "colab".to_string(),
+                    url: "http://127.0.0.1:8000/v1".to_string(),
+                    ephemeral: true,
+                    api_key_env: None,
+                    protocol: RemoteProtocol::OpenAi,
+                }));
+            }
+            if wizard_button(ui, "Refresh", None, 68.0, true, false) {
+                pending_cmds.push(ClientCommand::FetchGoogleStatus);
+            }
+        });
+
+        if let Some(ref msg) = live.google_login_msg {
+            ui.space(4.0);
+            ui.styled_text(msg, TextStyle::new(10.0).mono(), SEMANTIC_TEAL);
+        }
+    });
+    let total_h = used.y + 20.0;
+    if (total_h - prev_h).abs() > 0.5 {
+        ui.ctx.set(card_id, total_h);
+        ui.ctx.request_relayout();
+    }
+    ui.allocate(vec2(card_w, total_h));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_step2_cloud_byok(
     ui: &mut Ui,
+    brands: &BrandTextureAtlas,
     state: &mut SetupWizardState,
     config: &AppConfig,
     live: &LiveDataState,
     providers: &[ProviderStatusEntry],
     pending_cmds: &mut Vec<ClientCommand>,
 ) {
+    draw_google_colab_companion_card(ui, brands, live, pending_cmds);
+    ui.space(10.0);
+
     ui.styled_text(
         "BYOK Cloud Vendors & Custom Inference Links",
         TextStyle::new(13.0).weight(Weight::Semibold),
         TEXT_PRIMARY,
     );
     ui.styled_text(
-        "Click any vendor preset (Nous Research, OpenRouter, Kimi, Claude, Gemini, OpenAI…) or '+ Custom Endpoint'. API keys are stored locally with chmod 0600 and never logged.",
+        "Click any vendor preset (Nous Research, OpenRouter, Kimi, Claude, Gemini, Vertex, Colab…) or '+ Custom Endpoint'. API keys are stored locally with chmod 0600 and never logged.",
         TextStyle::new(11.0),
         TEXT_MUTED,
     );
     ui.space(8.0);
 
-    // Preset chip flow + Custom Endpoint chip
+    // Preset chip flow + Custom Endpoint chip (with full-color vendor logos!)
     let flow_w = ui.available_width().max(240.0);
     let chip_h = 26.0;
     let gap_x = 6.0;
@@ -559,6 +809,7 @@ fn draw_step2_cloud_byok(
     struct ChipItem {
         id: String,
         label: String,
+        brand_img: Option<ImageId>,
         detected: bool,
         configured: bool,
         is_custom: bool,
@@ -570,6 +821,7 @@ fn draw_step2_cloud_byok(
         .map(|(i, p)| ChipItem {
             id: p.preset.id.clone(),
             label: p.preset.label.clone(),
+            brand_img: brands.image_for(&p.preset.id, &p.preset.label, Some(&p.preset.default_url), None),
             detected: p.key_detected,
             configured: p.configured,
             is_custom: false,
@@ -579,6 +831,7 @@ fn draw_step2_cloud_byok(
     chips.push(ChipItem {
         id: "__custom__".to_string(),
         label: "+ Custom Endpoint".to_string(),
+        brand_img: None,
         detected: false,
         configured: false,
         is_custom: true,
@@ -591,7 +844,8 @@ fn draw_step2_cloud_byok(
     let mut cy = 0.0f32;
     for (idx, item) in chips.iter().enumerate() {
         let lay = ui.layout_text(&item.label, &label_st);
-        let cw = (24.0 + lay.size.x + if item.configured { 14.0 } else { 0.0 }).min(flow_w);
+        let icon_extra = if item.brand_img.is_some() { 16.0 } else { 0.0 };
+        let cw = (24.0 + icon_extra + lay.size.x + if item.configured { 14.0 } else { 0.0 }).min(flow_w);
         if cx > 0.0 && cx + cw > flow_w {
             cx = 0.0;
             cy += chip_h + gap_y;
@@ -646,13 +900,20 @@ fn draw_step2_cloud_byok(
             p.fill(cr, 7.0, bg);
             p.stroke(cr, 7.0, 1.0, border);
             let mid_y = cr.center().y;
+            let mut tx = cr.min.x + 8.0;
             p.fill(
-                Rect::from_center_size(vec2(cr.min.x + 11.0, mid_y), Vec2::splat(6.0)),
+                Rect::from_center_size(vec2(tx + 3.0, mid_y), Vec2::splat(5.5)),
                 Corner::Capsule,
                 dot_col,
             );
+            tx += 10.0;
+            if let Some(img) = item.brand_img {
+                let ir = Rect::from_center_size(vec2(tx + 7.0, mid_y), Vec2::splat(13.0));
+                p.image(ir, Corner::Radius(2.0), img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                tx += 17.0;
+            }
             p.text(
-                vec2(cr.min.x + 19.0, mid_y - lay.size.y * 0.5),
+                vec2(tx, mid_y - lay.size.y * 0.5),
                 lay,
                 if selected || resp.hovered || item.is_custom {
                     TEXT_PRIMARY
@@ -962,8 +1223,10 @@ fn draw_step2_cloud_byok(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_step3_orchestrators(
     ui: &mut Ui,
+    brands: &BrandTextureAtlas,
     state: &mut SetupWizardState,
     live: &LiveDataState,
     gateway_base_url: &str,
@@ -1018,7 +1281,7 @@ fn draw_step3_orchestrators(
     );
     ui.space(8.0);
 
-    // Orchestrator selector chips
+    // Orchestrator selector chips (with full-color harness brand logos!)
     let flow_w = ui.available_width().max(240.0);
     let chip_h = 28.0;
     let gap = 6.0;
@@ -1027,15 +1290,18 @@ fn draw_step3_orchestrators(
     let mut cy = 0.0f32;
     let mut placements = Vec::with_capacity(orchestrators.len());
     let mut layouts = Vec::with_capacity(orchestrators.len());
+    let mut imgs = Vec::with_capacity(orchestrators.len());
     for (idx, orch) in orchestrators.iter().enumerate() {
         let lay = ui.layout_text(&orch.label, &st);
-        let cw = (24.0 + lay.size.x).min(flow_w);
+        let img = brands.image_for(&orch.id, &orch.label, None, None);
+        let cw = (24.0 + if img.is_some() { 16.0 } else { 0.0 } + lay.size.x).min(flow_w);
         if cx > 0.0 && cx + cw > flow_w {
             cx = 0.0;
             cy += chip_h + gap;
         }
         placements.push((idx, cx, cy, cw));
         layouts.push(lay);
+        imgs.push(img);
         cx += cw + gap;
     }
     let flow_r = ui.allocate(vec2(flow_w, cy + chip_h));
@@ -1045,6 +1311,7 @@ fn draw_step3_orchestrators(
     for (idx, rx, ry, rw) in placements {
         let orch = &orchestrators[idx];
         let lay = &layouts[idx];
+        let img = imgs[idx];
         let cr = Rect::from_min_size(vec2(flow_r.min.x + rx, flow_r.min.y + ry), vec2(rw, chip_h));
         let resp = ui.interact(ui.make_id(("wiz_orch_chip", orch.id.as_str())), cr, Sense::Click);
         if resp.hovered {
@@ -1079,13 +1346,21 @@ fn draw_step3_orchestrators(
             } else {
                 SEMANTIC_PURPLE
             };
+            let mid_y = cr.center().y;
+            let mut tx = cr.min.x + 8.0;
             p.fill(
-                Rect::from_center_size(vec2(cr.min.x + 11.0, cr.center().y), Vec2::splat(6.0)),
+                Rect::from_center_size(vec2(tx + 3.0, mid_y), Vec2::splat(5.5)),
                 Corner::Capsule,
                 dot,
             );
+            tx += 10.0;
+            if let Some(b_img) = img {
+                let ir = Rect::from_center_size(vec2(tx + 7.0, mid_y), Vec2::splat(13.0));
+                p.image(ir, Corner::Radius(2.0), b_img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                tx += 17.0;
+            }
             p.text(
-                vec2(cr.min.x + 19.0, cr.center().y - lay.size.y * 0.5),
+                vec2(tx, mid_y - lay.size.y * 0.5),
                 lay,
                 if selected || resp.hovered {
                     TEXT_PRIMARY

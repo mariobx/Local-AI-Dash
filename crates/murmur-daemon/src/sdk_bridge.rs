@@ -273,7 +273,7 @@ fn resolve_anthropic_api_key(
     let from_env = node
         .api_key_env
         .as_deref()
-        .and_then(|env_key| config.resolve_env_secret(env_key))
+        .and_then(|env_key| crate::google_auth::resolve_node_api_key(config, env_key))
         .map(|s| s.expose().to_string())
         .filter(|s| !s.is_empty());
 
@@ -303,7 +303,7 @@ fn resolve_gemini_api_key(
     let from_env = node
         .api_key_env
         .as_deref()
-        .and_then(|env_key| config.resolve_env_secret(env_key))
+        .and_then(|env_key| crate::google_auth::resolve_node_api_key(config, env_key))
         .map(|s| s.expose().to_string())
         .filter(|s| !s.is_empty());
 
@@ -478,7 +478,8 @@ fn record_offline_swarm_events(
         parent_span_id,
         now_ms,
         req_seq,
-    );
+    )
+    .with_smart_correlation(state);
     swarm_hdrs.emit_goal_pulse_if_set(state, now_ms);
     state.record_swarm_event(SwarmEvent::Dispatch {
         ts_ms: now_ms,
@@ -2817,7 +2818,8 @@ impl BridgeObs {
             parent_ctx.as_ref().and_then(|(_, p)| p.as_deref()),
             dispatch_now_ms,
             req_seq,
-        );
+        )
+        .with_smart_correlation(&state);
         let trace_id = Some(tracer.trace_id_hex());
         let span_id = Some(tracer.span_id_hex());
         swarm_hdrs.emit_goal_pulse_if_set(&state, dispatch_now_ms);
@@ -3451,7 +3453,7 @@ async fn execute_translated_bridge(
                     .header(header::CONTENT_TYPE, "application/json");
                 rb = obs.apply_peer_swarm_headers(rb, &url);
                 if let Some(ref env_key) = node.api_key_env
-                    && let Some(key) = state.config.resolve_env_secret(env_key)
+                    && let Some(key) = crate::google_auth::resolve_node_api_key(&state.config, env_key)
                     && !key.is_empty()
                 {
                     rb = rb.bearer_auth(key.expose());

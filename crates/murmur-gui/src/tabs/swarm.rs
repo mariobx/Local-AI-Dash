@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use murmur_core::{
-    BackendKind, DashboardSnapshot, SwarmEvent, SwarmOrchestratorState, SwarmPhase, SwarmRunSummary,
-    SwarmTokenKind, LlmSpanSummary, truncate_utf8,
+    BackendKind, DashboardSnapshot, LlmSpanSummary, SwarmEvent, SwarmOrchestratorState, SwarmPhase,
+    SwarmRunSummary, SwarmTokenKind, split_orchestrator_id, truncate_utf8,
 };
 use rust_glass::Painter;
 use rust_glass::context::Cursor;
@@ -16,6 +16,7 @@ use rust_glass::input::Key;
 use rust_glass::prelude::*;
 use rust_glass::text::TextLayout;
 
+use crate::brands::{BrandTextureAtlas, draw_brand_texture_medallion};
 use crate::client::LiveDataState;
 use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_BLACK, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
@@ -32,7 +33,7 @@ use crate::theme::{
 const CORE_SIZE: Vec2 = vec2(176.0, 176.0);
 const POD_SIZE: Vec2 = vec2(216.0, 140.0);
 const PETAL_SIZE: Vec2 = vec2(172.0, 94.0);
-const SPARK_SIZE: Vec2 = vec2(124.0, 24.0);
+const SPARK_SIZE: Vec2 = vec2(142.0, 24.0);
 
 const RING1_BASE_RADIUS: f32 = 292.0;
 const RING2_OFFSET_RADIUS: f32 = 204.0;
@@ -180,7 +181,7 @@ impl EndpointBrand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SwarmSelection {
-    Core,
+    Core(String),
     Pod(String),
     Petal(String),
     Wire(String),
@@ -203,7 +204,7 @@ enum PetalParent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SparkAnchor {
-    Core,
+    Core(String),
     Pod(String),
     Petal(String),
 }
@@ -236,7 +237,7 @@ impl SparkKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HitTarget {
     Background,
-    Core,
+    Core(String),
     Pod(String),
     Petal(String),
     Wire(String),
@@ -375,6 +376,28 @@ struct ToolSpark {
     order_idx: u64,
 }
 
+/// Ballistic flint-and-steel ember streak emitted when a command or verify spark strikes.
+#[derive(Debug, Clone, Copy)]
+struct FlintParticle {
+    pos: Vec2,
+    prev_pos: Vec2,
+    vel: Vec2,
+    age: f32,
+    lifetime: f32,
+    size: f32,
+    accent: Color,
+    split_done: bool,
+}
+
+/// Incandescent white-gold impact star & shock-ring at the exact Core/Pod rim strike point.
+#[derive(Debug, Clone, Copy)]
+struct FlintStrikeFlash {
+    pos: Vec2,
+    age: f32,
+    duration: f32,
+    color: Color,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct WireParticle {
     t: f32,
@@ -493,7 +516,10 @@ struct DemoSimState {
 
 #[derive(Debug, Clone)]
 struct ComputedWireGeom {
+    wire_key: String,
     request_id: String,
+    #[cfg_attr(not(test), allow(dead_code))]
+    owner_core_key: String,
     is_ring2: bool,
     thread_count: usize,
     node_color: Color,
@@ -804,12 +830,18 @@ struct SwarmGraph {
     orchestrator: SwarmOrchestratorState,
     /// Distinct active/recent orchestrators for Elastic Multi-Core rendering.
     orchestrators: BTreeMap<String, SwarmOrchestratorState>,
+    /// User drag offsets per Orchestrator Core key (`Auto-Arrange` resets to empty).
+    core_user_offsets: HashMap<String, Vec2>,
+    /// Per-Core idle retraction timers (for secondary project Cores).
+    core_cooldowns: HashMap<String, f32>,
     runs: HashMap<String, SwarmRun>,
     corr_to_req: HashMap<String, String>,
     req_alias: HashMap<String, String>,
     pods: BTreeMap<String, EndpointPod>,
     petals: BTreeMap<String, SubagentPetal>,
     sparks: BTreeMap<String, ToolSpark>,
+    flint_particles: Vec<FlintParticle>,
+    flint_flashes: Vec<FlintStrikeFlash>,
     wire_anims: HashMap<String, WireAnimState>,
     node_color_map: HashMap<String, Color>,
     fleet_tps_history: VecDeque<f32>,
@@ -826,12 +858,16 @@ impl Default for SwarmGraph {
         Self {
             orchestrator: SwarmOrchestratorState::default(),
             orchestrators: BTreeMap::new(),
+            core_user_offsets: HashMap::new(),
+            core_cooldowns: HashMap::new(),
             runs: HashMap::new(),
             corr_to_req: HashMap::new(),
             req_alias: HashMap::new(),
             pods: BTreeMap::new(),
             petals: BTreeMap::new(),
             sparks: BTreeMap::new(),
+            flint_particles: Vec::new(),
+            flint_flashes: Vec::new(),
             wire_anims: HashMap::new(),
             node_color_map: HashMap::new(),
             fleet_tps_history: VecDeque::with_capacity(TPS_SPARKLINE_CAP),
@@ -846,12 +882,16 @@ impl Default for SwarmGraph {
 impl SwarmGraph {
     fn clear(&mut self) {
         self.orchestrators.clear();
+        self.core_user_offsets.clear();
+        self.core_cooldowns.clear();
         self.runs.clear();
         self.corr_to_req.clear();
         self.req_alias.clear();
         self.pods.clear();
         self.petals.clear();
         self.sparks.clear();
+        self.flint_particles.clear();
+        self.flint_flashes.clear();
         self.wire_anims.clear();
         self.node_color_map.clear();
         self.fleet_tps_history.clear();
@@ -865,7 +905,12 @@ impl SwarmGraph {
         if trimmed.is_empty() {
             "orchestrator".to_string()
         } else {
-            trimmed.to_ascii_lowercase()
+            let (h, ws) = split_orchestrator_id(trimmed);
+            if let Some(w) = ws {
+                format!("{} · {}", h.to_ascii_lowercase(), w.to_ascii_lowercase())
+            } else {
+                h.to_ascii_lowercase()
+            }
         }
     }
 
@@ -875,14 +920,21 @@ impl SwarmGraph {
             return;
         }
         let key = Self::normalize_orch_key(clean);
+        let (_, inferred_ws) = split_orchestrator_id(clean);
         let entry = self
             .orchestrators
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| SwarmOrchestratorState {
                 name: clean.to_string(),
+                workspace: incoming.workspace.clone().or(inferred_ws.clone()),
                 ..Default::default()
             });
         entry.name = clean.to_string();
+        if incoming.workspace.is_some() {
+            entry.workspace = incoming.workspace.clone();
+        } else if entry.workspace.is_none() {
+            entry.workspace = inferred_ws;
+        }
         if incoming.goal.is_some() {
             entry.goal = incoming.goal.clone();
         }
@@ -895,15 +947,34 @@ impl SwarmGraph {
         if incoming.detail.is_some() {
             entry.detail = incoming.detail.clone();
         }
-        if incoming.session_id.is_some() {
-            entry.session_id = incoming.session_id.clone();
+        if let Some(ref sid) = incoming.session_id
+            && !sid.trim().is_empty()
+        {
+            entry.session_id = Some(sid.clone());
+            if !entry.active_sessions.iter().any(|s| s == sid) {
+                entry.active_sessions.push(sid.clone());
+                if entry.active_sessions.len() > 16 {
+                    let excess = entry.active_sessions.len() - 16;
+                    entry.active_sessions.drain(..excess);
+                }
+            }
+        }
+        for sid in &incoming.active_sessions {
+            if !sid.trim().is_empty() && !entry.active_sessions.iter().any(|s| s == sid) {
+                entry.active_sessions.push(sid.clone());
+            }
+        }
+        if entry.active_sessions.len() > 16 {
+            let excess = entry.active_sessions.len() - 16;
+            entry.active_sessions.drain(..excess);
         }
         entry.updated_at_ms = entry.updated_at_ms.max(incoming.updated_at_ms);
+        self.core_cooldowns.insert(key, 0.0);
     }
 
-    /// Computes Elastic Multi-Core positions:
-    /// - 0 or 1 active orchestrators -> single centered Core at `(0, 0)`.
-    /// - 2 distinct orchestrators -> clean dual horizontal Cores at `(-320, 0)` and `(+320, 0)`.
+    /// Computes Elastic Multi-Core positions (including per-Core user drag offsets):
+    /// - 0 or 1 active orchestrators -> single centered Core at `(0, 0) + offset`.
+    /// - 2 distinct orchestrators -> clean dual horizontal Cores at `(-330, 0)` and `(+330, 0)`.
     /// - 3+ distinct orchestrators -> balanced radial ring of branded Cores.
     fn active_cores(&self) -> Vec<(String, Vec2, SwarmOrchestratorState)> {
         let mut by_key: BTreeMap<String, SwarmOrchestratorState> = BTreeMap::new();
@@ -916,8 +987,10 @@ impl SwarmGraph {
             let clean = run.orchestrator.trim();
             if !clean.is_empty() {
                 let k = Self::normalize_orch_key(clean);
+                let (_, ws) = split_orchestrator_id(clean);
                 by_key.entry(k).or_insert_with(|| SwarmOrchestratorState {
                     name: clean.to_string(),
+                    workspace: ws,
                     status: if run.phase.is_terminal() {
                         "idle".to_string()
                     } else {
@@ -931,44 +1004,161 @@ impl SwarmGraph {
         if by_key.len() > 1 {
             by_key.remove("orchestrator");
         }
+        let apply_offset = |key: &str, base: Vec2| -> Vec2 {
+            base + self
+                .core_user_offsets
+                .get(key)
+                .copied()
+                .unwrap_or(Vec2::ZERO)
+        };
         if by_key.len() <= 1 {
             let st = by_key
                 .into_values()
                 .next()
                 .unwrap_or_else(|| self.orchestrator.clone());
             let k = Self::normalize_orch_key(&st.name);
-            return vec![(k, Vec2::ZERO, st)];
+            let pos = apply_offset(&k, Vec2::ZERO);
+            return vec![(k, pos, st)];
         }
         let items: Vec<(String, SwarmOrchestratorState)> = by_key.into_iter().collect();
         let n = items.len();
         if n == 2 {
+            let p0 = apply_offset(&items[0].0, vec2(-330.0, 0.0));
+            let p1 = apply_offset(&items[1].0, vec2(330.0, 0.0));
             return vec![
-                (items[0].0.clone(), vec2(-320.0, 0.0), items[0].1.clone()),
-                (items[1].0.clone(), vec2(320.0, 0.0), items[1].1.clone()),
+                (items[0].0.clone(), p0, items[0].1.clone()),
+                (items[1].0.clone(), p1, items[1].1.clone()),
             ];
         }
-        let ring_r = 280.0 + ((n.saturating_sub(3)) as f32 * 56.0).min(180.0);
+        let ring_r = 290.0 + ((n.saturating_sub(3)) as f32 * 56.0).min(180.0);
         items
             .into_iter()
             .enumerate()
             .map(|(i, (k, st))| {
                 let ang = -FRAC_PI_2 + i as f32 * (TAU / n as f32);
-                (k, vec2(ang.cos() * ring_r, ang.sin() * ring_r), st)
+                let pos = apply_offset(&k, vec2(ang.cos() * ring_r, ang.sin() * ring_r));
+                (k, pos, st)
             })
             .collect()
     }
 
-    fn core_pos_for_orchestrator(&self, orch_name: &str) -> Vec2 {
+    fn core_pos_for_key(&self, target_key: &str) -> Vec2 {
         let cores = self.active_cores();
-        if cores.len() <= 1 {
-            return Vec2::ZERO;
-        }
-        let target = Self::normalize_orch_key(orch_name);
         cores
             .iter()
-            .find(|(k, _, _)| *k == target)
+            .find(|(k, _, _)| k == target_key)
             .map(|(_, pos, _)| *pos)
-            .unwrap_or(cores[0].1)
+            .or_else(|| cores.first().map(|(_, pos, _)| *pos))
+            .unwrap_or(Vec2::ZERO)
+    }
+
+    fn core_pos_for_orchestrator(&self, orch_name: &str) -> Vec2 {
+        let target = Self::normalize_orch_key(orch_name);
+        self.core_pos_for_key(&target)
+    }
+
+    /// Computes a crisp, distinct rim hue for each Core. When 2+ Cores share the same harness
+    /// (e.g. `Antigravity · Local-AI-Dash` and `Antigravity · FuzzerLLM`), each project folder
+    /// gets its own guaranteed collision-free hue from `DISTINCT_NODE_PALETTE`.
+    fn core_rim_color(
+        &self,
+        core_key: &str,
+        cores: &[(String, Vec2, SwarmOrchestratorState)],
+    ) -> Color {
+        let Some((_, _, st)) = cores.iter().find(|(k, _, _)| k == core_key) else {
+            return SEMANTIC_TEAL;
+        };
+        let (harness, _) = split_orchestrator_id(&st.name);
+        let h_lower = harness.to_ascii_lowercase();
+        let same_harness_keys: Vec<&str> = cores
+            .iter()
+            .filter(|(_, _, s)| split_orchestrator_id(&s.name).0.eq_ignore_ascii_case(&h_lower))
+            .map(|(k, _, _)| k.as_str())
+            .collect();
+        if same_harness_keys.len() >= 2 {
+            let mut used: HashSet<u32> = HashSet::new();
+            for sk in same_harness_keys {
+                let ws_seed = cores
+                    .iter()
+                    .find(|(k, _, _)| k == sk)
+                    .and_then(|(_, _, s)| {
+                        s.workspace
+                            .clone()
+                            .or_else(|| split_orchestrator_id(&s.name).1)
+                    })
+                    .unwrap_or_else(|| sk.to_string());
+                let start = fnv1a_index(&ws_seed.to_ascii_lowercase(), DISTINCT_NODE_PALETTE.len());
+                let chosen = (0..DISTINCT_NODE_PALETTE.len())
+                    .map(|off| DISTINCT_NODE_PALETTE[(start + off) % DISTINCT_NODE_PALETTE.len()])
+                    .find(|c| !used.contains(&c.to_hex()))
+                    .unwrap_or(DISTINCT_NODE_PALETTE[start]);
+                used.insert(chosen.to_hex());
+                if sk == core_key {
+                    return chosen;
+                }
+            }
+        }
+        infer_orchestrator_brand(&st.name).1
+    }
+
+    /// Returns the distinct owning `(core_key, representative_run_id)` list for an EndpointPod.
+    /// When 2+ Project Cores hit the same GPU/model simultaneously, this returns all of them
+    /// so Murmur renders ONE shared Endpoint Pod with dual color-coded wires!
+    fn pod_owning_cores(
+        &self,
+        pod: &EndpointPod,
+        cores: &[(String, Vec2, SwarmOrchestratorState)],
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen_cores: HashSet<String> = HashSet::new();
+        let resolve_core = |orch: &str| -> String {
+            let k = Self::normalize_orch_key(orch);
+            if cores.iter().any(|(ck, _, _)| *ck == k) {
+                k
+            } else {
+                cores
+                    .first()
+                    .map(|(ck, _, _)| ck.clone())
+                    .unwrap_or(k)
+            }
+        };
+
+        // Check active runs first so live contention always wins; fall back to primary + recent.
+        let mut candidate_rids: Vec<String> = Vec::with_capacity(pod.run_ids.len() + 2);
+        candidate_rids.push(pod.primary_run_id.clone());
+        for rid in &pod.run_ids {
+            if !candidate_rids.contains(rid) {
+                candidate_rids.push(rid.clone());
+            }
+        }
+        for pt in self.petals.values() {
+            if pt.endpoint_id == pod.id && !candidate_rids.contains(&pt.request_id) {
+                candidate_rids.push(pt.request_id.clone());
+            }
+        }
+
+        let any_active = candidate_rids
+            .iter()
+            .any(|rid| self.runs.get(rid).is_some_and(|r| !r.phase.is_terminal()));
+
+        for rid in &candidate_rids {
+            let Some(run) = self.runs.get(rid) else {
+                continue;
+            };
+            if any_active && run.phase.is_terminal() && rid != &pod.primary_run_id {
+                continue;
+            }
+            let ck = resolve_core(&run.orchestrator);
+            if seen_cores.insert(ck.clone()) {
+                out.push((ck, rid.clone()));
+            }
+        }
+        if out.is_empty()
+            && let Some((ck, _, _)) = cores.first()
+        {
+            out.push((ck.clone(), pod.primary_run_id.clone()));
+        }
+        out
     }
 
     fn alloc_order(&mut self) -> u64 {
@@ -1090,6 +1280,72 @@ impl SwarmGraph {
         }
     }
 
+    fn emit_flint_burst(
+        &mut self,
+        anchor: &SparkAnchor,
+        spark_target: Vec2,
+        kind: SparkKind,
+        seed: u64,
+    ) {
+        let anchor_pos = self.spark_anchor_pos(anchor);
+        let anchor_size = self.spark_anchor_size(anchor);
+        let (strike_pos, normal) = rect_rim_port(anchor_pos, anchor_size, spark_target);
+        let base_ang = normal.y.atan2(normal.x);
+
+        let accent = match kind {
+            SparkKind::VerifyPass => DOT_OK.lerp(Color::hex(0xFDE047), 0.65),
+            SparkKind::VerifyFail => DOT_BAD.lerp(Color::hex(0xFB923C), 0.45),
+            SparkKind::Tool => Color::hex(0xFDE047),
+        };
+
+        self.flint_flashes.push(FlintStrikeFlash {
+            pos: strike_pos,
+            age: 0.0,
+            duration: 0.24,
+            color: accent,
+        });
+        if self.flint_flashes.len() > 16 {
+            let excess = self.flint_flashes.len() - 16;
+            self.flint_flashes.drain(..excess);
+        }
+
+        // Emit 22 incandescent flint-and-steel spark streaks fanning along the strike normal
+        const COUNT: usize = 22;
+        let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+        let mut next_unit = || -> f32 {
+            h ^= h >> 12;
+            h ^= h << 25;
+            h ^= h >> 27;
+            let v = h.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+            (v as f32) / 16_777_216.0
+        };
+
+        for i in 0..COUNT {
+            let fan_frac = (i as f32 / (COUNT - 1) as f32) - 0.5;
+            let jitter = (next_unit() - 0.5) * 0.28;
+            let ang = base_ang + fan_frac * 1.95 + jitter;
+            let speed = 155.0 + next_unit() * 245.0;
+            let vel = vec2(ang.cos(), ang.sin()) * speed;
+            let lifetime = 0.50 + next_unit() * 0.55;
+            let size = 1.7 + next_unit() * 1.7;
+            let start = strike_pos + normal * (1.5 + next_unit() * 4.0);
+            self.flint_particles.push(FlintParticle {
+                pos: start,
+                prev_pos: start - vel * 0.016,
+                vel,
+                age: 0.0,
+                lifetime,
+                size,
+                accent,
+                split_done: false,
+            });
+        }
+        if self.flint_particles.len() > 220 {
+            let excess = self.flint_particles.len() - 220;
+            self.flint_particles.drain(..excess);
+        }
+    }
+
     fn spawn_or_refresh_spark(
         &mut self,
         anchor: SparkAnchor,
@@ -1098,11 +1354,11 @@ impl SwarmGraph {
         detail: String,
         ts_ms: i64,
     ) {
-        let clean_label = truncate_chars(label.trim(), 16);
+        let clean_label = truncate_chars(label.trim(), 15);
         if clean_label.is_empty() {
             return;
         }
-        // Deduplicate by (anchor, label) so repeated heartbeats refresh cleanly instead of spamming.
+        // Deduplicate by (anchor, label, kind) so repeated heartbeats refresh cleanly AND re-strike flint!
         let existing_id = self
             .sparks
             .values()
@@ -1115,13 +1371,17 @@ impl SwarmGraph {
             sp.ts_ms = ts_ms;
             sp.cooldown_elapsed = 0.0;
             sp.fade_t = 1.0;
+            let tpos = sp.target_pos;
+            let ord = sp.order_idx ^ (ts_ms as u64);
+            self.emit_flint_burst(&anchor, tpos, kind, ord);
             return;
         }
 
         let order = self.alloc_order();
         let id = format!("spark-{order}");
         let anchor_pos = self.spark_anchor_pos(&anchor);
-        let init_pos = anchor_pos + vec2(0.0, -76.0);
+        let init_pos = anchor_pos + vec2(0.0, -(self.spark_anchor_size(&anchor).y * 0.5 + 34.0));
+        self.emit_flint_burst(&anchor, init_pos, kind, order ^ (ts_ms as u64));
         self.sparks.insert(
             id.clone(),
             ToolSpark {
@@ -1157,7 +1417,7 @@ impl SwarmGraph {
 
     fn spark_anchor_pos(&self, anchor: &SparkAnchor) -> Vec2 {
         match anchor {
-            SparkAnchor::Core => Vec2::ZERO,
+            SparkAnchor::Core(core_key) => self.core_pos_for_key(core_key),
             SparkAnchor::Pod(ep_id) => self.pods.get(ep_id).map(|p| p.pos).unwrap_or(Vec2::ZERO),
             SparkAnchor::Petal(req_id) => {
                 self.petals.get(req_id).map(|p| p.pos).unwrap_or(Vec2::ZERO)
@@ -1167,7 +1427,7 @@ impl SwarmGraph {
 
     fn spark_anchor_size(&self, anchor: &SparkAnchor) -> Vec2 {
         match anchor {
-            SparkAnchor::Core => CORE_SIZE,
+            SparkAnchor::Core(_) => CORE_SIZE,
             SparkAnchor::Pod(_) => POD_SIZE,
             SparkAnchor::Petal(_) => PETAL_SIZE,
         }
@@ -1175,6 +1435,7 @@ impl SwarmGraph {
 
     fn maybe_spawn_pulse_spark(
         &mut self,
+        core_key: &str,
         ts_ms: i64,
         active_task: Option<&str>,
         detail: Option<&str>,
@@ -1193,7 +1454,7 @@ impl SwarmGraph {
         };
         let lower = combined.to_ascii_lowercase();
 
-        // 1. Verify PASS / FAIL detection (anchors to matching active Pod, or Core fallback)
+        // 1. Verify PASS / FAIL detection (anchors to matching active Pod, or owning Core fallback)
         let is_verify_pass = lower.contains("verify pass")
             || lower.contains("test pass")
             || lower.contains("passed")
@@ -1220,57 +1481,76 @@ impl SwarmGraph {
                 })
                 .or_else(|| {
                     self.ordered_pods().into_iter().rev().find(|p| {
-                        self.runs
-                            .get(&p.primary_run_id)
-                            .is_some_and(|r| !r.phase.is_terminal())
+                        self.runs.get(&p.primary_run_id).is_some_and(|r| {
+                            !r.phase.is_terminal()
+                                && Self::normalize_orch_key(&r.orchestrator) == core_key
+                        })
                     })
                 })
                 .map(|p| SparkAnchor::Pod(p.id.clone()))
-                .unwrap_or(SparkAnchor::Core);
+                .unwrap_or_else(|| SparkAnchor::Core(core_key.to_string()));
             let sym = if is_verify_pass { "✓" } else { "✗" };
             let short = if !task_str.is_empty() {
                 truncate_chars(task_str, 13)
             } else {
                 truncate_chars(det_str, 13)
             };
-            self.spawn_or_refresh_spark(
-                anchor,
-                kind,
-                format!("{sym} {short}"),
-                combined,
-                ts_ms,
-            );
+            self.spawn_or_refresh_spark(anchor, kind, format!("{sym} {short}"), combined, ts_ms);
             return;
         }
 
-        // 2. Core Tool-Call detection
+        // 2. Core Tool-Call / Command detection (strictly tethered to the owning Core!)
         let tool_badge: Option<&str> = if lower.contains("edit_file") {
             Some("✎ edit_file")
         } else if lower.contains("write_file") {
             Some("✎ write_file")
         } else if lower.contains("run_command") {
             Some("⌘ run_command")
+        } else if lower.contains("read_file") {
+            Some("⌕ read_file")
+        } else if lower.contains("grep") || lower.contains("ripgrep") {
+            Some("⌕ grep")
         } else if lower.contains("ghidra") {
             Some("⚙ ghidra")
         } else if lower.contains("search_web") {
             Some("⌕ search_web")
         } else if lower.contains("guarding") {
             Some("⛨ guarding")
-        } else if lower.contains("cargo ") {
+        } else if lower.contains("cargo ") || lower.starts_with("cargo") {
             Some("⌘ cargo")
         } else if lower.contains("pytest") {
             Some("⌘ pytest")
         } else if lower.contains("ruff") {
             Some("⌘ ruff")
+        } else if lower.contains("git ") {
+            Some("⌘ git")
+        } else if lower.contains("bash") || lower.contains("shell") {
+            Some("⌘ bash")
+        } else if lower.contains("delegate") || lower.contains("mcp") {
+            Some("⚙ mcp")
         } else {
             None
         };
 
         if let Some(badge) = tool_badge {
+            // Preserve the concise command title if active_task is a clean short command
+            let label = if !task_str.is_empty()
+                && task_str.len() <= 20
+                && !task_str.eq_ignore_ascii_case("active")
+            {
+                let sym = badge.chars().next().unwrap_or('⌘');
+                if task_str.starts_with(sym) {
+                    truncate_chars(task_str, 16)
+                } else {
+                    format!("{sym} {}", truncate_chars(task_str, 14))
+                }
+            } else {
+                badge.to_string()
+            };
             self.spawn_or_refresh_spark(
-                SparkAnchor::Core,
+                SparkAnchor::Core(core_key.to_string()),
                 SparkKind::Tool,
-                badge.to_string(),
+                label,
                 combined,
                 ts_ms,
             );
@@ -1308,12 +1588,15 @@ impl SwarmGraph {
                     self.orchestrator.session_id = session_id.clone();
                 }
                 self.orchestrator.updated_at_ms = *ts_ms;
+                let pulse_orch_name = if !orchestrator.trim().is_empty() {
+                    orchestrator.trim().to_string()
+                } else {
+                    self.orchestrator.name.clone()
+                };
+                let (_, pulse_ws) = split_orchestrator_id(&pulse_orch_name);
                 let pulse_state = SwarmOrchestratorState {
-                    name: if !orchestrator.trim().is_empty() {
-                        orchestrator.trim().to_string()
-                    } else {
-                        self.orchestrator.name.clone()
-                    },
+                    name: pulse_orch_name.clone(),
+                    workspace: pulse_ws,
                     goal: goal.clone(),
                     status: if !status.trim().is_empty() {
                         status.trim().to_string()
@@ -1323,8 +1606,10 @@ impl SwarmGraph {
                     active_task: active_task.clone(),
                     detail: detail.clone(),
                     session_id: session_id.clone(),
+                    active_sessions: session_id.clone().into_iter().collect(),
                     updated_at_ms: *ts_ms,
                 };
+                let pulse_core_key = Self::normalize_orch_key(&pulse_orch_name);
                 self.upsert_orchestrator(&pulse_state);
                 self.orch_quiet_secs = 0.0;
                 let (_, pulse_col, active) = orchestrator_status_presentation(
@@ -1336,7 +1621,12 @@ impl SwarmGraph {
                 if active {
                     self.core_pulse = Some((0.0, pulse_col));
                 }
-                self.maybe_spawn_pulse_spark(*ts_ms, active_task.as_deref(), detail.as_deref());
+                self.maybe_spawn_pulse_spark(
+                    &pulse_core_key,
+                    *ts_ms,
+                    active_task.as_deref(),
+                    detail.as_deref(),
+                );
             }
             SwarmEvent::Dispatch {
                 ts_ms,
@@ -2015,43 +2305,88 @@ impl SwarmGraph {
         let pod_count = pod_order.len();
 
         if cores.len() <= 1 {
+            let core_pos = cores.first().map(|(_, p, _)| *p).unwrap_or(Vec2::ZERO);
             let ring1_r =
                 RING1_BASE_RADIUS + ((pod_count as f32 - 4.0).max(0.0) * 28.0).min(150.0);
             for (idx, pid) in pod_order.iter().enumerate() {
                 if let Some(pod) = self.pods.get_mut(pid) {
                     let ang = ring1_angle(idx, pod_count);
-                    pod.target_pos = vec2(ang.cos(), ang.sin()) * ring1_r + pod.user_offset;
+                    pod.target_pos =
+                        core_pos + vec2(ang.cos(), ang.sin()) * ring1_r + pod.user_offset;
                 }
             }
         } else {
-            // Multi-Core elastic clustering: fan each orchestrator's pods cleanly outward
-            // around its own branded Core so clusters never cross-tangle wires.
+            // Multi-Core elastic clustering + Shared Endpoint Pods:
+            // - Pods hit simultaneously by 2+ distinct Project Cores sit cleanly between
+            //   those Cores' centroids so dual color-coded wires converge without crossing.
+            // - Single-Core Pods fan cleanly outward around their owning Core.
             let mut by_core: HashMap<String, Vec<String>> = HashMap::new();
+            let mut shared_pods: Vec<(String, Vec<Vec2>)> = Vec::new();
             for pid in &pod_order {
-                let orch_key = self
+                let owners = self
                     .pods
                     .get(pid)
-                    .and_then(|p| self.runs.get(&p.primary_run_id))
-                    .map(|r| Self::normalize_orch_key(&r.orchestrator))
-                    .unwrap_or_else(|| cores[0].0.clone());
-                let matched_key = cores
-                    .iter()
-                    .find(|(k, _, _)| *k == orch_key)
-                    .map(|(k, _, _)| k.clone())
+                    .map(|p| self.pod_owning_cores(p, &cores))
+                    .unwrap_or_default();
+                if owners.len() >= 2 {
+                    let pts: Vec<Vec2> = owners
+                        .iter()
+                        .filter_map(|(ck, _)| {
+                            cores.iter().find(|(k, _, _)| k == ck).map(|(_, pos, _)| *pos)
+                        })
+                        .collect();
+                    if pts.len() >= 2 {
+                        shared_pods.push((pid.clone(), pts));
+                        continue;
+                    }
+                }
+                let matched_key = owners
+                    .first()
+                    .map(|(ck, _)| ck.clone())
                     .unwrap_or_else(|| cores[0].0.clone());
                 by_core.entry(matched_key).or_default().push(pid.clone());
             }
+
+            // Place shared pods midway between their owning Cores, staggered vertically
+            for (sidx, (pid, pts)) in shared_pods.into_iter().enumerate() {
+                let mut sum = Vec2::ZERO;
+                for pt in &pts {
+                    sum += *pt;
+                }
+                let centroid = sum / (pts.len() as f32);
+                let axis = (pts[1] - pts[0]).normalized();
+                let perp = if axis.length() > 0.1 {
+                    vec2(-axis.y, axis.x)
+                } else {
+                    vec2(0.0, -1.0)
+                };
+                let sign = if sidx.is_multiple_of(2) { -1.0 } else { 1.0 };
+                let band = (sidx / 2) as f32;
+                let dist = 192.0 + band * 168.0;
+                if let Some(pod) = self.pods.get_mut(&pid) {
+                    pod.target_pos = centroid + perp * (sign * dist) + pod.user_offset;
+                }
+            }
+
+            // Compute cluster centroid so single-Core pods fan outward away from sibling Cores
+            let mut cluster_center = Vec2::ZERO;
+            for (_, cp, _) in &cores {
+                cluster_center += *cp;
+            }
+            cluster_center = cluster_center / (cores.len() as f32);
+
             for (core_key, core_pos, _) in &cores {
                 let Some(group) = by_core.get(core_key) else {
                     continue;
                 };
                 let k = group.len();
-                let base_ang = if core_pos.length() > 1.0 {
-                    core_pos.y.atan2(core_pos.x)
+                let out_vec = *core_pos - cluster_center;
+                let base_ang = if out_vec.length() > 1.0 {
+                    out_vec.y.atan2(out_vec.x)
                 } else {
                     0.0
                 };
-                let r = RING1_BASE_RADIUS + 46.0 + ((k as f32 - 3.0).max(0.0) * 26.0).min(120.0);
+                let r = RING1_BASE_RADIUS + 36.0 + ((k as f32 - 3.0).max(0.0) * 26.0).min(120.0);
                 let spread = if k <= 2 { 0.92 } else { 0.72 };
                 for (i, pid) in group.iter().enumerate() {
                     let offset_idx = i as f32 - (k.saturating_sub(1) as f32) * 0.5;
@@ -2131,22 +2466,24 @@ impl SwarmGraph {
             }
         }
 
-        // Context-anchored Tool & Verify Sparks placed cleanly outside their anchor
+        // Context-anchored Tool & Verify Sparks placed cleanly outside their exact owning Core/Pod/Petal
         let spark_order: Vec<(String, SparkAnchor)> = self
             .ordered_sparks()
             .into_iter()
             .map(|s| (s.id.clone(), s.anchor.clone()))
             .collect();
-        let mut core_spark_idx = 0usize;
+        let mut core_spark_counts: HashMap<String, usize> = HashMap::new();
         let mut pod_spark_counts: HashMap<String, usize> = HashMap::new();
         for (sid, anchor) in spark_order {
             let desired = match &anchor {
-                SparkAnchor::Core => {
-                    // Place core sparks cleanly above/below Core in open vertical gaps
-                    let side = if core_spark_idx.is_multiple_of(2) { -1.0 } else { 1.0 };
-                    let shift_x = ((core_spark_idx / 2) as f32) * 116.0;
-                    core_spark_idx += 1;
-                    vec2(shift_x, side * (CORE_SIZE.y * 0.5 + 32.0))
+                SparkAnchor::Core(core_key) => {
+                    let core_pos = self.core_pos_for_key(core_key);
+                    let cnt = core_spark_counts.entry(core_key.clone()).or_insert(0);
+                    let slot = *cnt;
+                    *cnt += 1;
+                    let side = if slot.is_multiple_of(2) { -1.0 } else { 1.0 };
+                    let shift_x = ((slot / 2) as f32) * 116.0;
+                    core_pos + vec2(shift_x, side * (CORE_SIZE.y * 0.5 + 34.0))
                 }
                 SparkAnchor::Pod(ep_id) => {
                     let c = self.pods.get(ep_id).map(|p| p.target_pos).unwrap_or(Vec2::ZERO);
@@ -2493,10 +2830,10 @@ impl SwarmGraph {
             return Some((from_center, from_size, petal.pos, PETAL_SIZE, true));
         }
         for pod in self.pods.values() {
-            if pod.primary_run_id == req_id {
+            if pod.primary_run_id == req_id || pod.run_ids.iter().any(|r| r == req_id) {
                 let orch_name = self
                     .runs
-                    .get(&pod.primary_run_id)
+                    .get(req_id)
                     .map(|r| r.orchestrator.as_str())
                     .unwrap_or("");
                 let core_pos = self.core_pos_for_orchestrator(orch_name);
@@ -2531,12 +2868,65 @@ impl SwarmGraph {
         let spawn_step = dt * 4.4;
         let flash_decay = dt * 1.45;
 
-        // 0. Advance real-event Core dispatch/heartbeat shockwave ring
+        // 0. Advance real-event Core dispatch/heartbeat shockwave ring + ballistic flint-and-steel sparks
         if let Some((ref mut t, _)) = self.core_pulse {
             *t += dt / 0.68;
             if *t >= 1.0 {
                 self.core_pulse = None;
             } else {
+                needs_fast_repaint = true;
+            }
+        }
+
+        if !self.flint_flashes.is_empty() {
+            for fl in &mut self.flint_flashes {
+                fl.age += dt;
+            }
+            self.flint_flashes.retain(|fl| fl.age < fl.duration);
+            if !self.flint_flashes.is_empty() {
+                needs_fast_repaint = true;
+            }
+        }
+        if !self.flint_particles.is_empty() {
+            let drag = (-dt * 1.95).exp();
+            let mut crackles: Vec<FlintParticle> = Vec::new();
+            for fp in &mut self.flint_particles {
+                fp.prev_pos = fp.pos;
+                fp.age += dt;
+                fp.vel.y += 285.0 * dt;
+                fp.vel = fp.vel * drag;
+                fp.pos += fp.vel * dt;
+
+                // Secondary ferrocerium crackle split on energetic sparks
+                if !fp.split_done
+                    && fp.lifetime > 0.68
+                    && fp.age > fp.lifetime * 0.44
+                    && crackles.len() < 8
+                {
+                    fp.split_done = true;
+                    let base_ang = fp.vel.y.atan2(fp.vel.x);
+                    let spd = fp.vel.length().max(40.0) * 0.72;
+                    for sign in [-1.0_f32, 1.0_f32] {
+                        let a = base_ang + sign * 0.58;
+                        let v = vec2(a.cos(), a.sin()) * spd;
+                        crackles.push(FlintParticle {
+                            pos: fp.pos,
+                            prev_pos: fp.pos - v * 0.012,
+                            vel: v,
+                            age: 0.0,
+                            lifetime: 0.26,
+                            size: (fp.size * 0.68).max(1.1),
+                            accent: fp.accent,
+                            split_done: true,
+                        });
+                    }
+                }
+            }
+            self.flint_particles.retain(|fp| fp.age < fp.lifetime);
+            if !crackles.is_empty() && self.flint_particles.len() < 240 {
+                self.flint_particles.extend(crackles);
+            }
+            if !self.flint_particles.is_empty() {
                 needs_fast_repaint = true;
             }
         }
@@ -2759,15 +3149,22 @@ impl SwarmGraph {
         }
 
         // Tool & Verify Sparks 10s auto-fade (paused while hovered or selected)
+        let active_core_keys: HashSet<String> = self
+            .active_cores()
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect();
         let mut expired_sparks: Vec<String> = Vec::new();
         let spark_ids: Vec<String> = self.sparks.keys().cloned().collect();
         for sid in spark_ids {
             let pinned = matches!(hovered, HitTarget::Spark(id) if id == &sid)
                 || matches!(selection.as_ref(), Some(SwarmSelection::Spark(id)) if id == &sid);
             if let Some(sp) = self.sparks.get_mut(&sid) {
-                // Drop orphaned pod/petal sparks if their anchor disappeared
+                // Drop orphaned pod/petal/core sparks if their anchor disappeared
                 let anchor_alive = match &sp.anchor {
-                    SparkAnchor::Core => true,
+                    SparkAnchor::Core(ck) => {
+                        active_core_keys.len() <= 1 || active_core_keys.contains(ck)
+                    }
                     SparkAnchor::Pod(ep) => self.pods.contains_key(ep),
                     SparkAnchor::Petal(rid) => self.petals.contains_key(rid),
                 };
@@ -2801,6 +3198,50 @@ impl SwarmGraph {
             self.sparks.remove(&sid);
             if matches!(selection.as_ref(), Some(SwarmSelection::Spark(id)) if id == &sid) {
                 *selection = None;
+            }
+        }
+
+        // 3B. Graceful retraction for idle secondary Project Cores after Flow CD cooldown
+        if let Some(max_s) = cooldown_limit
+            && self.orchestrators.len() > 1
+        {
+            let most_recent_key = self
+                .orchestrators
+                .iter()
+                .max_by_key(|(_, st)| st.updated_at_ms)
+                .map(|(k, _)| k.clone());
+            let mut retract_cores: Vec<String> = Vec::new();
+            let orch_keys: Vec<String> = self.orchestrators.keys().cloned().collect();
+            for ck in orch_keys {
+                let has_live_run = self.runs.values().any(|r| {
+                    !r.phase.is_terminal() && Self::normalize_orch_key(&r.orchestrator) == ck
+                });
+                let has_live_pod = self.pods.values().any(|pod| {
+                    pod.run_ids.iter().any(|rid| {
+                        self.runs
+                            .get(rid)
+                            .is_some_and(|r| Self::normalize_orch_key(&r.orchestrator) == ck)
+                    })
+                });
+                let pinned = matches!(hovered, HitTarget::Core(k) if k == &ck)
+                    || matches!(selection.as_ref(), Some(SwarmSelection::Core(k)) if k == &ck)
+                    || most_recent_key.as_deref() == Some(ck.as_str());
+                if has_live_run || has_live_pod || pinned {
+                    self.core_cooldowns.insert(ck, 0.0);
+                } else {
+                    let entry = self.core_cooldowns.entry(ck.clone()).or_insert(0.0);
+                    *entry += dt;
+                    if *entry >= max_s.max(6.0) {
+                        retract_cores.push(ck);
+                    }
+                }
+            }
+            for ck in retract_cores {
+                if self.orchestrators.len() > 1 {
+                    self.orchestrators.remove(&ck);
+                    self.core_cooldowns.remove(&ck);
+                    self.core_user_offsets.remove(&ck);
+                }
             }
         }
 
@@ -2957,13 +3398,15 @@ impl SwarmGraph {
         selection: &Option<SwarmSelection>,
         hovered: &HitTarget,
         hovered_dock_node: Option<&str>,
+        focused_core: Option<&str>,
     ) -> Vec<ComputedWireGeom> {
         let mut out = Vec::new();
         let zoom = camera.zoom;
+        let cores = self.active_cores();
 
         // Collect all node & spark screen rects so mid-wire pills never overlap ANY entity.
         let mut obstacles: Vec<Rect> = Vec::new();
-        for &(_, core_pos, _) in &self.active_cores() {
+        for &(_, core_pos, _) in &cores {
             obstacles.push(
                 camera
                     .world_rect_to_screen(core_pos, CORE_SIZE, viewport_center)
@@ -3027,69 +3470,105 @@ impl SwarmGraph {
             Rect::default()
         };
 
-        // Ring 1 wires: Owning Orchestrator Core -> Endpoint Pods
+        // Ring 1 wires: Owning Orchestrator Core(s) -> Endpoint Pods
+        // Shared Endpoint Pods hit by 2+ Project Cores get dual color-coded wires!
         for (idx, pod) in self.ordered_pods().into_iter().enumerate() {
-            let sway = if idx % 2 == 0 { 1.0 } else { -1.0 };
-            let run = self.runs.get(&pod.primary_run_id);
-            let core_pos = run
-                .map(|r| self.core_pos_for_orchestrator(&r.orchestrator))
-                .unwrap_or(Vec2::ZERO);
-            let (p0w, p1w, p2w, p3w) =
-                compute_wire_bezier_world(core_pos, CORE_SIZE, pod.pos, POD_SIZE, false, sway);
-            let p0 = camera.world_to_screen(p0w, viewport_center);
-            let p1 = camera.world_to_screen(p1w, viewport_center);
-            let p2 = camera.world_to_screen(p2w, viewport_center);
-            let p3 = camera.world_to_screen(p3w, viewport_center);
+            let owners = self.pod_owning_cores(pod, &cores);
+            let is_shared = owners.len() >= 2;
             let (active_threads, combined_tps, active_phase) = self.pod_endpoint_stats(pod);
             let visible_threads = self.pod_visible_thread_count(pod);
-            let phase = if active_threads > 0 {
-                active_phase
-            } else {
-                run.map(|r| r.phase).unwrap_or(SwarmPhase::Done)
-            };
-            let label = if visible_threads >= 2 && combined_tps > 0.0 {
-                format!("{visible_threads}× · {}", format_compact_tps(combined_tps))
-            } else if visible_threads >= 2 {
-                format!("{visible_threads} threads")
-            } else {
-                format_wire_pill_label(run)
-            };
-            let pill_w = ((label.chars().count() as f32 * 6.4) + 26.0).clamp(62.0, 152.0)
-                * zoom.clamp(0.75, 1.15);
-            let pill_h = 21.0 * zoom.clamp(0.78, 1.12);
-            let pill_rect =
-                find_clear_pill(p0, p1, p2, p3, vec2(pill_w, pill_h), &obstacles, &placed_pills);
-            if pill_rect.is_positive() {
-                placed_pills.push(pill_rect);
-            }
-            let travel_t = self
-                .wire_anims
-                .get(&pod.primary_run_id)
-                .map(|w| w.travel_t)
-                .unwrap_or(1.0);
-            let alpha = ((travel_t * 4.0).clamp(0.25, 1.0).max(ease_out_cubic(pod.spawn_t))
-                * pod.fade_t)
-                .clamp(0.0, 1.0);
             let dock_linked = hovered_dock_node
                 .is_some_and(|k| k == pod.node.trim().to_ascii_lowercase());
-            out.push(ComputedWireGeom {
-                request_id: pod.primary_run_id.clone(),
-                is_ring2: false,
-                thread_count: visible_threads,
-                node_color: pod.color,
-                p0_screen: p0,
-                p1_screen: p1,
-                p2_screen: p2,
-                p3_screen: p3,
-                pill_rect,
-                pill_label: label,
-                alpha,
-                phase,
-                is_selected: matches!(selection.as_ref(), Some(SwarmSelection::Wire(id)) if id == &pod.primary_run_id),
-                is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &pod.primary_run_id)
-                    || matches!(hovered, HitTarget::Pod(id) if id == &pod.id)
-                    || dock_linked,
-            });
+
+            for (oidx, (owner_core_key, rep_req_id)) in owners.into_iter().enumerate() {
+                let sway = if (idx + oidx) % 2 == 0 { 1.0 } else { -1.0 };
+                let core_pos = self.core_pos_for_key(&owner_core_key);
+                let run = self
+                    .runs
+                    .get(&rep_req_id)
+                    .or_else(|| self.runs.get(&pod.primary_run_id));
+                let (p0w, p1w, p2w, p3w) =
+                    compute_wire_bezier_world(core_pos, CORE_SIZE, pod.pos, POD_SIZE, false, sway);
+                let p0 = camera.world_to_screen(p0w, viewport_center);
+                let p1 = camera.world_to_screen(p1w, viewport_center);
+                let p2 = camera.world_to_screen(p2w, viewport_center);
+                let p3 = camera.world_to_screen(p3w, viewport_center);
+
+                let phase = if is_shared {
+                    run.map(|r| r.phase).unwrap_or(active_phase)
+                } else if active_threads > 0 {
+                    active_phase
+                } else {
+                    run.map(|r| r.phase).unwrap_or(SwarmPhase::Done)
+                };
+                let label = if is_shared {
+                    let ws_tag = run
+                        .and_then(|r| split_orchestrator_id(&r.orchestrator).1)
+                        .map(|w| truncate_chars(&w, 10));
+                    let spd = run
+                        .map(SwarmRun::effective_tps)
+                        .filter(|&v| v > 0.0)
+                        .map(format_compact_tps);
+                    match (ws_tag, spd) {
+                        (Some(w), Some(s)) => format!("{w} · {s}"),
+                        (Some(w), None) => w,
+                        (None, _) => format_wire_pill_label(run),
+                    }
+                } else if visible_threads >= 2 && combined_tps > 0.0 {
+                    format!("{visible_threads}× · {}", format_compact_tps(combined_tps))
+                } else if visible_threads >= 2 {
+                    format!("{visible_threads} threads")
+                } else {
+                    format_wire_pill_label(run)
+                };
+                let pill_w = ((label.chars().count() as f32 * 6.4) + 26.0).clamp(62.0, 162.0)
+                    * zoom.clamp(0.75, 1.15);
+                let pill_h = 21.0 * zoom.clamp(0.78, 1.12);
+                let pill_rect =
+                    find_clear_pill(p0, p1, p2, p3, vec2(pill_w, pill_h), &obstacles, &placed_pills);
+                if pill_rect.is_positive() {
+                    placed_pills.push(pill_rect);
+                }
+                let travel_t = self
+                    .wire_anims
+                    .get(&rep_req_id)
+                    .or_else(|| self.wire_anims.get(&pod.primary_run_id))
+                    .map(|w| w.travel_t)
+                    .unwrap_or(1.0);
+                let focus_dim = focused_core
+                    .map(|fk| if fk == owner_core_key { 1.0 } else { 0.16 })
+                    .unwrap_or(1.0);
+                let alpha = ((travel_t * 4.0).clamp(0.25, 1.0).max(ease_out_cubic(pod.spawn_t))
+                    * pod.fade_t
+                    * focus_dim)
+                    .clamp(0.0, 1.0);
+                let wire_color = if is_shared {
+                    self.core_rim_color(&owner_core_key, &cores)
+                        .lerp(pod.color, 0.25)
+                } else {
+                    pod.color
+                };
+                out.push(ComputedWireGeom {
+                    wire_key: format!("r1::{owner_core_key}::{rep_req_id}"),
+                    request_id: rep_req_id.clone(),
+                    owner_core_key,
+                    is_ring2: false,
+                    thread_count: if is_shared { 1 } else { visible_threads },
+                    node_color: wire_color,
+                    p0_screen: p0,
+                    p1_screen: p1,
+                    p2_screen: p2,
+                    p3_screen: p3,
+                    pill_rect,
+                    pill_label: label,
+                    alpha,
+                    phase,
+                    is_selected: matches!(selection.as_ref(), Some(SwarmSelection::Wire(id)) if id == &rep_req_id),
+                    is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &rep_req_id)
+                        || matches!(hovered, HitTarget::Pod(id) if id == &pod.id)
+                        || dock_linked,
+                });
+            }
         }
 
         // Ring 2 wires: Parent Pod/Petal -> Subagent Petals
@@ -3112,6 +3591,9 @@ impl SwarmGraph {
             let p2 = camera.world_to_screen(p2w, viewport_center);
             let p3 = camera.world_to_screen(p3w, viewport_center);
             let run = self.runs.get(&petal.request_id);
+            let owner_core_key = run
+                .map(|r| Self::normalize_orch_key(&r.orchestrator))
+                .unwrap_or_default();
             let phase = run.map(|r| r.phase).unwrap_or(SwarmPhase::Done);
             let label = format_wire_pill_label(run);
             let pill_w = ((label.chars().count() as f32 * 6.0) + 22.0).clamp(54.0, 126.0)
@@ -3127,8 +3609,12 @@ impl SwarmGraph {
                 .get(&petal.request_id)
                 .map(|w| w.travel_t)
                 .unwrap_or(1.0);
+            let focus_dim = focused_core
+                .map(|fk| if fk == owner_core_key { 1.0 } else { 0.16 })
+                .unwrap_or(1.0);
             let alpha = ((travel_t * 4.0).clamp(0.25, 1.0).max(ease_out_cubic(petal.spawn_t))
-                * petal.fade_t)
+                * petal.fade_t
+                * focus_dim)
                 .clamp(0.0, 1.0);
             let node_color = self
                 .pods
@@ -3137,7 +3623,9 @@ impl SwarmGraph {
                 .or_else(|| run.map(|r| self.lookup_node_color(&r.node, &r.model, r.backend)))
                 .unwrap_or(SEMANTIC_PURPLE);
             out.push(ComputedWireGeom {
+                wire_key: format!("r2::{}", petal.request_id),
                 request_id: petal.request_id.clone(),
+                owner_core_key,
                 is_ring2: true,
                 thread_count: 1,
                 node_color,
@@ -3207,11 +3695,11 @@ impl SwarmGraph {
                 return HitTarget::Pod(pod.id.clone());
             }
         }
-        // 5. Center Core(s)
-        for &(_, core_pos, _) in &self.active_cores() {
+        // 5. Center Core(s) — reverse iteration so topmost Core wins hit-test
+        for (core_key, core_pos, _) in self.active_cores().into_iter().rev() {
             let core_rect = camera.world_rect_to_screen(core_pos, CORE_SIZE, viewport_center);
             if core_rect.contains(pointer_screen) {
-                return HitTarget::Core;
+                return HitTarget::Core(core_key);
             }
         }
         // 6. Cubic Bezier wire curves
@@ -3258,6 +3746,7 @@ pub struct SwarmCanvasState {
     camera: SwarmCamera,
     selection: Option<SwarmSelection>,
     last_drawn_selection: Option<SwarmSelection>,
+    focused_core_key: Option<String>,
     hovered: HitTarget,
     hovered_dock_node: Option<String>,
     drag: Option<DragSession>,
@@ -3286,6 +3775,7 @@ impl Default for SwarmCanvasState {
             camera: SwarmCamera::default(),
             selection: None,
             last_drawn_selection: None,
+            focused_core_key: None,
             hovered: HitTarget::Background,
             hovered_dock_node: None,
             drag: None,
@@ -3679,13 +4169,17 @@ impl SwarmCanvasState {
             None,
         );
 
-        // Clean demo sparks: Core edit spark + Local Pod verify PASS spark
+        // Clean demo sparks: Core edit spark (tethered to Antigravity Core) + Local Pod verify PASS spark
+        // Plus real flint-and-steel ballistic spark burst stepped ~0.12s forward for instant visual strike!
         self.live_graph.sparks.clear();
+        self.live_graph.flint_particles.clear();
+        self.live_graph.flint_flashes.clear();
+        let agy_key = SwarmGraph::normalize_orch_key("Antigravity");
         self.live_graph.spawn_or_refresh_spark(
-            SparkAnchor::Core,
+            SparkAnchor::Core(agy_key),
             SparkKind::Tool,
             "✎ swarm.rs".to_string(),
-            "edit_file: crates/murmur-gui/src/tabs/swarm.rs — brand emblems, Replay scrubber & sparks".to_string(),
+            "edit_file: crates/murmur-gui/src/tabs/swarm.rs — full-color logos, flint sparks & draggable Cores".to_string(),
             base_ts + 250,
         );
         let local_ep = endpoint_key("local", "Coder-32B-Instruct");
@@ -3817,9 +4311,16 @@ impl SwarmCanvasState {
         self.pending_fit_all = true;
     }
 
-    /// Selects the Center Orchestrator Core (opens the Core Inspector).
+    /// Selects the primary Orchestrator Core (opens the Core Inspector).
     pub fn select_core(&mut self) {
-        self.selection = Some(SwarmSelection::Core);
+        let key = self
+            .active_graph()
+            .active_cores()
+            .into_iter()
+            .next()
+            .map(|(k, _, _)| k)
+            .unwrap_or_else(|| SwarmGraph::normalize_orch_key(&self.active_graph().orchestrator.name));
+        self.selection = Some(SwarmSelection::Core(key));
         self.last_drawn_selection = self.selection.clone();
         self.camera.inspector_open_t = 1.0;
     }
@@ -3845,6 +4346,7 @@ impl SwarmCanvasState {
     fn clear_active_topology(&mut self) {
         self.active_graph_mut().clear();
         self.selection = None;
+        self.focused_core_key = None;
         self.hovered = HitTarget::Background;
         self.drag = None;
         if self.mode == SwarmMode::Live {
@@ -3953,6 +4455,7 @@ impl SwarmCanvasState {
             detail: None,
             session_id: Some("sqlite-replay".to_string()),
             updated_at_ms: self.replay.schedule.wall_ms_at(clamped).unwrap_or(0),
+            ..Default::default()
         };
 
         // Process recent & active events in strict chronological order (Complete before Dispatch
@@ -4591,7 +5094,7 @@ impl SwarmCanvasState {
             d.moved
                 && matches!(
                     d.target,
-                    HitTarget::Background | HitTarget::Core | HitTarget::Wire(_) | HitTarget::Spark(_)
+                    HitTarget::Background | HitTarget::Wire(_) | HitTarget::Spark(_)
                 )
         });
         if !is_panning && self.camera.pan_vel.length() > 1.5 {
@@ -4640,6 +5143,7 @@ impl SwarmCanvasState {
 
     fn auto_arrange(&mut self) {
         let g = self.active_graph_mut();
+        g.core_user_offsets.clear();
         for pod in g.pods.values_mut() {
             pod.user_offset = Vec2::ZERO;
         }
@@ -4650,23 +5154,37 @@ impl SwarmCanvasState {
         g.resolve_layout_overlaps(true, None);
     }
 
-    /// Seeds a 2-Core Elastic Multi-Core + Chained Sub-Orchestrator demo
-    /// (`Antigravity` -> `local` & `nous`; `Claude Code` -> `kimi` -> chained `gemini` subagent).
+    /// Seeds a 2-Project Same-Harness Multi-Core + Shared Endpoint Pod + Chained Sub-Orchestrator demo:
+    /// - Core 1: `Antigravity · Local-AI-Dash` (`2 chats` badge) -> shared `[LOCAL] Qwen3-Coder-32B` & `[NOUS] Hermes-4-70B`
+    /// - Core 2: `Antigravity · FuzzerLLM` -> shared `[LOCAL] Qwen3-Coder-32B` (dual color-coded wires!), `[COLAB] Ornith-1.5-122B`, & `[KIMI] kimi-k2.5` -> chained `[GEMINI] gemini-2.5-pro`
+    /// - Both Cores strike fresh flint-and-steel command sparks tethered to their exact owning Core rims!
     pub fn seed_multicore_demo(&mut self) {
         self.mode = SwarmMode::Live;
         self.clear_active_topology();
         let ts = chrono::Utc::now().timestamp_millis();
 
-        // Core 1: Antigravity
+        // Core 1: Antigravity · Local-AI-Dash (2 concurrent chat tabs merged into 1 Project Core!)
         self.live_graph.ingest_event(
             &SwarmEvent::OrchestratorPulse {
                 ts_ms: ts,
-                orchestrator: "Antigravity".to_string(),
-                goal: Some("Parallel codegen across local GPU & Nous Hermes".to_string()),
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                goal: Some("Multi-project Swarm UI, full-color logos & flint sparks".to_string()),
                 status: "active".to_string(),
-                active_task: Some("Swarming local + Nous".to_string()),
-                detail: None,
-                session_id: Some("mc-agy".to_string()),
+                active_task: Some("edit_file swarm.rs".to_string()),
+                detail: Some("Upgrading multi-project Cores and flint-and-steel command sparks".to_string()),
+                session_id: Some("agy-dash-chat-1".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: ts + 5,
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                goal: Some("Multi-project Swarm UI, full-color logos & flint sparks".to_string()),
+                status: "active".to_string(),
+                active_task: Some("edit_file swarm.rs".to_string()),
+                detail: Some("Second chat tab verifying headless screenshots".to_string()),
+                session_id: Some("agy-dash-chat-2".to_string()),
             },
             None,
         );
@@ -4676,14 +5194,14 @@ impl SwarmCanvasState {
                 request_id: "mc-agy-local".to_string(),
                 correlation_id: Some("mc-agy-local".to_string()),
                 parent_request_id: None,
-                orchestrator: "Antigravity".to_string(),
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
                 agent_name: Some("rust-worker".to_string()),
                 node: "local".to_string(),
                 backend: BackendKind::LlamaServer,
                 model: "Qwen3-Coder-32B".to_string(),
                 asked_model: "local/Qwen3-Coder-32B".to_string(),
                 task_type: Some("code".to_string()),
-                route_reason: Some("Warm local llama.cpp slot".to_string()),
+                route_reason: Some("Warm local llama.cpp slot shared across projects".to_string()),
                 attempt: Some(1),
                 prompt_preview: "Implement zero-copy SSE stream parser for OpenAI & Anthropic chunks.".to_string(),
                 system_preview: None,
@@ -4712,7 +5230,7 @@ impl SwarmCanvasState {
                 request_id: "mc-agy-nous".to_string(),
                 correlation_id: Some("mc-agy-nous".to_string()),
                 parent_request_id: None,
-                orchestrator: "Antigravity".to_string(),
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
                 agent_name: Some("nous-architect".to_string()),
                 node: "nous".to_string(),
                 backend: BackendKind::Remote,
@@ -4743,16 +5261,89 @@ impl SwarmCanvasState {
             None,
         );
 
-        // Core 2: Claude Code -> Kimi (Chained Sub-Orchestrator) -> Gemini child petal
+        // Core 2: Antigravity · FuzzerLLM (hits the SAME local GPU + Colab + Kimi -> Gemini!)
         self.live_graph.ingest_event(
             &SwarmEvent::OrchestratorPulse {
                 ts_ms: ts + 30,
-                orchestrator: "Claude Code".to_string(),
-                goal: Some("Delegated Kimi sub-orchestrator spawning Gemini reviewer".to_string()),
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: Some("Fuzz harness synthesis across shared local GPU, Colab & Kimi".to_string()),
                 status: "active".to_string(),
-                active_task: Some("Chained delegation via Kimi".to_string()),
-                detail: None,
-                session_id: Some("mc-cc".to_string()),
+                active_task: Some("pytest harnesses".to_string()),
+                detail: Some("Running Atheris grammar validation suite".to_string()),
+                session_id: Some("agy-fuzz-chat-1".to_string()),
+            },
+            None,
+        );
+        // Contention on the SAME local GPU pod -> dual color-coded wires converge into ONE shared pod!
+        self.live_graph.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: ts + 35,
+                request_id: "mc-fuzz-local-shared".to_string(),
+                correlation_id: Some("mc-fuzz-local-shared".to_string()),
+                parent_request_id: None,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                agent_name: Some("fuzz-mutator".to_string()),
+                node: "local".to_string(),
+                backend: BackendKind::LlamaServer,
+                model: "Qwen3-Coder-32B".to_string(),
+                asked_model: "local/Qwen3-Coder-32B".to_string(),
+                task_type: Some("fuzz".to_string()),
+                route_reason: Some("Shared local GPU concurrent KV slot".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Mutate AST harness grammar to maximize branch coverage.".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: Some("mc-trace-shared".to_string()),
+                span_id: None,
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: ts + 98,
+                request_id: "mc-fuzz-local-shared".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Qwen3-Coder-32B".to_string(),
+                token_kind: SwarmTokenKind::Output,
+                text: "def mutate_fdp(data): return fdp.ConsumeBytes(64)".to_string(),
+                decode_tps: 94.6,
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &SwarmEvent::Dispatch {
+                ts_ms: ts + 38,
+                request_id: "mc-fuzz-colab".to_string(),
+                correlation_id: Some("mc-fuzz-colab".to_string()),
+                parent_request_id: None,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                agent_name: Some("colab-triage".to_string()),
+                node: "colab".to_string(),
+                backend: BackendKind::Remote,
+                model: "Ornith-1.5-122B".to_string(),
+                asked_model: "colab/Ornith-1.5-122B".to_string(),
+                task_type: Some("triage".to_string()),
+                route_reason: Some("Ephemeral Google Colab Ultra GPU via :8000".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Cluster sanitizer stack traces and rank exploitable root causes.".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: Some("mc-trace-colab".to_string()),
+                span_id: None,
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &SwarmEvent::Token {
+                ts_ms: ts + 104,
+                request_id: "mc-fuzz-colab".to_string(),
+                correlation_id: None,
+                node: "colab".to_string(),
+                model: "Ornith-1.5-122B".to_string(),
+                token_kind: SwarmTokenKind::Output,
+                text: "Cluster #1: heap-buffer-overflow in decode_varint (high)".to_string(),
+                decode_tps: 44.8,
             },
             None,
         );
@@ -4762,14 +5353,14 @@ impl SwarmCanvasState {
                 request_id: "mc-cc-kimi".to_string(),
                 correlation_id: Some("mc-cc-kimi".to_string()),
                 parent_request_id: None,
-                orchestrator: "Claude Code".to_string(),
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
                 agent_name: Some("kimi-lead".to_string()),
                 node: "kimi".to_string(),
                 backend: BackendKind::Remote,
                 model: "kimi-k2.5".to_string(),
                 asked_model: "kimi/kimi-k2.5".to_string(),
                 task_type: Some("orchestrate".to_string()),
-                route_reason: Some("Long-context sub-orchestrator delegated by Claude Code".to_string()),
+                route_reason: Some("Long-context sub-orchestrator delegated by FuzzerLLM".to_string()),
                 attempt: Some(1),
                 prompt_preview: "Synthesize workspace test coverage and dispatch Gemini to verify docs.".to_string(),
                 system_preview: None,
@@ -4798,7 +5389,7 @@ impl SwarmCanvasState {
                 request_id: "mc-kimi-gemini-child".to_string(),
                 correlation_id: Some("mc-kimi-gemini-child".to_string()),
                 parent_request_id: Some("mc-cc-kimi".to_string()),
-                orchestrator: "Claude Code".to_string(),
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
                 agent_name: Some("gemini-check".to_string()),
                 node: "gemini".to_string(),
                 backend: BackendKind::Remote,
@@ -4829,35 +5420,87 @@ impl SwarmCanvasState {
             None,
         );
 
-        self.live_graph.compute_desired_targets();
-        self.live_graph.resolve_layout_overlaps(true, None);
+        self.live_graph.solve_layout_immediate(None);
         for pod in self.live_graph.pods.values_mut() {
-            pod.pos = pod.target_pos;
             pod.spawn_t = 1.0;
+            pod.fade_t = 1.0;
         }
         for petal in self.live_graph.petals.values_mut() {
-            petal.pos = petal.target_pos;
             petal.spawn_t = 1.0;
+            petal.fade_t = 1.0;
         }
+        for sp in self.live_graph.sparks.values_mut() {
+            sp.spawn_t = 1.0;
+            sp.fade_t = 1.0;
+        }
+        for wire in self.live_graph.wire_anims.values_mut() {
+            wire.travel_t = 1.0;
+            wire.impact_triggered = true;
+            wire.prompt_packet = None;
+        }
+        // Re-strike flint bursts from final solved Core positions so spark streaks shoot directly off each Core rim!
+        self.live_graph.flint_particles.clear();
+        self.live_graph.flint_flashes.clear();
+        let spark_bursts: Vec<(SparkAnchor, Vec2, SparkKind, u64)> = self
+            .live_graph
+            .sparks
+            .values()
+            .map(|s| (s.anchor.clone(), s.pos, s.kind, s.order_idx))
+            .collect();
+        for (anchor, tpos, kind, seed) in spark_bursts {
+            self.live_graph.emit_flint_burst(&anchor, tpos, kind, seed);
+        }
+        self.live_graph.seed_initial_particles_for_all_wires();
         self.pending_fit_all = true;
     }
 
     fn fit_all(&mut self, viewport_size: Vec2) {
         let g = self.active_graph();
         let cores = g.active_cores();
-        let first_core = cores.first().map(|(_, p, _)| *p).unwrap_or(Vec2::ZERO);
+        let focused = self.focused_core_key.as_deref();
+        let first_core = focused
+            .and_then(|fk| cores.iter().find(|(k, _, _)| k == fk).map(|(_, p, _)| *p))
+            .or_else(|| cores.first().map(|(_, p, _)| *p))
+            .unwrap_or(Vec2::ZERO);
         let mut bounds = Rect::from_center_size(first_core, CORE_SIZE);
-        for &(_, core_pos, _) in cores.iter().skip(1) {
-            bounds = bounds.union(Rect::from_center_size(core_pos, CORE_SIZE));
+        for (ck, core_pos, _) in &cores {
+            if focused.is_none_or(|fk| fk == ck) {
+                bounds = bounds.union(Rect::from_center_size(*core_pos, CORE_SIZE));
+            }
         }
         for pod in g.pods.values() {
-            bounds = bounds.union(Rect::from_center_size(pod.target_pos, POD_SIZE));
+            let matches_focus = focused.is_none_or(|fk| {
+                g.pod_owning_cores(pod, &cores).iter().any(|(ck, _)| ck == fk)
+            });
+            if matches_focus {
+                bounds = bounds.union(Rect::from_center_size(pod.target_pos, POD_SIZE));
+            }
         }
         for petal in g.petals.values() {
-            bounds = bounds.union(Rect::from_center_size(petal.target_pos, PETAL_SIZE));
+            let matches_focus = focused.is_none_or(|fk| {
+                g.runs
+                    .get(&petal.request_id)
+                    .is_some_and(|r| SwarmGraph::normalize_orch_key(&r.orchestrator) == fk)
+            });
+            if matches_focus {
+                bounds = bounds.union(Rect::from_center_size(petal.target_pos, PETAL_SIZE));
+            }
         }
         for sp in g.sparks.values() {
-            bounds = bounds.union(Rect::from_center_size(sp.target_pos, SPARK_SIZE));
+            let matches_focus = focused.is_none_or(|fk| match &sp.anchor {
+                SparkAnchor::Core(ck) => ck == fk,
+                SparkAnchor::Pod(ep) => g
+                    .pods
+                    .get(ep)
+                    .is_some_and(|p| g.pod_owning_cores(p, &cores).iter().any(|(ck, _)| ck == fk)),
+                SparkAnchor::Petal(rid) => g
+                    .runs
+                    .get(rid)
+                    .is_some_and(|r| SwarmGraph::normalize_orch_key(&r.orchestrator) == fk),
+            });
+            if matches_focus {
+                bounds = bounds.union(Rect::from_center_size(sp.target_pos, SPARK_SIZE));
+            }
         }
         let pad = 96.0;
         let bw = (bounds.width() + pad * 2.0).max(260.0);
@@ -4873,8 +5516,8 @@ impl SwarmCanvasState {
     fn focus_entity(&mut self, target: &SwarmSelection) {
         let g = self.active_graph();
         match target {
-            SwarmSelection::Core => {
-                self.camera.target_pan = Vec2::ZERO;
+            SwarmSelection::Core(core_key) => {
+                self.camera.target_pan = g.core_pos_for_key(core_key);
                 self.camera.target_zoom = 1.18;
             }
             SwarmSelection::Pod(ep_id) => {
@@ -4914,11 +5557,13 @@ impl SwarmCanvasState {
 /// with brand emblems, refracting braided conduits, context-anchored Tool/Verify sparks,
 /// floating top HUD (`Live | Replay`), bottom Quick-Timelapse Scrubber in Replay mode,
 /// and click-everywhere slide-out Liquid Glass Inspectors (`Order::Bar`).
+#[allow(clippy::too_many_arguments)]
 pub fn show_swarm_fullscreen(
     ctx: &mut Context,
     area: Rect,
     glass_mat: Material,
     accent: AccentPreset,
+    brands: &BrandTextureAtlas,
     state: &mut SwarmCanvasState,
     live: &LiveDataState,
 ) -> SwarmAction {
@@ -4988,9 +5633,15 @@ pub fn show_swarm_fullscreen(
     let mut action = SwarmAction::None;
     let no_mods = !ctx.input.modifiers.ctrl && !ctx.input.modifiers.alt && !ctx.input.modifiers.command;
 
-    if ctx.input.take_key(Key::Escape) && state.selection.is_some() {
-        state.selection = None;
-        ctx.request_repaint();
+    if ctx.input.take_key(Key::Escape) {
+        if state.selection.is_some() {
+            state.selection = None;
+            ctx.request_repaint();
+        } else if state.focused_core_key.is_some() {
+            state.focused_core_key = None;
+            state.pending_fit_all = true;
+            ctx.request_repaint();
+        }
     }
     if no_mods && ctx.input.take_key(Key::Char('0')) {
         state.auto_fit = true;
@@ -5061,12 +5712,25 @@ pub fn show_swarm_fullscreen(
         }
     }
 
+    // If focused_core_key no longer exists in active_cores, auto-clear it cleanly
+    if let Some(ref fk) = state.focused_core_key {
+        let still_exists = state
+            .active_graph()
+            .active_cores()
+            .iter()
+            .any(|(k, _, _)| k == fk);
+        if !still_exists {
+            state.focused_core_key = None;
+        }
+    }
+
     let wires = state.active_graph().build_wire_geometries(
         state.camera,
         viewport_center,
         &state.selection,
         &state.hovered,
         state.hovered_dock_node.as_deref(),
+        state.focused_core_key.as_deref(),
     );
     let agg = state.active_graph().aggregate_metrics();
 
@@ -5110,14 +5774,14 @@ pub fn show_swarm_fullscreen(
                         Cursor::Default
                     }
                 }
-                HitTarget::Pod(_) | HitTarget::Petal(_) => {
+                HitTarget::Core(_) | HitTarget::Pod(_) | HitTarget::Petal(_) => {
                     if canvas_resp.held {
                         Cursor::Grab
                     } else {
                         Cursor::Pointer
                     }
                 }
-                HitTarget::Core | HitTarget::Wire(_) | HitTarget::Spark(_) => Cursor::Pointer,
+                HitTarget::Wire(_) | HitTarget::Spark(_) => Cursor::Pointer,
             };
         } else if !canvas_resp.held {
             state.hovered = HitTarget::Background;
@@ -5131,10 +5795,11 @@ pub fn show_swarm_fullscreen(
                 .hit_test(state.camera, ptr, viewport_center, &wires);
             if canvas_resp.double_clicked {
                 match &hit {
-                    HitTarget::Core => {
+                    HitTarget::Core(key) => {
                         state.auto_fit = false;
-                        state.selection = Some(SwarmSelection::Core);
-                        state.focus_entity(&SwarmSelection::Core);
+                        let sel = SwarmSelection::Core(key.clone());
+                        state.selection = Some(sel.clone());
+                        state.focus_entity(&sel);
                     }
                     HitTarget::Pod(id) => {
                         state.auto_fit = false;
@@ -5187,6 +5852,15 @@ pub fn show_swarm_fullscreen(
                 let delta_world = canvas_resp.delta / state.camera.zoom.max(0.05);
                 let target_clone = drag.target.clone();
                 match target_clone {
+                    HitTarget::Core(core_key) => {
+                        let g = state.active_graph_mut();
+                        let entry = g
+                            .core_user_offsets
+                            .entry(core_key)
+                            .or_insert(Vec2::ZERO);
+                        *entry += delta_world;
+                        ui.ctx.cursor = Cursor::Grab;
+                    }
                     HitTarget::Pod(ep_id) => {
                         if let Some(pod) = state.active_graph_mut().pods.get_mut(&ep_id) {
                             pod.user_offset += delta_world;
@@ -5203,10 +5877,7 @@ pub fn show_swarm_fullscreen(
                         }
                         ui.ctx.cursor = Cursor::Grab;
                     }
-                    HitTarget::Background
-                    | HitTarget::Core
-                    | HitTarget::Wire(_)
-                    | HitTarget::Spark(_) => {
+                    HitTarget::Background | HitTarget::Wire(_) | HitTarget::Spark(_) => {
                         state.auto_fit = false;
                         state.camera.target_pan -= delta_world;
                         state.camera.pan = state.camera.target_pan;
@@ -5223,7 +5894,7 @@ pub fn show_swarm_fullscreen(
             && !drag.moved
         {
             let new_sel = match drag.target {
-                HitTarget::Core => Some(SwarmSelection::Core),
+                HitTarget::Core(key) => Some(SwarmSelection::Core(key)),
                 HitTarget::Pod(id) => Some(SwarmSelection::Pod(id)),
                 HitTarget::Petal(id) => Some(SwarmSelection::Petal(id)),
                 HitTarget::Wire(id) => Some(SwarmSelection::Wire(id)),
@@ -5270,7 +5941,7 @@ pub fn show_swarm_fullscreen(
             draw_spark_tethers(&mut p, graph, state.camera, viewport_center);
         }
 
-        // Pass 3 + 4: Refracting Liquid Glass Core, Endpoint Pods (with brand emblems & GPU micro-footer),
+        // Pass 3 + 4: Refracting Liquid Glass Core, Endpoint Pods (with full-color brand logos & GPU micro-footer),
         // Subagent Petals, and Context-Anchored Tool/Verify Sparks ON TOP of conduits!
         let card_mat = swarm_card_glass_material(glass_mat, accent, ui.ctx.theme.reduce_transparency);
 
@@ -5280,6 +5951,7 @@ pub fn show_swarm_fullscreen(
             viewport_center,
             card_mat,
             accent,
+            brands,
             state,
             graph,
             live,
@@ -5292,6 +5964,7 @@ pub fn show_swarm_fullscreen(
             viewport_center,
             card_mat,
             accent,
+            brands,
             state,
             graph,
             live,
@@ -5304,6 +5977,7 @@ pub fn show_swarm_fullscreen(
             viewport_center,
             card_mat,
             accent,
+            brands,
             state,
             graph,
             &wires,
@@ -5317,6 +5991,12 @@ pub fn show_swarm_fullscreen(
             state,
             graph,
         );
+
+        // Pass 4E: Real Flint-and-Steel Ballistic Spark Bursts & Hot Impact Flashes on Core/Pod rims!
+        if !graph.flint_particles.is_empty() || !graph.flint_flashes.is_empty() {
+            let mut p = ui.ctx.painter(ui.layer, clip);
+            draw_flint_particles(&mut p, graph, state.camera, viewport_center);
+        }
 
         // Pass 5: Clickable mid-wire glass pills
         draw_wire_pills(
@@ -5364,7 +6044,7 @@ pub fn show_swarm_fullscreen(
         }
         state.hovered_dock_node = None;
     } else {
-        hovered_dock = draw_live_fleet_dock(ctx, area, usable_w, glass_mat, state, live);
+        hovered_dock = draw_live_fleet_dock(ctx, area, usable_w, glass_mat, brands, state, live);
         let next_dock = hovered_dock.as_ref().map(|(e, _)| e.node_key.clone());
         if state.hovered_dock_node != next_dock {
             state.hovered_dock_node = next_dock;
@@ -5390,6 +6070,7 @@ pub fn show_swarm_fullscreen(
             inspector_rect,
             glass_mat,
             accent,
+            brands,
             state,
             live,
             agg,
@@ -5761,13 +6442,114 @@ fn draw_spark_tethers(
         let p1 = p0 + n0 * ctrl_len;
         let p2 = p3 + n1 * ctrl_len;
 
-        let col = sp.kind.accent_color().alpha(0.42 * alpha);
+        let hot = (1.0 - sp.cooldown_elapsed / 1.4).clamp(0.0, 1.0);
+        let col = sp
+            .kind
+            .accent_color()
+            .lerp(Color::hex(0xFDE047), hot * 0.55)
+            .alpha((0.46 + hot * 0.36) * alpha);
         let mut prev = p0;
         for i in 1..=10 {
             let t = i as f32 / 10.0;
             let next = cubic_bezier(p0, p1, p2, p3, t);
-            p.line(prev, next, (1.15 * z).clamp(0.75, 1.6), col);
+            p.line(prev, next, ((1.25 + hot * 0.65) * z).clamp(0.8, 2.2), col);
             prev = next;
+        }
+        // Crisp hot anchor pin right on the owning Core/Pod rim so attachment is unmistakable
+        let pin_r = (3.4 * z).clamp(2.0, 4.8);
+        p.fill(
+            Rect::from_center_size(p0, Vec2::splat(pin_r * 2.0)),
+            Corner::Capsule,
+            sp.kind.accent_color().lerp(Color::WHITE, 0.45 + hot * 0.4).alpha(0.90 * alpha),
+        );
+    }
+}
+
+/// Renders ballistic flint-and-steel ember streaks + incandescent impact flashes at exact Core/Pod rims.
+fn draw_flint_particles(
+    p: &mut Painter<'_>,
+    graph: &SwarmGraph,
+    camera: SwarmCamera,
+    viewport_center: Vec2,
+) {
+    let z = camera.zoom.clamp(0.45, 1.8);
+
+    // 1. Hot flint strike impact flare & mini expanding spark-ring
+    for fl in &graph.flint_flashes {
+        let t = (fl.age / fl.duration.max(0.01)).clamp(0.0, 1.0);
+        let fade = (1.0 - t).powi(2);
+        if fade <= 0.02 {
+            continue;
+        }
+        let sc = camera.world_to_screen(fl.pos, viewport_center);
+        let ring_r = (5.0 + ease_out_cubic(t) * 24.0) * z;
+        p.arc(
+            sc,
+            ring_r,
+            (2.2 * z * fade).max(0.8),
+            0.0,
+            TAU,
+            fl.color.lerp(Color::WHITE, 0.45).alpha(0.75 * fade),
+            Color::hex(0xFB923C).alpha(0.55 * fade),
+        );
+        // Incandescent 4-point flint strike glint
+        let arm = (11.0 * (1.0 - t * 0.55)) * z;
+        let glint = Color::hex(0xFFFBEB).alpha(0.95 * fade);
+        p.line(sc - vec2(arm, 0.0), sc + vec2(arm, 0.0), (1.8 * z).max(1.0), glint);
+        p.line(sc - vec2(0.0, arm), sc + vec2(0.0, arm), (1.8 * z).max(1.0), glint);
+        p.shadow(
+            Rect::from_center_size(sc, Vec2::splat(10.0 * z)),
+            Corner::Capsule,
+            14.0 * z,
+            Color::hex(0xFDE047).alpha(0.72 * fade),
+        );
+        p.fill(
+            Rect::from_center_size(sc, Vec2::splat((6.5 * fade * z).max(2.0))),
+            Corner::Capsule,
+            Color::WHITE.alpha(0.98 * fade),
+        );
+    }
+
+    // 2. Incandescent velocity-streaked flint-and-steel embers (white-gold -> orange -> crimson)
+    for fp in &graph.flint_particles {
+        let heat = (1.0 - fp.age / fp.lifetime.max(0.01)).clamp(0.0, 1.0);
+        if heat <= 0.02 {
+            continue;
+        }
+        let head = camera.world_to_screen(fp.pos, viewport_center);
+        // Stretch streak along velocity vector so fast sparks look like authentic flying hot metal
+        let tail_world = fp.pos - fp.vel * 0.044;
+        let tail = camera.world_to_screen(tail_world, viewport_center);
+        let ember_col = if heat > 0.72 {
+            let k = (heat - 0.72) / 0.28;
+            Color::hex(0xFDE047).lerp(Color::hex(0xFFFBEB), k)
+        } else if heat > 0.34 {
+            let k = (heat - 0.34) / 0.38;
+            Color::hex(0xF97316).lerp(Color::hex(0xFDE047), k)
+        } else {
+            let k = heat / 0.34;
+            Color::hex(0xDC2626).lerp(Color::hex(0xF97316), k)
+        };
+        let col = ember_col.lerp(fp.accent, 0.16);
+        let w = (fp.size * z * (0.45 + 0.55 * heat)).clamp(0.9, 4.2);
+
+        // Soft warm outer bloom streak
+        p.line(tail, head, w * 2.5, col.alpha(0.28 * heat));
+        // Razor-crisp molten core streak
+        p.line(
+            tail.lerp(head, 0.22),
+            head,
+            w,
+            col.lerp(Color::WHITE, (heat * 0.65).clamp(0.0, 0.85))
+                .alpha(0.95 * heat),
+        );
+        // White-hot leading spark tip
+        if heat > 0.35 {
+            p.fill(
+                Rect::from_center_size(head, Vec2::splat((w * 1.15).max(1.6))),
+                Corner::Capsule,
+                Color::hex(0xFFFBEB).alpha(0.96 * heat),
+            );
         }
     }
 }
@@ -5828,6 +6610,7 @@ fn draw_center_core(
     viewport_center: Vec2,
     card_mat: Material,
     accent: AccentPreset,
+    brands: &BrandTextureAtlas,
     state: &SwarmCanvasState,
     graph: &SwarmGraph,
     live: &LiveDataState,
@@ -5840,15 +6623,32 @@ fn draw_center_core(
     let breathe = 0.5 + 0.5 * (state.anim_time * 1.5).sin();
     let corner = Corner::Radius((42.0 * z).clamp(16.0, 56.0));
 
-    for (core_idx, (core_key, core_pos, core_orch)) in cores.into_iter().enumerate() {
+    // Count how many active Cores share each normalized harness so same-harness multi-project
+    // tabs (e.g. `Antigravity · Local-AI-Dash` + `Antigravity · FuzzerLLM`) promote the project
+    // folder name to bold hero title + deterministic project rim hue!
+    let mut harness_counts: HashMap<String, usize> = HashMap::new();
+    for (_, _, st) in &cores {
+        let (h, _) = split_orchestrator_id(&st.name);
+        *harness_counts.entry(h.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+
+    for (core_idx, (core_key, core_pos, core_orch)) in cores.iter().enumerate() {
         let core_rect = state
             .camera
-            .world_rect_to_screen(core_pos, CORE_SIZE, viewport_center);
+            .world_rect_to_screen(*core_pos, CORE_SIZE, viewport_center);
         if !core_rect.expand(48.0).intersects(&clip) {
             continue;
         }
 
-        let (core_brand, core_brand_col) = infer_orchestrator_brand(&core_orch.name);
+        let focus_alpha = state
+            .focused_core_key
+            .as_deref()
+            .map(|fk| if fk == core_key { 1.0 } else { 0.22 })
+            .unwrap_or(1.0);
+
+        let (core_brand, _) = infer_orchestrator_brand(&core_orch.name);
+        let core_rim_col = graph.core_rim_color(core_key, &cores);
+        let core_brand_tex = brands.image_for(&core_orch.name, "", None, None);
 
         let mut active_shares: Vec<(Color, f32)> = Vec::new();
         let mut core_active_routes = 0usize;
@@ -5857,7 +6657,7 @@ fn draw_center_core(
 
         if multi_core {
             for run in graph.runs.values() {
-                if SwarmGraph::normalize_orch_key(&run.orchestrator) == core_key {
+                if SwarmGraph::normalize_orch_key(&run.orchestrator) == *core_key {
                     core_total_routes += 1;
                     if !run.phase.is_terminal() {
                         core_active_routes += 1;
@@ -5867,9 +6667,9 @@ fn draw_center_core(
             }
             for pod in graph.ordered_pods() {
                 let belongs = graph
-                    .runs
-                    .get(&pod.primary_run_id)
-                    .is_some_and(|r| SwarmGraph::normalize_orch_key(&r.orchestrator) == core_key);
+                    .pod_owning_cores(pod, &cores)
+                    .iter()
+                    .any(|(ck, _)| ck == core_key);
                 if !belongs {
                     continue;
                 }
@@ -5906,20 +6706,20 @@ fn draw_center_core(
             state.mode,
             state.replay.playing,
         );
-        let is_selected = state.selection == Some(SwarmSelection::Core);
-        let is_hovered = state.hovered == HitTarget::Core;
+        let is_selected = matches!(&state.selection, Some(SwarmSelection::Core(k)) if k == core_key);
+        let is_hovered = matches!(&state.hovered, HitTarget::Core(k) if k == core_key);
 
         let core_id = ui.make_id(("swarm_core_glass", core_idx, core_key.as_str()));
-        let mut g = Glass::new(core_rect, corner, card_mat).presence(1.0);
+        let mut g = Glass::new(core_rect, corner, card_mat).presence(focus_alpha);
         if is_active || is_selected || is_hovered {
             let strength = if is_selected {
-                0.58
+                0.62
             } else if is_active {
                 0.26 + breathe * 0.14
             } else {
-                0.22
+                0.24
             };
-            g = g.glow(core_rect.center(), strength);
+            g = g.glow(core_rect.center(), strength * focus_alpha);
         }
         ui.ctx.prepare_glass(core_id, &mut g, false);
 
@@ -5936,6 +6736,7 @@ fn draw_center_core(
 
         {
             let mut p = ui.ctx.painter(ui.layer, clip);
+            p.opacity = focus_alpha;
             p.glass(&g);
 
             let c = core_rect.center();
@@ -5948,8 +6749,8 @@ fn draw_center_core(
                 (1.2 * z).max(0.8),
                 0.0,
                 TAU,
-                Color::white(0.07),
-                Color::white(0.07),
+                core_rim_col.alpha(if multi_core { 0.22 } else { 0.07 }),
+                core_rim_col.alpha(if multi_core { 0.22 } else { 0.07 }),
             );
 
             if !active_shares.is_empty() {
@@ -5990,7 +6791,7 @@ fn draw_center_core(
                     } else if let Some(&c) = standby_colors.get(i) {
                         c.alpha(idle_alpha)
                     } else if accent.is_monochrome() {
-                        core_brand_col.alpha(idle_alpha)
+                        core_rim_col.alpha(idle_alpha)
                     } else {
                         accent.accent_color().alpha(idle_alpha)
                     };
@@ -6035,22 +6836,26 @@ fn draw_center_core(
             }
 
             let border_col = if is_selected {
-                if accent.is_monochrome() {
-                    TEXT_PRIMARY.alpha(0.85)
-                } else {
-                    accent.accent_color().alpha(0.90)
-                }
+                core_rim_col.lerp(TEXT_PRIMARY, 0.30).alpha(0.95)
             } else if is_hovered {
-                BORDER_STRONG
+                core_rim_col.lerp(TEXT_PRIMARY, 0.45).alpha(0.80)
+            } else if multi_core {
+                core_rim_col.alpha(if is_active { 0.72 } else { 0.46 })
             } else if is_active {
-                core_brand_col.lerp(Color::WHITE, 0.40).alpha(0.52)
+                core_rim_col.lerp(Color::WHITE, 0.40).alpha(0.52)
             } else {
                 BORDER
             };
             p.stroke(
                 core_rect,
                 corner,
-                if is_selected { 1.8 } else { 1.1 },
+                if is_selected {
+                    2.0
+                } else if multi_core {
+                    1.45
+                } else {
+                    1.1
+                },
                 border_col,
             );
         }
@@ -6060,20 +6865,44 @@ fn draw_center_core(
             continue;
         }
 
-        let (name_text, orch_tag) = format_core_orchestrator_title(&core_orch.name);
-        let peer_count = live.swarm_connected_peers.len();
+        let (parsed_harness, parsed_ws) = split_orchestrator_id(&core_orch.name);
+        let ws_opt = core_orch.workspace.clone().or(parsed_ws);
+        let same_harness_siblings = harness_counts
+            .get(&parsed_harness.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+            >= 2;
 
+        // When 2+ Cores share the same harness, promote Project Folder to bold primary hero title!
+        let (name_text, orch_tag) = if same_harness_siblings
+            && let Some(ref ws) = ws_opt
+        {
+            (truncate_chars(ws, 14), Some(truncate_chars(&parsed_harness, 14)))
+        } else {
+            format_core_orchestrator_title(&core_orch.name)
+        };
+        let chat_count = core_orch.active_sessions.len();
+        let meta_badge: Option<String> = match (same_harness_siblings.then_some(parsed_harness.as_str()), chat_count >= 2) {
+            (Some(h), true) => Some(format!("{} · {chat_count} chats", truncate_chars(h, 11))),
+            (Some(h), false) => Some(truncate_chars(h, 16)),
+            (None, true) => Some(format!("{chat_count} chats")),
+            (None, false) => None,
+        };
+
+        let peer_count = live.swarm_connected_peers.len();
         let sub_line = if let Some(ref goal) = core_orch.goal
             && !goal.trim().is_empty()
             && (is_active || state.mode == SwarmMode::Replay)
         {
-            truncate_chars(goal.trim(), 38)
+            truncate_chars(goal.trim(), 34)
         } else if peer_count > 0 && !multi_core {
             format!(
                 "{online_nodes} nodes online · {peer_count} peer{}",
                 if peer_count == 1 { "" } else { "s" }
             )
-        } else if let Some(tag) = orch_tag {
+        } else if let Some(tag) = orch_tag
+            && !same_harness_siblings
+        {
             format!(
                 "{tag} · {online_nodes} node{}",
                 if online_nodes == 1 { "" } else { "s" }
@@ -6100,8 +6929,11 @@ fn draw_center_core(
         let status_st = TextStyle::new((9.0 * z).clamp(7.5, 13.0))
             .weight(Weight::Semibold)
             .mono();
-        let name_st = TextStyle::new((14.0 * z).clamp(9.5, 21.0)).weight(Weight::Bold);
-        let sub_st = TextStyle::new((9.8 * z).clamp(7.8, 13.5))
+        let name_st = TextStyle::new((13.4 * z).clamp(9.2, 20.0)).weight(Weight::Bold);
+        let badge_st = TextStyle::new((8.2 * z).clamp(6.8, 11.2))
+            .weight(Weight::Semibold)
+            .mono();
+        let sub_st = TextStyle::new((9.4 * z).clamp(7.5, 13.0))
             .wrap((core_rect.width() - 26.0 * z).max(40.0))
             .align(TextAlign::Center);
         let foot_st = TextStyle::new((9.0 * z).clamp(6.4, 13.0))
@@ -6110,6 +6942,7 @@ fn draw_center_core(
 
         let status_lay = ui.layout_text(status_text, &status_st);
         let name_lay = ui.layout_text(&name_text, &name_st);
+        let meta_lay = meta_badge.as_deref().map(|m| ui.layout_text(m, &badge_st));
         let sub_lay = ui.layout_text(&sub_line, &sub_st);
         let mut foot_lay = ui.layout_text(&footer_text, &foot_st);
         let max_foot_w = (core_rect.width() * 0.76).max(32.0);
@@ -6127,7 +6960,7 @@ fn draw_center_core(
             .unwrap_or('O')
             .to_ascii_uppercase()
             .to_string();
-        let mono_lay = (core_brand == EndpointBrand::Generic).then(|| {
+        let mono_lay = (core_brand == EndpointBrand::Generic && core_brand_tex.is_none()).then(|| {
             ui.layout_text(
                 &mono_ch,
                 &TextStyle::new((9.0 * z).clamp(7.0, 12.0)).weight(Weight::Bold),
@@ -6135,11 +6968,12 @@ fn draw_center_core(
         });
 
         let mut p = ui.ctx.painter(ui.layer, inner_clip);
+        p.opacity = focus_alpha;
         let cx = core_rect.center().x;
 
         let pill_w = status_lay.size.x + 20.0 * z;
-        let pill_h = (17.5 * z).clamp(12.5, 23.0);
-        let pill_y = core_rect.min.y + 16.0 * z;
+        let pill_h = (17.0 * z).clamp(12.0, 22.0);
+        let pill_y = core_rect.min.y + 15.0 * z;
         let pill_rect =
             Rect::from_center_size(vec2(cx, pill_y + pill_h * 0.5), vec2(pill_w, pill_h));
         p.fill(pill_rect, Corner::Capsule, BG_BLACK.alpha(0.76));
@@ -6160,10 +6994,11 @@ fn draw_center_core(
             if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
         );
 
-        // Brand emblem + Orchestrator name row centered cleanly
-        let emb_r = (8.0 * z).clamp(5.0, 11.0);
-        let row_w = emb_r * 2.0 + 6.0 * z + name_lay.size.x;
-        let name_y = pill_rect.max.y + 9.0 * z;
+        // Real full-color harness logo medallion + Hero Title centered cleanly
+        let emb_r = (8.8 * z).clamp(5.4, 12.0);
+        let max_row_w = (core_rect.width() - 22.0 * z).max(40.0);
+        let row_w = (emb_r * 2.0 + 5.5 * z + name_lay.size.x).min(max_row_w);
+        let name_y = pill_rect.max.y + 8.0 * z;
         let row_cy = name_y + name_lay.size.y * 0.5;
         let start_x = cx - row_w * 0.5;
         draw_brand_emblem(
@@ -6171,33 +7006,44 @@ fn draw_center_core(
             vec2(start_x + emb_r, row_cy),
             emb_r,
             core_brand,
-            core_brand_col,
+            core_brand_tex,
+            core_rim_col,
             mono_lay.as_ref(),
         );
         p.text(
-            vec2(start_x + emb_r * 2.0 + 6.0 * z, name_y),
+            vec2(start_x + emb_r * 2.0 + 5.5 * z, name_y),
             &name_lay,
             TEXT_PRIMARY,
         );
 
-        let foot_y = core_rect.max.y - 26.0 * z - foot_lay.size.y * 0.5;
+        let mut cursor_y = name_y + name_lay.size.y + 4.5 * z;
+        if let Some(ref ml) = meta_lay {
+            let mh = (14.5 * z).clamp(11.0, 19.0);
+            let mw = (ml.size.x + 12.0 * z).min(core_rect.width() - 26.0 * z);
+            let mr = Rect::from_center_size(vec2(cx, cursor_y + mh * 0.5), vec2(mw, mh));
+            p.fill(mr, Corner::Capsule, BG_BLACK.lerp(core_rim_col, 0.16).alpha(0.84));
+            p.stroke(mr, Corner::Capsule, 0.9, core_rim_col.alpha(0.62));
+            p.text_centered(mr, ml, core_rim_col.lerp(TEXT_PRIMARY, 0.45), 1.0);
+            cursor_y = mr.max.y + 4.0 * z;
+        }
+
+        let foot_y = core_rect.max.y - 24.0 * z - foot_lay.size.y * 0.5;
         let foot_col = if core_active_routes > 0 {
             DOT_OK
         } else {
             TEXT_MUTED
         };
 
-        let sub_y = name_y + name_lay.size.y + 5.0 * z;
-        let sub_max_y = foot_y - 5.0 * z;
-        if sub_max_y - sub_y >= 10.0 {
+        let sub_max_y = foot_y - 4.0 * z;
+        if sub_max_y - cursor_y >= 10.0 {
             let old_clip = p.clip;
             p.clip = Rect {
-                min: vec2(inner_clip.min.x, sub_y),
+                min: vec2(inner_clip.min.x, cursor_y),
                 max: vec2(inner_clip.max.x, sub_max_y),
             }
             .intersect(inner_clip);
             p.text(
-                vec2(cx - sub_lay.size.x * 0.5, sub_y),
+                vec2(cx - sub_lay.size.x * 0.5, cursor_y),
                 &sub_lay,
                 TEXT_SECONDARY,
             );
@@ -6219,15 +7065,29 @@ fn draw_endpoint_pods(
     viewport_center: Vec2,
     card_mat: Material,
     accent: AccentPreset,
+    brands: &BrandTextureAtlas,
     state: &SwarmCanvasState,
     graph: &SwarmGraph,
     live: &LiveDataState,
     wires: &[ComputedWireGeom],
 ) {
     let z = state.camera.zoom;
+    let cores = graph.active_cores();
 
     for pod in graph.ordered_pods() {
-        let presence = (ease_out_cubic(pod.spawn_t) * pod.fade_t).clamp(0.0, 1.0);
+        let owners = graph.pod_owning_cores(pod, &cores);
+        let focus_dim = state
+            .focused_core_key
+            .as_deref()
+            .map(|fk| {
+                if owners.iter().any(|(ck, _)| ck == fk) {
+                    1.0
+                } else {
+                    0.18
+                }
+            })
+            .unwrap_or(1.0);
+        let presence = (ease_out_cubic(pod.spawn_t) * pod.fade_t * focus_dim).clamp(0.0, 1.0);
         if presence <= 0.02 {
             continue;
         }
@@ -6373,7 +7233,9 @@ fn draw_endpoint_pods(
         let has_cross_endpoint_child = graph.petals.values().any(|pt| {
             matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pod.id) && pt.endpoint_id != pod.id
         });
-        let sub_badge = if has_cross_endpoint_child {
+        let sub_badge = if owners.len() >= 2 {
+            format!("SHARED · {}", owners.len())
+        } else if has_cross_endpoint_child {
             format!("SUB-ORCH · +{petal_count}")
         } else if petal_count > 0 {
             format!("+{petal_count} sub")
@@ -6469,9 +7331,24 @@ fn draw_endpoint_pods(
         let arc_r = (13.3 * z).clamp(8.2, 18.5);
         let arc_center = vec2(inner.max.x - arc_r - 1.0, inner.min.y + arc_r + 1.0);
 
-        let emb_r = (8.5 * z).clamp(5.8, 12.0);
+        let remote_url = live.snapshot.as_ref().and_then(|s| {
+            s.remote_nodes
+                .iter()
+                .find(|rn| rn.name.eq_ignore_ascii_case(&pod.node))
+                .map(|rn| rn.url.as_str())
+        });
+        let pod_brand_tex = brands.image_for(&pod.node, &pod.model, remote_url, Some(pod.backend));
+        let emb_r = (8.8 * z).clamp(5.8, 12.2);
         let emb_center = vec2(inner.min.x + emb_r, inner.min.y + emb_r + 1.0);
-        draw_brand_emblem(&mut p, emb_center, emb_r, pod.brand, node_col, mono_lay.as_ref());
+        draw_brand_emblem(
+            &mut p,
+            emb_center,
+            emb_r,
+            pod.brand,
+            pod_brand_tex,
+            node_col,
+            mono_lay.as_ref(),
+        );
 
         let nb_w = node_lay.size.x + 7.0 * z;
         let nb_h = (16.0 * z).clamp(11.0, 21.0);
@@ -6732,6 +7609,7 @@ fn draw_subagent_petals(
     viewport_center: Vec2,
     card_mat: Material,
     accent: AccentPreset,
+    brands: &BrandTextureAtlas,
     state: &SwarmCanvasState,
     graph: &SwarmGraph,
     wires: &[ComputedWireGeom],
@@ -6739,7 +7617,19 @@ fn draw_subagent_petals(
     let z = state.camera.zoom;
 
     for petal in graph.ordered_petals() {
-        let presence = (ease_out_cubic(petal.spawn_t) * petal.fade_t).clamp(0.0, 1.0);
+        let run = graph.runs.get(&petal.request_id);
+        let focus_dim = state
+            .focused_core_key
+            .as_deref()
+            .map(|fk| {
+                if run.is_some_and(|r| SwarmGraph::normalize_orch_key(&r.orchestrator) == fk) {
+                    1.0
+                } else {
+                    0.18
+                }
+            })
+            .unwrap_or(1.0);
+        let presence = (ease_out_cubic(petal.spawn_t) * petal.fade_t * focus_dim).clamp(0.0, 1.0);
         if presence <= 0.02 {
             continue;
         }
@@ -6751,7 +7641,6 @@ fn draw_subagent_petals(
             continue;
         }
 
-        let run = graph.runs.get(&petal.request_id);
         let phase = run.map(|r| r.phase).unwrap_or(SwarmPhase::Done);
         let tps = run.map(SwarmRun::effective_tps).unwrap_or(0.0);
         let phase_col = phase_primary_color(phase, accent);
@@ -6924,14 +7813,18 @@ fn draw_subagent_petals(
             None,
         );
 
+        let petal_brand_tex = run.and_then(|r| {
+            brands.image_for(&r.node, &r.model, None, Some(r.backend))
+        });
         let row1_cy = mini_c.y;
-        let emb_r = (7.2 * z).clamp(4.8, 9.5);
+        let emb_r = (7.6 * z).clamp(5.0, 10.0);
         let emb_c = vec2(inner.min.x + emb_r, row1_cy);
         draw_brand_emblem(
             &mut p,
             emb_c,
             emb_r,
             petal_brand,
+            petal_brand_tex,
             if phase == SwarmPhase::Error {
                 DOT_BAD
             } else {
@@ -7012,8 +7905,40 @@ fn draw_tool_sparks(
     let font_sz = (9.2 * z.clamp(0.76, 1.12)).clamp(7.5, 11.2);
     let st = TextStyle::new(font_sz).weight(Weight::Semibold).mono();
 
+    let cores = graph.active_cores();
     for sp in graph.ordered_sparks() {
-        let presence = (ease_out_cubic(sp.spawn_t) * sp.fade_t).clamp(0.0, 1.0);
+        let focus_dim = state
+            .focused_core_key
+            .as_deref()
+            .map(|fk| match &sp.anchor {
+                SparkAnchor::Core(ck) => {
+                    if ck == fk { 1.0 } else { 0.18 }
+                }
+                SparkAnchor::Pod(ep) => {
+                    if graph
+                        .pods
+                        .get(ep)
+                        .is_some_and(|p| graph.pod_owning_cores(p, &cores).iter().any(|(ck, _)| ck == fk))
+                    {
+                        1.0
+                    } else {
+                        0.18
+                    }
+                }
+                SparkAnchor::Petal(rid) => {
+                    if graph
+                        .runs
+                        .get(rid)
+                        .is_some_and(|r| SwarmGraph::normalize_orch_key(&r.orchestrator) == fk)
+                    {
+                        1.0
+                    } else {
+                        0.18
+                    }
+                }
+            })
+            .unwrap_or(1.0);
+        let presence = (ease_out_cubic(sp.spawn_t) * sp.fade_t * focus_dim).clamp(0.0, 1.0);
         if presence <= 0.05 {
             continue;
         }
@@ -7128,7 +8053,7 @@ fn draw_wire_pills(
             w.node_color.lerp(phase_primary_color(w.phase, accent), 0.25)
         };
         let lay = ui.layout_text(&w.pill_label, &st);
-        let id = ui.make_id(("swarm_wire_pill", &w.request_id));
+        let id = ui.make_id(("swarm_wire_pill", &w.wire_key));
         let mut g = Glass::new(w.pill_rect, Corner::Capsule, pill_mat).presence(w.alpha);
         if w.is_selected || w.is_hovered {
             g = g.glow(w.pill_rect.center(), 0.62);
@@ -7267,7 +8192,7 @@ fn draw_traveling_prompt_capsules(
             cap_mat.tint = Some(BG_SURFACE.lerp(col, 0.22).alpha(0.84));
             cap_mat.rim = 0.66;
         }
-        let id = ui.make_id(("swarm_prompt_capsule", &w.request_id));
+        let id = ui.make_id(("swarm_prompt_capsule", &w.wire_key));
         let mut g = Glass::new(cap_rect, Corner::Capsule, cap_mat)
             .presence(edge_fade)
             .glow(pos, 0.78);
@@ -7314,11 +8239,24 @@ fn draw_floating_hud_bar(
     let mut cycle_cooldown = false;
     let mut trigger_arrange = false;
     let mut trigger_clear = false;
+    let mut clear_focus_core = false;
 
     let cd_label = format!("CD: {}", COOLDOWN_LABELS[state.cooldown_idx]);
     let peer_count = live.swarm_connected_peers.len();
     let active_pods_len = state.active_graph().pods.len();
     let active_runs_len = state.active_graph().runs.len();
+    let focused_core_label: Option<String> = state.focused_core_key.as_deref().map(|fk| {
+        state
+            .active_graph()
+            .active_cores()
+            .into_iter()
+            .find(|(k, _, _)| k == fk)
+            .map(|(_, _, st)| {
+                let (h, ws) = split_orchestrator_id(&st.name);
+                ws.unwrap_or(h)
+            })
+            .unwrap_or_else(|| fk.to_string())
+    });
 
     Panel::new("swarm_hud_glass", hud_rect)
         .corner(Corner::Radius(14.0))
@@ -7442,6 +8380,22 @@ fn draw_floating_hud_bar(
                         Some(SEMANTIC_TEAL),
                         false,
                     );
+                    ui.space(6.0);
+                }
+
+                if let Some(ref f_lbl) = focused_core_label
+                    && ui.available_width() > 96.0
+                {
+                    let txt = format!("Focus: {} ×", truncate_chars(f_lbl, 14));
+                    let w = (ui
+                        .layout_text(&txt, &TextStyle::new(10.5).weight(Weight::Semibold).mono())
+                        .size
+                        .x
+                        + 24.0)
+                        .clamp(84.0, 172.0);
+                    if swarm_compact_pill_btn(ui, &txt, w, true, Some(SEMANTIC_AMBER)) {
+                        clear_focus_core = true;
+                    }
                 }
             });
 
@@ -7571,6 +8525,11 @@ fn draw_floating_hud_bar(
     }
     if trigger_clear {
         state.clear_active_topology();
+        ctx.request_repaint();
+    }
+    if clear_focus_core {
+        state.focused_core_key = None;
+        state.pending_fit_all = true;
         ctx.request_repaint();
     }
 
@@ -7765,6 +8724,7 @@ fn draw_live_fleet_dock(
     area: Rect,
     usable_w: f32,
     glass_mat: Material,
+    brands: &BrandTextureAtlas,
     state: &mut SwarmCanvasState,
     live: &LiveDataState,
 ) -> Option<(FleetDockEntry, Rect)> {
@@ -7791,6 +8751,7 @@ fn draw_live_fleet_dock(
     // Pre-measure every pill so the dock hugs its exact content width without clipping
     struct MeasuredChip {
         entry: FleetDockEntry,
+        brand_img: Option<ImageId>,
         meta_text: String,
         width: f32,
     }
@@ -7816,9 +8777,21 @@ fn draw_live_fleet_dock(
         } else {
             "offline".to_string()
         };
+        let pod_model = entry
+            .primary_pod_id
+            .as_deref()
+            .and_then(|pid| state.live_graph.pods.get(pid))
+            .map(|p| (p.model.as_str(), Some(p.backend)));
+        let brand_img = brands.image_for(
+            &entry.node_key,
+            pod_model.map(|(m, _)| m).unwrap_or(""),
+            None,
+            pod_model.and_then(|(_, b)| b),
+        );
         let nw = ctx.text.layout(&entry.display_name, &name_st).size.x;
         let mw = ctx.text.layout(&meta_text, &meta_st).size.x;
-        let w = (19.0 + nw + 6.0 + mw + 10.0).clamp(68.0, 186.0);
+        let logo_extra = if brand_img.is_some() { 15.0 } else { 0.0 };
+        let w = (19.0 + logo_extra + nw + 6.0 + mw + 10.0).clamp(68.0, 200.0);
         let next_w = if visible.is_empty() {
             w
         } else {
@@ -7830,6 +8803,7 @@ fn draw_live_fleet_dock(
         total_chips_w = next_w;
         visible.push(MeasuredChip {
             entry,
+            brand_img,
             meta_text,
             width: w,
         });
@@ -7958,7 +8932,12 @@ fn draw_live_fleet_dock(
                     dot_col,
                 );
 
-                let name_x = r.min.x + 19.0;
+                let mut name_x = r.min.x + 19.0;
+                if let Some(img) = chip.brand_img {
+                    let ir = Rect::from_center_size(vec2(name_x + 5.5, r.center().y), Vec2::splat(12.0));
+                    p.image(ir, Corner::Radius(2.0), img, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+                    name_x += 15.0;
+                }
                 let name_col = if active || sel {
                     col.lerp(TEXT_PRIMARY, 0.45)
                 } else if persistent_down || chip.entry.online || chip.entry.primary_pod_id.is_some()
@@ -8134,50 +9113,78 @@ fn build_swarm_hover_tooltip(
     }
 
     match hovered {
-        HitTarget::Core => {
-            if matches!(selection, Some(SwarmSelection::Core)) {
+        HitTarget::Core(core_key) => {
+            if matches!(selection, Some(SwarmSelection::Core(k)) if k == core_key) {
                 return None;
             }
-            let agg = graph.aggregate_metrics();
+            let cores = graph.active_cores();
+            let multi_core = cores.len() > 1;
+            let orch = cores
+                .iter()
+                .find(|(k, _, _)| k == core_key)
+                .map(|(_, _, st)| st.clone())
+                .unwrap_or_else(|| graph.orchestrator.clone());
+            let (core_active, core_total, core_tps) = if multi_core {
+                let mut a = 0usize;
+                let mut t = 0usize;
+                let mut s = 0.0f64;
+                for run in graph.runs.values() {
+                    if SwarmGraph::normalize_orch_key(&run.orchestrator) == *core_key {
+                        t += 1;
+                        if !run.phase.is_terminal() {
+                            a += 1;
+                            s += run.effective_tps();
+                        }
+                    }
+                }
+                (a, t, s)
+            } else {
+                let agg = graph.aggregate_metrics();
+                (agg.active_routes, agg.total_routes, agg.aggregate_tps)
+            };
             let (status_tag, status_col, is_active) = orchestrator_status_presentation(
-                &graph.orchestrator.status,
-                agg.active_routes,
+                &orch.status,
+                core_active,
                 mode,
                 replay_playing,
             );
             let online_nodes = count_online_nodes(snapshot, connected);
-            let subtitle = if agg.active_routes > 0 {
+            let chats_suffix = if orch.active_sessions.len() >= 2 {
+                format!(" · {} chats", orch.active_sessions.len())
+            } else {
+                String::new()
+            };
+            let subtitle = if core_active > 0 {
                 format!(
-                    "{} active route{} · {} · {online_nodes} nodes online",
-                    agg.active_routes,
-                    if agg.active_routes == 1 { "" } else { "s" },
-                    format_compact_tps(agg.aggregate_tps),
+                    "{} active route{} · {} · {online_nodes} nodes online{chats_suffix}",
+                    core_active,
+                    if core_active == 1 { "" } else { "s" },
+                    format_compact_tps(core_tps),
                 )
             } else {
                 format!(
-                    "{online_nodes} node{} online · {} recent route{}",
+                    "{online_nodes} node{} online · {} recent route{}{chats_suffix}",
                     if online_nodes == 1 { "" } else { "s" },
-                    agg.total_routes,
-                    if agg.total_routes == 1 { "" } else { "s" },
+                    core_total,
+                    if core_total == 1 { "" } else { "s" },
                 )
             };
-            let detail = graph
-                .orchestrator
+            let detail = orch
                 .active_task
                 .as_deref()
-                .or(graph.orchestrator.goal.as_deref())
+                .or(orch.goal.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && (is_active || mode == SwarmMode::Replay))
                 .map(|s| truncate_chars(s, 96));
-            let hint = if mode == SwarmMode::Live && agg.active_routes == 0 {
-                Some("Click for fleet stats & 6H replay")
+            let hint = if mode == SwarmMode::Live && core_active == 0 {
+                Some("Click for fleet stats & 6H replay · Drag to move")
             } else {
-                Some("Click to inspect orchestrator")
+                Some("Click to inspect orchestrator · Drag to move")
             };
             Some(SwarmTooltipContent {
                 color: status_col,
                 tag: status_tag.to_string(),
-                title: truncate_chars(graph.orchestrator.name.trim(), 42),
+                title: truncate_chars(orch.name.trim(), 42),
                 subtitle,
                 detail,
                 hint,
@@ -8195,12 +9202,20 @@ fn build_swarm_hover_tooltip(
             };
             let detail = (!sp.detail.trim().is_empty())
                 .then(|| truncate_chars(sp.detail.trim(), 160));
+            let cores = graph.active_cores();
             Some(SwarmTooltipContent {
                 color: col,
                 tag: tag.to_string(),
                 title: sp.label.clone(),
                 subtitle: match &sp.anchor {
-                    SparkAnchor::Core => "Anchored to Orchestrator Core".to_string(),
+                    SparkAnchor::Core(ck) => {
+                        let name = cores
+                            .iter()
+                            .find(|(k, _, _)| k == ck)
+                            .map(|(_, _, st)| st.name.as_str())
+                            .unwrap_or("Orchestrator Core");
+                        format!("Anchored to {}", truncate_chars(name, 32))
+                    }
                     SparkAnchor::Pod(ep) => format!("Anchored to {}", truncate_chars(ep, 32)),
                     SparkAnchor::Petal(rid) => format!("Anchored to {}", truncate_chars(rid, 32)),
                 },
@@ -8886,6 +9901,7 @@ fn draw_right_inspector_panel(
     rect_area: Rect,
     glass_mat: Material,
     accent: AccentPreset,
+    brands: &BrandTextureAtlas,
     state: &mut SwarmCanvasState,
     live: &LiveDataState,
     agg: FleetAggregate,
@@ -8902,6 +9918,7 @@ fn draw_right_inspector_panel(
     let mut close_clicked = false;
     let mut focus_clicked = false;
     let mut next_selection: Option<SwarmSelection> = None;
+    let mut toggle_focus_core: Option<Option<String>> = None;
     let mut copy_payload: Option<String> = None;
     let mut enter_replay_6h = false;
     let mut pod_run_override: Option<(String, String)> = None;
@@ -8921,7 +9938,7 @@ fn draw_right_inspector_panel(
         .order(Order::Bar)
         .show(ctx, |ui| {
             let (eyebrow, badge_col) = match &active_sel {
-                SwarmSelection::Core => ("ORCHESTRATOR", accent.accent_color()),
+                SwarmSelection::Core(_) => ("ORCHESTRATOR", accent.accent_color()),
                 SwarmSelection::Wire(_) => ("ROUTE CONDUIT", SEMANTIC_TEAL),
                 SwarmSelection::Pod(_) => ("ENDPOINT NODE", DOT_OK),
                 SwarmSelection::Petal(_) => ("SUBAGENT WORKER", SEMANTIC_PURPLE),
@@ -8957,15 +9974,19 @@ fn draw_right_inspector_panel(
                 .id("swarm_inspector_scroll")
                 .fade(10.0, 10.0)
                 .show(ui, |ui| match &active_sel {
-                    SwarmSelection::Core => {
+                    SwarmSelection::Core(core_key) => {
                         draw_core_inspector_body(
                             ui,
+                            core_key,
+                            state.focused_core_key.as_deref(),
+                            brands,
                             graph,
                             live,
                             agg,
                             state.mode,
                             state.replay.playing,
                             &mut next_selection,
+                            &mut toggle_focus_core,
                             &mut enter_replay_6h,
                         );
                     }
@@ -8974,6 +9995,7 @@ fn draw_right_inspector_panel(
                             ui,
                             req_id,
                             accent,
+                            brands,
                             graph,
                             &mut next_selection,
                             &mut copy_payload,
@@ -8986,6 +10008,7 @@ fn draw_right_inspector_panel(
                             ep_id,
                             None,
                             accent,
+                            brands,
                             state.inspector_stream_filter,
                             graph,
                             live,
@@ -9008,6 +10031,7 @@ fn draw_right_inspector_panel(
                             &ep_id,
                             Some(req_id.as_str()),
                             accent,
+                            brands,
                             state.inspector_stream_filter,
                             graph,
                             live,
@@ -9030,6 +10054,11 @@ fn draw_right_inspector_panel(
                 });
         });
 
+    if let Some(next_focus) = toggle_focus_core {
+        state.focused_core_key = next_focus;
+        state.pending_fit_all = true;
+        ctx.request_repaint();
+    }
     if let Some((ep, rid)) = pod_run_override
         && let Some(pod) = state.active_graph_mut().pods.get_mut(&ep)
     {
@@ -9074,43 +10103,189 @@ fn draw_right_inspector_panel(
 #[allow(clippy::too_many_arguments)]
 fn draw_core_inspector_body(
     ui: &mut Ui,
+    core_key: &str,
+    focused_core_key: Option<&str>,
+    brands: &BrandTextureAtlas,
     graph: &SwarmGraph,
     live: &LiveDataState,
     agg: FleetAggregate,
     mode: SwarmMode,
     replay_playing: bool,
     next_selection: &mut Option<SwarmSelection>,
+    toggle_focus_core: &mut Option<Option<String>>,
     enter_replay_6h: &mut bool,
 ) {
+    let cores = graph.active_cores();
+    let multi_core = cores.len() > 1;
+    let orch = cores
+        .iter()
+        .find(|(k, _, _)| k == core_key)
+        .map(|(_, _, st)| st.clone())
+        .or_else(|| cores.first().map(|(_, _, st)| st.clone()))
+        .unwrap_or_else(|| graph.orchestrator.clone());
+    let resolved_key = cores
+        .iter()
+        .find(|(k, _, _)| k == core_key)
+        .map(|(k, _, _)| k.clone())
+        .unwrap_or_else(|| SwarmGraph::normalize_orch_key(&orch.name));
+
+    // Per-Core metrics when 2+ Cores are active (fixes clicking a second Core still showing the first!)
+    let core_runs: Vec<&SwarmRun> = if multi_core {
+        graph
+            .runs
+            .values()
+            .filter(|r| SwarmGraph::normalize_orch_key(&r.orchestrator) == resolved_key)
+            .collect()
+    } else {
+        graph.runs.values().collect()
+    };
+    let core_agg = if multi_core {
+        let mut a = FleetAggregate {
+            active_routes: 0,
+            total_routes: core_runs.len(),
+            aggregate_tps: 0.0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_reasoning_tokens: 0,
+            error_count: 0,
+            completed_count: 0,
+        };
+        for r in &core_runs {
+            if !r.phase.is_terminal() {
+                a.active_routes += 1;
+                a.aggregate_tps += r.effective_tps();
+            } else if r.phase == SwarmPhase::Error {
+                a.error_count += 1;
+            } else {
+                a.completed_count += 1;
+            }
+            a.total_prompt_tokens = a.total_prompt_tokens.saturating_add(r.prompt_tokens);
+            a.total_completion_tokens = a
+                .total_completion_tokens
+                .saturating_add(r.effective_completion_tokens());
+            a.total_reasoning_tokens = a
+                .total_reasoning_tokens
+                .saturating_add(r.reasoning_tokens);
+        }
+        a
+    } else {
+        agg
+    };
+
+    // Multi-Core Switcher Strip + 1-click Focus Core filter
+    if multi_core {
+        ui.styled_text(
+            "ACTIVE ORCHESTRATOR CORES",
+            TextStyle::new(9.0).weight(Weight::Semibold).mono(),
+            TEXT_MUTED,
+        );
+        ui.space(4.0);
+        for chunk in cores.chunks(2) {
+            ui.grid(2, 6.0, |ui, col| {
+                if let Some((ck, _, st)) = chunk.get(col) {
+                    let (h, ws) = split_orchestrator_id(&st.name);
+                    let lbl = ws.unwrap_or(h);
+                    let rim = graph.core_rim_color(ck, &cores);
+                    let is_cur = *ck == resolved_key;
+                    let w = ui.available_width();
+                    if swarm_hud_button(ui, &truncate_chars(&lbl, 16), Some(rim), w, true, is_cur) {
+                        *next_selection = Some(SwarmSelection::Core(ck.clone()));
+                    }
+                }
+            });
+            ui.space(5.0);
+        }
+        let is_focused = focused_core_key == Some(resolved_key.as_str());
+        let focus_lbl = if is_focused {
+            "Show All Project Cores"
+        } else {
+            "Focus Only This Core"
+        };
+        let fw = ui.available_width();
+        if swarm_hud_button(
+            ui,
+            focus_lbl,
+            Some(if is_focused { SEMANTIC_AMBER } else { SEMANTIC_TEAL }),
+            fw,
+            true,
+            is_focused,
+        ) {
+            *toggle_focus_core = Some(if is_focused {
+                None
+            } else {
+                Some(resolved_key.clone())
+            });
+        }
+        ui.space(8.0);
+    }
+
     let (status_lbl, status_col, is_active) = orchestrator_status_presentation(
-        &graph.orchestrator.status,
-        agg.active_routes,
+        &orch.status,
+        core_agg.active_routes,
         mode,
         replay_playing,
     );
+    let (core_brand, _) = infer_orchestrator_brand(&orch.name);
+    let core_rim_col = graph.core_rim_color(&resolved_key, &cores);
+    let core_brand_tex = brands.image_for(&orch.name, "", None, None);
 
-    ui.styled_text(
-        &graph.orchestrator.name,
-        TextStyle::new(18.0).weight(Weight::Bold),
-        TEXT_PRIMARY,
-    );
+    // Core Hero Title with Full-Color Brand Medallion
+    {
+        let title_w = ui.available_width();
+        let title_r = ui.allocate(vec2(title_w, 26.0));
+        let title_lay = ui.layout_text(
+            &truncate_chars(&orch.name, 28),
+            &TextStyle::new(16.0).weight(Weight::Bold),
+        );
+        let mono_ch: String = orch
+            .name
+            .chars()
+            .next()
+            .unwrap_or('O')
+            .to_ascii_uppercase()
+            .to_string();
+        let mono_lay = (core_brand == EndpointBrand::Generic && core_brand_tex.is_none())
+            .then(|| ui.layout_text(&mono_ch, &TextStyle::new(10.0).weight(Weight::Bold)));
+        let mut p = ui.painter();
+        draw_brand_emblem(
+            &mut p,
+            vec2(title_r.min.x + 12.0, title_r.center().y),
+            11.0,
+            core_brand,
+            core_brand_tex,
+            core_rim_col,
+            mono_lay.as_ref(),
+        );
+        p.text(
+            vec2(
+                title_r.min.x + 30.0,
+                title_r.center().y - title_lay.size.y * 0.5,
+            ),
+            &title_lay,
+            TEXT_PRIMARY,
+        );
+    }
     ui.space(6.0);
 
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
         draw_rfc_pill(ui, status_lbl, Some(status_col), is_active);
-        if let Some(ref sid) = graph.orchestrator.session_id {
-            draw_rfc_pill(ui, &truncate_chars(sid, 18), None, false);
+        if orch.active_sessions.len() >= 2 {
+            draw_rfc_pill(
+                ui,
+                &format!("{} chats", orch.active_sessions.len()),
+                Some(core_rim_col),
+                true,
+            );
+        } else if let Some(ref sid) = orch.session_id {
+            draw_rfc_pill(ui, &truncate_chars(sid, 16), None, false);
         }
     });
 
-    if graph.orchestrator.goal.is_some()
-        || graph.orchestrator.active_task.is_some()
-        || graph.orchestrator.detail.is_some()
-    {
+    if orch.goal.is_some() || orch.active_task.is_some() || orch.detail.is_some() {
         ui.space(10.0);
         draw_recessed_card(ui, |ui| {
-            if let Some(ref goal) = graph.orchestrator.goal {
+            if let Some(ref goal) = orch.goal {
                 ui.styled_text(
                     "CURRENT GOAL",
                     TextStyle::new(9.5).weight(Weight::Semibold).mono(),
@@ -9119,7 +10294,7 @@ fn draw_core_inspector_body(
                 ui.space(3.0);
                 ui.styled_text(goal, TextStyle::new(12.0), TEXT_PRIMARY);
             }
-            if let Some(ref task) = graph.orchestrator.active_task {
+            if let Some(ref task) = orch.active_task {
                 ui.space(6.0);
                 ui.styled_text(
                     "ACTIVE TASK",
@@ -9129,7 +10304,7 @@ fn draw_core_inspector_body(
                 ui.space(2.0);
                 ui.styled_text(task, TextStyle::new(11.5).mono(), SWARM_OUTPUT_INK);
             }
-            if let Some(ref detail) = graph.orchestrator.detail {
+            if let Some(ref detail) = orch.detail {
                 ui.space(4.0);
                 ui.styled_text(detail, TextStyle::new(11.0), TEXT_SECONDARY);
             }
@@ -9163,19 +10338,19 @@ fn draw_core_inspector_body(
     ui.space(12.0);
     let total_tok_str = format!(
         "{}/{}/{}",
-        format_compact_count(agg.total_prompt_tokens),
-        format_compact_count(agg.total_completion_tokens),
-        format_compact_count(agg.total_reasoning_tokens),
+        format_compact_count(core_agg.total_prompt_tokens),
+        format_compact_count(core_agg.total_completion_tokens),
+        format_compact_count(core_agg.total_reasoning_tokens),
     );
-    let err_pct = agg.error_rate_pct();
+    let err_pct = core_agg.error_rate_pct();
     let err_str = format!("{err_pct:.1}%");
 
     ui.grid(2, 8.0, |ui, col| match col {
         0 => draw_inspector_kpi_tile(
             ui,
             "ACTIVE ROUTES",
-            &format!("{} / {}", agg.active_routes, agg.total_routes),
-            if agg.active_routes > 0 {
+            &format!("{} / {}", core_agg.active_routes, core_agg.total_routes),
+            if core_agg.active_routes > 0 {
                 DOT_OK
             } else {
                 TEXT_PRIMARY
@@ -9183,9 +10358,9 @@ fn draw_core_inspector_body(
         ),
         _ => draw_inspector_kpi_tile(
             ui,
-            "FLEET SPEED",
-            &format_tps(agg.aggregate_tps),
-            if agg.aggregate_tps > 0.0 {
+            if multi_core { "CORE SPEED" } else { "FLEET SPEED" },
+            &format_tps(core_agg.aggregate_tps),
+            if core_agg.aggregate_tps > 0.0 {
                 DOT_OK
             } else {
                 TEXT_SECONDARY
@@ -9199,7 +10374,7 @@ fn draw_core_inspector_body(
             ui,
             "ERROR RATE",
             &err_str,
-            if agg.error_count > 0 { DOT_BAD } else { DOT_OK },
+            if core_agg.error_count > 0 { DOT_BAD } else { DOT_OK },
         ),
     });
 
@@ -9265,7 +10440,7 @@ fn draw_core_inspector_body(
         pod_id: Option<String>,
     }
     let mut node_buckets: BTreeMap<String, NodeFleetRow> = BTreeMap::new();
-    for run in graph.runs.values() {
+    for run in &core_runs {
         let key = run.node.trim().to_ascii_lowercase();
         let pod_opt = graph.pods.get(&run.endpoint_id);
         let col = pod_opt
@@ -9423,7 +10598,7 @@ fn draw_core_inspector_body(
     );
     ui.space(6.0);
 
-    let mut recent: Vec<&SwarmRun> = graph.runs.values().collect();
+    let mut recent: Vec<&SwarmRun> = core_runs;
     recent.sort_by_key(|r| std::cmp::Reverse(r.order_idx));
 
     if recent.is_empty() {
@@ -9538,6 +10713,7 @@ fn draw_wire_inspector_body(
     ui: &mut Ui,
     req_id: &str,
     accent: AccentPreset,
+    brands: &BrandTextureAtlas,
     graph: &SwarmGraph,
     next_selection: &mut Option<SwarmSelection>,
     copy_payload: &mut Option<String>,
@@ -9592,10 +10768,19 @@ fn draw_wire_inspector_body(
             .to_string();
         let mono_lay = (brand == EndpointBrand::Generic)
             .then(|| ui.layout_text(&mono_ch, &TextStyle::new(9.0).weight(Weight::Bold)));
+        let wire_brand_tex = brands.image_for(&run.node, &run.model, None, Some(run.backend));
         {
             let mut p = ui.painter();
             let emb_c = vec2(hdr_r.min.x + 9.0, hdr_r.center().y);
-            draw_brand_emblem(&mut p, emb_c, 8.5, brand, node_col, mono_lay.as_ref());
+            draw_brand_emblem(
+                &mut p,
+                emb_c,
+                8.5,
+                brand,
+                wire_brand_tex,
+                node_col,
+                mono_lay.as_ref(),
+            );
             p.text(
                 vec2(hdr_r.min.x + 24.0, hdr_r.center().y - lbl_lay.size.y * 0.5),
                 &lbl_lay,
@@ -9878,12 +11063,15 @@ fn cycle_swarm_selection(
     current: Option<&SwarmSelection>,
     reverse: bool,
 ) -> Option<SwarmSelection> {
-    let mut order: Vec<SwarmSelection> = Vec::with_capacity(1 + graph.pods.len());
-    order.push(SwarmSelection::Core);
+    let cores = graph.active_cores();
+    let mut order: Vec<SwarmSelection> = Vec::with_capacity(cores.len() + graph.pods.len());
+    for (ck, _, _) in cores {
+        order.push(SwarmSelection::Core(ck));
+    }
     for pod in graph.ordered_pods() {
         order.push(SwarmSelection::Pod(pod.id.clone()));
     }
-    if order.len() <= 1 && current == Some(&SwarmSelection::Core) {
+    if order.len() <= 1 && current == order.first() {
         return None;
     }
     let idx = current
@@ -9921,6 +11109,7 @@ fn draw_endpoint_inspector_body(
     ep_id: &str,
     forced_run_id: Option<&str>,
     accent: AccentPreset,
+    brands: &BrandTextureAtlas,
     stream_filter: InspectorStreamFilter,
     graph: &SwarmGraph,
     live: &LiveDataState,
@@ -9992,9 +11181,18 @@ fn draw_endpoint_inspector_body(
             .to_string();
         let mono_lay = (brand == EndpointBrand::Generic)
             .then(|| ui.layout_text(&mono_ch, &TextStyle::new(10.0).weight(Weight::Bold)));
+        let ep_brand_tex = brands.image_for(&run.node, &run.model, None, Some(run.backend));
         let mut p = ui.painter();
         let emb_c = vec2(title_r.min.x + 11.0, title_r.center().y);
-        draw_brand_emblem(&mut p, emb_c, 10.5, brand, node_col, mono_lay.as_ref());
+        draw_brand_emblem(
+            &mut p,
+            emb_c,
+            10.5,
+            brand,
+            ep_brand_tex,
+            node_col,
+            mono_lay.as_ref(),
+        );
         p.text(
             vec2(
                 title_r.min.x + 28.0,
@@ -10485,8 +11683,13 @@ fn draw_spark_inspector_body(
     );
     ui.space(6.0);
 
+    let cores = graph.active_cores();
     let anchor_desc = match &sp.anchor {
-        SparkAnchor::Core => graph.orchestrator.name.clone(),
+        SparkAnchor::Core(ck) => cores
+            .iter()
+            .find(|(k, _, _)| k == ck)
+            .map(|(_, _, st)| st.name.clone())
+            .unwrap_or_else(|| graph.orchestrator.name.clone()),
         SparkAnchor::Pod(ep_id) => graph
             .pods
             .get(ep_id)
@@ -10554,7 +11757,7 @@ fn draw_spark_inspector_body(
         ui.spacing = 6.0;
         if swarm_hud_button(ui, "Inspect Anchor Node", Some(col), anchor_w, true, false) {
             *next_selection = Some(match &sp.anchor {
-                SparkAnchor::Core => SwarmSelection::Core,
+                SparkAnchor::Core(ck) => SwarmSelection::Core(ck.clone()),
                 SparkAnchor::Pod(ep) => SwarmSelection::Pod(ep.clone()),
                 SparkAnchor::Petal(rid) => SwarmSelection::Petal(rid.clone()),
             });
@@ -10574,9 +11777,14 @@ fn draw_brand_emblem(
     center: Vec2,
     radius: f32,
     brand: EndpointBrand,
+    texture: Option<ImageId>,
     color: Color,
     monogram: Option<&Rc<TextLayout>>,
 ) {
+    if let Some(img) = texture {
+        draw_brand_texture_medallion(p, center, radius, img, color);
+        return;
+    }
     let r = radius.max(5.0);
     let med_rect = Rect::from_center_size(center, Vec2::splat(r * 2.0));
     p.fill(med_rect, Corner::Capsule, BG_BLACK.lerp(color, 0.18).alpha(0.88));
@@ -12583,7 +13791,7 @@ mod tests {
                 .live_graph
                 .sparks
                 .values()
-                .any(|s| s.anchor == SparkAnchor::Core && s.kind == SparkKind::Tool)
+                .any(|s| matches!(s.anchor, SparkAnchor::Core(_)) && s.kind == SparkKind::Tool)
         );
         assert!(
             state
@@ -12591,6 +13799,14 @@ mod tests {
                 .sparks
                 .values()
                 .any(|s| matches!(s.anchor, SparkAnchor::Pod(_)) && s.kind == SparkKind::VerifyPass)
+        );
+        assert!(
+            !state.live_graph.flint_particles.is_empty(),
+            "spawning command/verify sparks must ignite flint-and-steel ember particles"
+        );
+        assert!(
+            !state.live_graph.flint_flashes.is_empty(),
+            "spawning sparks must create a rim strike flash"
         );
 
         for sp in state.live_graph.sparks.values_mut() {
@@ -12605,6 +13821,7 @@ mod tests {
             vp,
             &state.selection,
             &state.hovered,
+            None,
             None,
         );
         let first_spark = state.live_graph.ordered_sparks()[0].clone();
@@ -12645,6 +13862,7 @@ mod tests {
             vp,
             &state.selection,
             &state.hovered,
+            None,
             None,
         );
 
@@ -12757,6 +13975,7 @@ mod tests {
     #[test]
     fn renders_live_replay_and_all_five_inspectors_without_panic() {
         let mut ctx = Context::new();
+        let brands = BrandTextureAtlas::load(&mut ctx);
         let mut state = SwarmCanvasState::default();
         let live = LiveDataState::default();
         let area = rect(18.0, 76.0, 1244.0, 712.0);
@@ -12780,6 +13999,7 @@ mod tests {
                 area,
                 mat,
                 AccentPreset::ProMonochrome,
+                &brands,
                 &mut state,
                 &live,
             );
@@ -12795,6 +14015,7 @@ mod tests {
             area,
             mat,
             AccentPreset::AppleBlue,
+            &brands,
             &mut state,
             &live,
         );
@@ -13101,11 +14322,11 @@ mod tests {
 
         // Tab cycles Core -> Pod 0 -> Pod 1 -> ... -> wraps cleanly
         let first = cycle_swarm_selection(&state.live_graph, None, false);
-        assert_eq!(first, Some(SwarmSelection::Core));
+        assert!(matches!(first, Some(SwarmSelection::Core(_))));
         let second = cycle_swarm_selection(&state.live_graph, first.as_ref(), false);
         assert!(matches!(second, Some(SwarmSelection::Pod(_))));
         let back = cycle_swarm_selection(&state.live_graph, second.as_ref(), true);
-        assert_eq!(back, Some(SwarmSelection::Core));
+        assert_eq!(back, first);
 
         // Copy helper respects Split / <think> / Output filters
         let run = state
@@ -13221,9 +14442,10 @@ mod tests {
 
         let mut state = SwarmCanvasState::default();
         state.live_graph.orchestrator.name = "Antigravity · fleet".to_string();
+        let fleet_key = SwarmGraph::normalize_orch_key("Antigravity · fleet");
         let tip = build_swarm_hover_tooltip(
             &state.live_graph,
-            &HitTarget::Core,
+            &HitTarget::Core(fleet_key),
             None,
             None,
             None,
@@ -13235,7 +14457,10 @@ mod tests {
         .expect("hovering unselected Core should build a tooltip");
         assert_eq!(tip.tag, "IDLE");
         assert_eq!(tip.title, "Antigravity · fleet");
-        assert_eq!(tip.hint, Some("Click for fleet stats & 6H replay"));
+        assert_eq!(
+            tip.hint,
+            Some("Click for fleet stats & 6H replay · Drag to move")
+        );
 
         // Hovering a Fleet Dock chip cross-highlights the connecting Core -> Pod wire too
         state.seed_demo_burst();
@@ -13245,6 +14470,7 @@ mod tests {
             &None,
             &HitTarget::Background,
             Some("gpu-rig"),
+            None,
         );
         let rig_wire = wires
             .iter()
@@ -13257,15 +14483,130 @@ mod tests {
             .expect("demo burst has local Ring-1 wire");
         assert!(!local_wire.is_hovered, "unrelated wires should stay unhovered");
 
-        // Multi-core topology: 2 simultaneous orchestrators spawn 2 distinct non-overlapping Cores
+        // Multi-core topology: 2 simultaneous project Cores + Shared Pod dual wires + anchored Core sparks!
         state.seed_multicore_demo();
         let cores = state.live_graph.active_cores();
-        assert_eq!(cores.len(), 2, "must create 2 independent branded Cores");
+        assert_eq!(cores.len(), 2, "must create 2 independent Project Cores");
         assert!((cores[0].1.x - cores[1].1.x).abs() >= 400.0);
         assert!(
             !state.live_graph.petals.is_empty(),
             "chained Kimi -> Gemini child petal must exist"
         );
+    }
+
+    #[test]
+    fn multicore_draggable_cores_shared_pod_dual_wires_and_anchored_flint_sparks() {
+        let mut state = SwarmCanvasState::default();
+        state.seed_multicore_demo();
+        let cores = state.live_graph.active_cores();
+        assert_eq!(cores.len(), 2);
+
+        let (k0, p0, st0) = &cores[0];
+        let (k1, p1, st1) = &cores[1];
+        assert_ne!(k0, k1);
+
+        // Distinct project rim hues for same-harness sibling projects
+        let c0 = state.live_graph.core_rim_color(k0, &cores);
+        let c1 = state.live_graph.core_rim_color(k1, &cores);
+        assert_ne!(
+            c0.to_hex(),
+            c1.to_hex(),
+            "same-harness sibling projects must get distinct rim colors"
+        );
+
+        // Local-AI-Dash merged 2 concurrent chats into 1 Core
+        let dash_core = [st0, st1]
+            .into_iter()
+            .find(|s| s.name.contains("Local-AI-Dash"))
+            .expect("Local-AI-Dash core present");
+        assert_eq!(dash_core.active_sessions.len(), 2);
+
+        // Clicking Core 0 vs Core 1 hit-tests distinct Core keys!
+        let vp = vec2(640.0, 400.0);
+        let wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+            None,
+            None,
+        );
+        let s0 = state.camera.world_to_screen(*p0, vp);
+        let s1 = state.camera.world_to_screen(*p1, vp);
+        assert_eq!(
+            state.live_graph.hit_test(state.camera, s0, vp, &wires),
+            HitTarget::Core(k0.clone())
+        );
+        assert_eq!(
+            state.live_graph.hit_test(state.camera, s1, vp, &wires),
+            HitTarget::Core(k1.clone())
+        );
+
+        // Shared GPU pod (`local::Qwen3-Coder-32B`) must have 2 distinct Ring-1 wires from both Cores!
+        let local_ep = endpoint_key("local", "Qwen3-Coder-32B");
+        let shared_pod = state.live_graph.pods.get(&local_ep).expect("shared local pod");
+        let owners = state.live_graph.pod_owning_cores(shared_pod, &cores);
+        assert_eq!(owners.len(), 2, "shared pod must be owned by both project Cores");
+        let r1_wires_to_shared: Vec<&ComputedWireGeom> = wires
+            .iter()
+            .filter(|w| {
+                !w.is_ring2
+                    && state
+                        .live_graph
+                        .runs
+                        .get(&w.request_id)
+                        .is_some_and(|r| r.endpoint_id == local_ep)
+            })
+            .collect();
+        assert_eq!(
+            r1_wires_to_shared.len(),
+            2,
+            "shared pod must emit dual wires (one from each Project Core)"
+        );
+
+        // Core command sparks MUST anchor directly to their exact owning Core (NOT Vec2::ZERO!)
+        for sp in state.live_graph.sparks.values() {
+            if let SparkAnchor::Core(ref ck) = sp.anchor {
+                let owner_pos = state.live_graph.core_pos_for_key(ck);
+                assert!(
+                    (sp.pos - owner_pos).length() < 260.0,
+                    "Core spark '{}' for '{}' detached from owner Core at {:?} (spark at {:?})",
+                    sp.label,
+                    ck,
+                    owner_pos,
+                    sp.pos
+                );
+            }
+        }
+        assert!(
+            state.live_graph.flint_particles.len() >= 16,
+            "flint-and-steel burst must emit ballistic ember particles"
+        );
+
+        // Dragging a Core shifts its position and Auto-Arrange cleanly resets it
+        let before_pos = state.live_graph.core_pos_for_key(k0);
+        *state
+            .live_graph
+            .core_user_offsets
+            .entry(k0.clone())
+            .or_insert(Vec2::ZERO) += vec2(85.0, -40.0);
+        let dragged_pos = state.live_graph.core_pos_for_key(k0);
+        assert!((dragged_pos - (before_pos + vec2(85.0, -40.0))).length() < 0.01);
+        state.auto_arrange();
+        let reset_pos = state.live_graph.core_pos_for_key(k0);
+        assert!((reset_pos - before_pos).length() < 0.01);
+
+        // Focus Core filter dims non-focused wires cleanly
+        let focused_wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+            None,
+            Some(k0.as_str()),
+        );
+        assert!(focused_wires.iter().any(|w| w.owner_core_key == *k0 && w.alpha > 0.8));
+        assert!(focused_wires.iter().any(|w| w.owner_core_key == *k1 && w.alpha < 0.3));
     }
 
     #[test]
