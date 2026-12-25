@@ -6,8 +6,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use murmur_core::{
-    BackendKind, DashboardSnapshot, LlmSpanSummary, SwarmEvent, SwarmOrchestratorState, SwarmPhase,
-    SwarmRunSummary, SwarmTokenKind, split_orchestrator_id, truncate_utf8,
+    BackendKind, BenchmarkRecord, CodingEvalSummary, DashboardSnapshot, LlmSpanSummary, SwarmEvent,
+    SwarmOrchestratorState, SwarmPhase, SwarmRunSummary, SwarmTokenKind, TraceAnalyticsResponse,
+    split_orchestrator_id, truncate_utf8,
 };
 use rust_glass::Painter;
 use rust_glass::context::Cursor;
@@ -48,12 +49,18 @@ const DRAG_THRESHOLD_PT: f32 = 5.0;
 const WIRE_HIT_THRESHOLD_PT: f32 = 13.0;
 const BEZIER_SEGMENTS: usize = 26;
 
-const FADE_OUT_SECS: f32 = 2.0;
-const COOLDOWN_SECS: [Option<f32>; 4] = [Some(4.5), Some(10.0), Some(20.0), None];
-const COOLDOWN_LABELS: [&str; 4] = ["Flow", "10s", "20s", "Keep"];
+/// True-to-life exit timings: nodes stay solid while active, flash briefly on completion,
+/// then glide out naturally (hover or selection pauses fade cleanly at full opacity).
+const LIVE_EXIT_HOLD_SECS: f32 = 0.45;
+const LIVE_EXIT_FADE_SECS: f32 = 1.80;
+const LIVE_ERROR_HOLD_SECS: f32 = 0.85;
+const LIVE_ERROR_EXIT_SECS: f32 = 2.80;
+const CORE_IDLE_EXIT_SECS: f32 = 4.0;
+const CORE_EXIT_FADE_SECS: f32 = 1.4;
 
-const SPARK_COOLDOWN_SECS: f32 = 10.0;
-const SPARK_FADE_SECS: f32 = 2.0;
+/// Command/verify spark pills ("after words") stay on for 4.0s max (paused on hover/select).
+const SPARK_COOLDOWN_SECS: f32 = 4.0;
+const SPARK_FADE_SECS: f32 = 1.2;
 
 const REPLAY_WINDOWS_SECS: [i64; 3] = [3_600, 21_600, 86_400];
 const REPLAY_WINDOW_LABELS: [&str; 3] = ["1H", "6H", "24H"];
@@ -834,6 +841,10 @@ struct SwarmGraph {
     core_user_offsets: HashMap<String, Vec2>,
     /// Per-Core idle retraction timers (for secondary project Cores).
     core_cooldowns: HashMap<String, f32>,
+    /// Per-Core smooth fade alpha (`1.0` solid -> `0.0` exited) for true-to-life Core lifecycle.
+    core_fade: HashMap<String, f32>,
+    /// Per-Core quiet seconds with 0 active runs/pods (for honest stale-to-idle decay).
+    core_quiet_secs: HashMap<String, f32>,
     runs: HashMap<String, SwarmRun>,
     corr_to_req: HashMap<String, String>,
     req_alias: HashMap<String, String>,
@@ -860,6 +871,8 @@ impl Default for SwarmGraph {
             orchestrators: BTreeMap::new(),
             core_user_offsets: HashMap::new(),
             core_cooldowns: HashMap::new(),
+            core_fade: HashMap::new(),
+            core_quiet_secs: HashMap::new(),
             runs: HashMap::new(),
             corr_to_req: HashMap::new(),
             req_alias: HashMap::new(),
@@ -884,6 +897,8 @@ impl SwarmGraph {
         self.orchestrators.clear();
         self.core_user_offsets.clear();
         self.core_cooldowns.clear();
+        self.core_fade.clear();
+        self.core_quiet_secs.clear();
         self.runs.clear();
         self.corr_to_req.clear();
         self.req_alias.clear();
@@ -969,7 +984,27 @@ impl SwarmGraph {
             entry.active_sessions.drain(..excess);
         }
         entry.updated_at_ms = entry.updated_at_ms.max(incoming.updated_at_ms);
-        self.core_cooldowns.insert(key, 0.0);
+        let has_ws = entry.workspace.is_some();
+        self.core_cooldowns.insert(key.clone(), 0.0);
+        self.core_fade.insert(key.clone(), 1.0);
+        self.core_quiet_secs.insert(key.clone(), 0.0);
+
+        // When a workspace-qualified Core arrives (e.g. `Antigravity · Local-AI-Dash`), drop any
+        // stale bare harness Core (`antigravity`) that has no active in-flight runs.
+        if has_ws {
+            let (harness, _) = split_orchestrator_id(clean);
+            let bare_key = harness.to_ascii_lowercase();
+            if bare_key != key
+                && !self.runs.values().any(|r| {
+                    !r.phase.is_terminal() && Self::normalize_orch_key(&r.orchestrator) == bare_key
+                })
+            {
+                self.orchestrators.remove(&bare_key);
+                self.core_cooldowns.remove(&bare_key);
+                self.core_fade.remove(&bare_key);
+                self.core_quiet_secs.remove(&bare_key);
+            }
+        }
     }
 
     /// Computes Elastic Multi-Core positions (including per-Core user drag offsets):
@@ -983,7 +1018,12 @@ impl SwarmGraph {
                 by_key.insert(k.clone(), st.clone());
             }
         }
+        // Only synthesize fallback Cores for actively in-flight runs (or when no Core exists yet)
+        // so terminal completed runs never resurrect a secondary Core that already faded out!
         for run in self.runs.values() {
+            if run.phase.is_terminal() && !by_key.is_empty() {
+                continue;
+            }
             let clean = run.orchestrator.trim();
             if !clean.is_empty() {
                 let k = Self::normalize_orch_key(clean);
@@ -1002,7 +1042,20 @@ impl SwarmGraph {
             }
         }
         if by_key.len() > 1 {
-            by_key.remove("orchestrator");
+            let has_real_core = by_key.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "orchestrator" | "local client" | "curl" | "mcp client"
+                )
+            });
+            if has_real_core {
+                by_key.retain(|k, _| {
+                    !matches!(
+                        k.as_str(),
+                        "orchestrator" | "local client" | "curl" | "mcp client"
+                    )
+                });
+            }
         }
         let apply_offset = |key: &str, base: Vec2| -> Vec2 {
             base + self
@@ -2854,10 +2907,11 @@ impl SwarmGraph {
         &mut self,
         dt: f32,
         anim_time: f32,
-        cooldown_limit: Option<f32>,
+        exit_speed_scale: f32,
         pinned_key: Option<&str>,
         hovered: &HitTarget,
         selection: &mut Option<SwarmSelection>,
+        focused_core_key: &mut Option<String>,
     ) -> bool {
         let mut needs_fast_repaint = false;
 
@@ -3030,7 +3084,7 @@ impl SwarmGraph {
 
         self.resolve_layout_overlaps(false, pinned_key);
 
-        // 3. Cooldown & hover/selection fade-pause for petals, pods, and sparks
+        // 3. True-to-life entry/exit & hover/selection fade-pause for petals, pods, and sparks
         let is_petal_pinned = |rid: &str, sel: Option<&SwarmSelection>| {
             matches!(hovered, HitTarget::Petal(id) | HitTarget::Wire(id) if id == rid)
                 || matches!(sel, Some(SwarmSelection::Petal(id) | SwarmSelection::Wire(id)) if id == rid)
@@ -3039,31 +3093,38 @@ impl SwarmGraph {
         let mut expired_petals: Vec<String> = Vec::new();
         let petal_ids: Vec<String> = self.petals.keys().cloned().collect();
         for rid in petal_ids {
-            let is_terminal = self.runs.get(&rid).is_none_or(|r| r.phase.is_terminal());
+            let run_phase = self.runs.get(&rid).map(|r| r.phase);
+            let is_terminal = run_phase.is_none_or(SwarmPhase::is_terminal);
+            let is_err = run_phase == Some(SwarmPhase::Error);
             let pinned = is_petal_pinned(&rid, selection.as_ref());
             if let Some(petal) = self.petals.get_mut(&rid) {
                 if !is_terminal {
                     petal.cooldown_elapsed = 0.0;
                     petal.fade_t = 1.0;
                     needs_fast_repaint = true;
-                } else if pinned || cooldown_limit.is_none() {
+                } else if pinned || exit_speed_scale <= 0.0 {
                     if petal.fade_t < 1.0 {
-                        petal.fade_t = (petal.fade_t + dt * 4.0).min(1.0);
+                        petal.fade_t = (petal.fade_t + dt * 4.5).min(1.0);
                         needs_fast_repaint = true;
                     }
-                } else if let Some(max_s) = cooldown_limit {
-                    let fade_span = FADE_OUT_SECS.min(max_s * 0.55).max(0.15);
-                    petal.cooldown_elapsed += dt;
-                    let fade_start = (max_s - fade_span).max(0.0);
-                    if petal.cooldown_elapsed >= max_s {
+                } else {
+                    let (hold_s, total_s) = if is_err {
+                        (LIVE_ERROR_HOLD_SECS, LIVE_ERROR_EXIT_SECS)
+                    } else {
+                        (LIVE_EXIT_HOLD_SECS, LIVE_EXIT_FADE_SECS)
+                    };
+                    let fade_span = (total_s - hold_s).max(0.2);
+                    petal.cooldown_elapsed += dt * exit_speed_scale;
+                    if petal.cooldown_elapsed >= total_s {
                         expired_petals.push(rid);
                         needs_fast_repaint = true;
-                    } else if petal.cooldown_elapsed >= fade_start {
-                        let rem = (max_s - petal.cooldown_elapsed).clamp(0.0, fade_span);
+                    } else if petal.cooldown_elapsed >= hold_s {
+                        let rem = (total_s - petal.cooldown_elapsed).clamp(0.0, fade_span);
                         petal.fade_t = (rem / fade_span).clamp(0.0, 1.0);
                         needs_fast_repaint = true;
                     } else {
                         petal.fade_t = 1.0;
+                        needs_fast_repaint = true;
                     }
                 }
             }
@@ -3088,15 +3149,21 @@ impl SwarmGraph {
                 pt.endpoint_id == pid
                     || matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pid)
             });
-            let all_pod_runs_terminal = self
+            let (all_pod_runs_terminal, any_error) = self
                 .pods
                 .get(&pid)
                 .map(|pod| {
-                    pod.run_ids
+                    let all_term = pod
+                        .run_ids
                         .iter()
-                        .all(|rid| self.runs.get(rid).is_none_or(|r| r.phase.is_terminal()))
+                        .all(|rid| self.runs.get(rid).is_none_or(|r| r.phase.is_terminal()));
+                    let err = self
+                        .runs
+                        .get(&pod.primary_run_id)
+                        .is_some_and(|r| r.phase == SwarmPhase::Error);
+                    (all_term, err)
                 })
-                .unwrap_or(true);
+                .unwrap_or((true, false));
             let sel_ref = selection.as_ref();
             let direct_pinned = matches!(hovered, HitTarget::Pod(id) if id == &pid)
                 || matches!(hovered, HitTarget::Wire(rid) if rid == &primary_rid)
@@ -3115,24 +3182,29 @@ impl SwarmGraph {
                     if !all_pod_runs_terminal {
                         needs_fast_repaint = true;
                     }
-                } else if direct_pinned || cooldown_limit.is_none() {
+                } else if direct_pinned || exit_speed_scale <= 0.0 {
                     if pod.fade_t < 1.0 {
-                        pod.fade_t = (pod.fade_t + dt * 4.0).min(1.0);
+                        pod.fade_t = (pod.fade_t + dt * 4.5).min(1.0);
                         needs_fast_repaint = true;
                     }
-                } else if let Some(max_s) = cooldown_limit {
-                    let fade_span = FADE_OUT_SECS.min(max_s * 0.55).max(0.15);
-                    pod.cooldown_elapsed += dt;
-                    let fade_start = (max_s - fade_span).max(0.0);
-                    if pod.cooldown_elapsed >= max_s {
+                } else {
+                    let (hold_s, total_s) = if any_error {
+                        (LIVE_ERROR_HOLD_SECS, LIVE_ERROR_EXIT_SECS)
+                    } else {
+                        (LIVE_EXIT_HOLD_SECS, LIVE_EXIT_FADE_SECS)
+                    };
+                    let fade_span = (total_s - hold_s).max(0.2);
+                    pod.cooldown_elapsed += dt * exit_speed_scale;
+                    if pod.cooldown_elapsed >= total_s {
                         expired_pods.push(pid);
                         needs_fast_repaint = true;
-                    } else if pod.cooldown_elapsed >= fade_start {
-                        let rem = (max_s - pod.cooldown_elapsed).clamp(0.0, fade_span);
+                    } else if pod.cooldown_elapsed >= hold_s {
+                        let rem = (total_s - pod.cooldown_elapsed).clamp(0.0, fade_span);
                         pod.fade_t = (rem / fade_span).clamp(0.0, 1.0);
                         needs_fast_repaint = true;
                     } else {
                         pod.fade_t = 1.0;
+                        needs_fast_repaint = true;
                     }
                 }
             }
@@ -3148,7 +3220,7 @@ impl SwarmGraph {
             }
         }
 
-        // Tool & Verify Sparks 10s auto-fade (paused while hovered or selected)
+        // Tool & Verify Sparks 4.0s max auto-fade (paused while hovered or selected)
         let active_core_keys: HashSet<String> = self
             .active_cores()
             .into_iter()
@@ -3201,46 +3273,122 @@ impl SwarmGraph {
             }
         }
 
-        // 3B. Graceful retraction for idle secondary Project Cores after Flow CD cooldown
-        if let Some(max_s) = cooldown_limit
-            && self.orchestrators.len() > 1
-        {
-            let most_recent_key = self
+        // 3B. True-to-life smooth exit for idle secondary Project Cores (keeps at least 1 Core alive)
+        let orch_keys: Vec<String> = self.orchestrators.keys().cloned().collect();
+        let most_recent_key = self
+            .orchestrators
+            .iter()
+            .max_by_key(|(_, st)| st.updated_at_ms)
+            .map(|(k, _)| k.clone());
+        let active_core_set: HashSet<String> = self
+            .orchestrators
+            .iter()
+            .filter(|(k, st)| {
+                !matches!(
+                    st.status.trim().to_ascii_lowercase().as_str(),
+                    "" | "idle" | "done" | "ready" | "standby"
+                ) || self.runs.values().any(|r| {
+                    !r.phase.is_terminal() && Self::normalize_orch_key(&r.orchestrator) == **k
+                })
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut retract_cores: Vec<String> = Vec::new();
+        for ck in orch_keys {
+            let has_live_run = self.runs.values().any(|r| {
+                !r.phase.is_terminal() && Self::normalize_orch_key(&r.orchestrator) == ck
+            });
+            let has_live_pod = self.pods.values().any(|pod| {
+                pod.run_ids.iter().any(|rid| {
+                    self.runs
+                        .get(rid)
+                        .is_some_and(|r| Self::normalize_orch_key(&r.orchestrator) == ck)
+                })
+            });
+            if has_live_run || has_live_pod {
+                self.core_quiet_secs.insert(ck.clone(), 0.0);
+                self.core_cooldowns.insert(ck.clone(), 0.0);
+                let fade = self.core_fade.entry(ck).or_insert(1.0);
+                if *fade < 1.0 {
+                    *fade = (*fade + dt * 4.5).min(1.0);
+                    needs_fast_repaint = true;
+                }
+                continue;
+            }
+
+            let is_idle_status = self
                 .orchestrators
-                .iter()
-                .max_by_key(|(_, st)| st.updated_at_ms)
-                .map(|(k, _)| k.clone());
-            let mut retract_cores: Vec<String> = Vec::new();
-            let orch_keys: Vec<String> = self.orchestrators.keys().cloned().collect();
-            for ck in orch_keys {
-                let has_live_run = self.runs.values().any(|r| {
-                    !r.phase.is_terminal() && Self::normalize_orch_key(&r.orchestrator) == ck
+                .get(&ck)
+                .is_none_or(|st| {
+                    matches!(
+                        st.status.trim().to_ascii_lowercase().as_str(),
+                        "" | "idle" | "done" | "ready" | "standby"
+                    )
                 });
-                let has_live_pod = self.pods.values().any(|pod| {
-                    pod.run_ids.iter().any(|rid| {
-                        self.runs
-                            .get(rid)
-                            .is_some_and(|r| Self::normalize_orch_key(&r.orchestrator) == ck)
-                    })
-                });
-                let pinned = matches!(hovered, HitTarget::Core(k) if k == &ck)
-                    || matches!(selection.as_ref(), Some(SwarmSelection::Core(k)) if k == &ck)
-                    || most_recent_key.as_deref() == Some(ck.as_str());
-                if has_live_run || has_live_pod || pinned {
-                    self.core_cooldowns.insert(ck, 0.0);
+            if !is_idle_status {
+                let quiet = self.core_quiet_secs.entry(ck.clone()).or_insert(0.0);
+                *quiet += dt;
+                if *quiet >= ORCH_STALE_IDLE_SECS
+                    && let Some(st) = self.orchestrators.get_mut(&ck)
+                {
+                    st.status = "idle".to_string();
+                    st.active_task = None;
+                    st.detail = None;
                 } else {
-                    let entry = self.core_cooldowns.entry(ck.clone()).or_insert(0.0);
-                    *entry += dt;
-                    if *entry >= max_s.max(6.0) {
-                        retract_cores.push(ck);
+                    self.core_cooldowns.insert(ck.clone(), 0.0);
+                    let fade = self.core_fade.entry(ck).or_insert(1.0);
+                    if *fade < 1.0 {
+                        *fade = (*fade + dt * 4.5).min(1.0);
+                        needs_fast_repaint = true;
                     }
+                    continue;
                 }
             }
-            for ck in retract_cores {
-                if self.orchestrators.len() > 1 {
-                    self.orchestrators.remove(&ck);
-                    self.core_cooldowns.remove(&ck);
-                    self.core_user_offsets.remove(&ck);
+
+            let other_core_active = active_core_set.iter().any(|k| k != &ck);
+            let pinned = self.orchestrators.len() <= 1
+                || matches!(hovered, HitTarget::Core(k) if k == &ck)
+                || matches!(selection.as_ref(), Some(SwarmSelection::Core(k)) if k == &ck)
+                || focused_core_key.as_deref() == Some(ck.as_str())
+                || (!other_core_active && most_recent_key.as_deref() == Some(ck.as_str()));
+
+            if pinned || exit_speed_scale <= 0.0 {
+                self.core_cooldowns.insert(ck.clone(), 0.0);
+                let fade = self.core_fade.entry(ck).or_insert(1.0);
+                if *fade < 1.0 {
+                    *fade = (*fade + dt * 4.5).min(1.0);
+                    needs_fast_repaint = true;
+                }
+            } else {
+                let elapsed = self.core_cooldowns.entry(ck.clone()).or_insert(0.0);
+                *elapsed += dt * exit_speed_scale;
+                let fade_start = (CORE_IDLE_EXIT_SECS - CORE_EXIT_FADE_SECS).max(0.0);
+                if *elapsed >= CORE_IDLE_EXIT_SECS {
+                    retract_cores.push(ck);
+                    needs_fast_repaint = true;
+                } else if *elapsed >= fade_start {
+                    let rem = (CORE_IDLE_EXIT_SECS - *elapsed).clamp(0.0, CORE_EXIT_FADE_SECS);
+                    self.core_fade
+                        .insert(ck, (rem / CORE_EXIT_FADE_SECS).clamp(0.0, 1.0));
+                    needs_fast_repaint = true;
+                } else {
+                    self.core_fade.insert(ck, 1.0);
+                    needs_fast_repaint = true;
+                }
+            }
+        }
+        for ck in retract_cores {
+            if self.orchestrators.len() > 1 {
+                self.orchestrators.remove(&ck);
+                self.core_cooldowns.remove(&ck);
+                self.core_fade.remove(&ck);
+                self.core_quiet_secs.remove(&ck);
+                self.core_user_offsets.remove(&ck);
+                if matches!(selection.as_ref(), Some(SwarmSelection::Core(k)) if k == &ck) {
+                    *selection = None;
+                }
+                if focused_core_key.as_deref() == Some(ck.as_str()) {
+                    *focused_core_key = None;
                 }
             }
         }
@@ -3742,6 +3890,9 @@ pub struct SwarmCanvasState {
 
     last_seen_seq: u64,
     last_hydration_gen: u64,
+    /// Tracks latest ingested `updated_at_ms` per Core key so naturally faded idle Cores
+    /// are never resurrected until a newer pulse/dispatch genuinely arrives.
+    last_ingested_orch_ts: HashMap<String, i64>,
 
     camera: SwarmCamera,
     selection: Option<SwarmSelection>,
@@ -3752,7 +3903,6 @@ pub struct SwarmCanvasState {
     drag: Option<DragSession>,
     inspector_stream_filter: InspectorStreamFilter,
 
-    cooldown_idx: usize,
     pub auto_fit: bool,
     auto_focus: bool,
     pending_fit_all: bool,
@@ -3772,6 +3922,7 @@ impl Default for SwarmCanvasState {
             replay: ReplayState::default(),
             last_seen_seq: 0,
             last_hydration_gen: 0,
+            last_ingested_orch_ts: HashMap::new(),
             camera: SwarmCamera::default(),
             selection: None,
             last_drawn_selection: None,
@@ -3780,7 +3931,6 @@ impl Default for SwarmCanvasState {
             hovered_dock_node: None,
             drag: None,
             inspector_stream_filter: InspectorStreamFilter::Split,
-            cooldown_idx: 0, // Flow (4.5s) default
             auto_fit: true,
             auto_focus: false,
             pending_fit_all: false,
@@ -3805,10 +3955,6 @@ impl SwarmCanvasState {
             SwarmMode::Live => &mut self.live_graph,
             SwarmMode::Replay => &mut self.replay_graph,
         }
-    }
-
-    fn cooldown_limit(&self) -> Option<f32> {
-        COOLDOWN_SECS.get(self.cooldown_idx).copied().flatten()
     }
 
     /// Triggers a realistic multi-node, multi-brand + 4-thread local GPU animated simulation
@@ -4370,6 +4516,28 @@ impl SwarmCanvasState {
     // Live Data Ingestion & Replay Sync
     // -----------------------------------------------------------------------
 
+    fn upsert_live_orchestrator_if_newer(
+        &mut self,
+        orch: &SwarmOrchestratorState,
+        force: bool,
+    ) {
+        let clean = orch.name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let key = SwarmGraph::normalize_orch_key(clean);
+        let prev = self
+            .last_ingested_orch_ts
+            .get(&key)
+            .copied()
+            .unwrap_or(i64::MIN);
+        if force || orch.updated_at_ms > prev {
+            self.last_ingested_orch_ts
+                .insert(key, orch.updated_at_ms.max(prev));
+            self.live_graph.upsert_orchestrator(orch);
+        }
+    }
+
     fn ingest_live(&mut self, live: &LiveDataState) {
         let snap = live.snapshot.as_ref();
         self.live_graph.refresh_pod_brands_from_snapshot(snap);
@@ -4377,7 +4545,7 @@ impl SwarmCanvasState {
         if live.swarm_hydration_gen != self.last_hydration_gen {
             self.last_hydration_gen = live.swarm_hydration_gen;
             for orch in &live.swarm_orchestrators {
-                self.live_graph.upsert_orchestrator(orch);
+                self.upsert_live_orchestrator_if_newer(orch, true);
             }
             if live.swarm_orchestrator.updated_at_ms > 0 || !live.swarm_hydrated_runs.is_empty() {
                 self.demo_sim.active = false;
@@ -4385,14 +4553,16 @@ impl SwarmCanvasState {
                     >= self.live_graph.orchestrator.updated_at_ms
                 {
                     self.live_graph.orchestrator = live.swarm_orchestrator.clone();
-                    self.live_graph.upsert_orchestrator(&live.swarm_orchestrator);
+                    if live.swarm_orchestrators.is_empty() {
+                        self.upsert_live_orchestrator_if_newer(&live.swarm_orchestrator, true);
+                    }
                 }
                 self.live_graph
                     .hydrate_from_summaries(&live.swarm_hydrated_runs, snap);
             }
         } else {
             for orch in &live.swarm_orchestrators {
-                self.live_graph.upsert_orchestrator(orch);
+                self.upsert_live_orchestrator_if_newer(orch, false);
             }
             if live.swarm_orchestrator.updated_at_ms > self.live_graph.orchestrator.updated_at_ms {
                 self.live_graph.orchestrator = live.swarm_orchestrator.clone();
@@ -5052,40 +5222,41 @@ impl SwarmCanvasState {
         self.tick_demo_sim(dt);
         let replay_advanced = self.advance_replay(dt, snapshot);
 
-        let cooldown = self.cooldown_limit();
         let pinned_key = self.dragged_entity_key();
         let hovered = self.hovered.clone();
         let anim_time = self.anim_time;
         let mut sel = self.selection.clone();
+        let mut focused_core = self.focused_core_key.clone();
 
-        let replay_cooldown = if !self.replay.playing {
-            None
+        let replay_exit_scale = if !self.replay.playing {
+            0.0
         } else {
-            cooldown.map(|max_s| {
-                let speed = REPLAY_SPEEDS[self.replay.speed_idx];
-                (max_s * 0.45 / (speed / 10.0).powf(0.55)).clamp(0.45, max_s)
-            })
+            let speed = REPLAY_SPEEDS[self.replay.speed_idx];
+            (speed / 10.0).powf(0.45).clamp(1.0, 3.2)
         };
 
         let graph_moving = match self.mode {
             SwarmMode::Live => self.live_graph.tick(
                 dt,
                 anim_time,
-                cooldown,
+                1.0,
                 pinned_key.as_deref(),
                 &hovered,
                 &mut sel,
+                &mut focused_core,
             ),
             SwarmMode::Replay => self.replay_graph.tick(
                 dt,
                 anim_time,
-                replay_cooldown,
+                replay_exit_scale,
                 pinned_key.as_deref(),
                 &hovered,
                 &mut sel,
+                &mut focused_core,
             ),
         };
         self.selection = sel;
+        self.focused_core_key = focused_core;
 
         let mut needs_fast_repaint = graph_moving || replay_advanced || self.demo_sim.active;
 
@@ -6640,11 +6811,17 @@ fn draw_center_core(
             continue;
         }
 
-        let focus_alpha = state
+        let core_fade = graph.core_fade.get(core_key).copied().unwrap_or(1.0);
+        let focus_alpha = (state
             .focused_core_key
             .as_deref()
             .map(|fk| if fk == core_key { 1.0 } else { 0.22 })
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+            * core_fade)
+            .clamp(0.0, 1.0);
+        if focus_alpha <= 0.02 {
+            continue;
+        }
 
         let (core_brand, _) = infer_orchestrator_brand(&core_orch.name);
         let core_rim_col = graph.core_rim_color(core_key, &cores);
@@ -7319,10 +7496,12 @@ fn draw_endpoint_pods(
                 }
             })
             .unwrap_or(0.0);
-        let pod_cooldown_rem = match state.cooldown_limit() {
-            Some(max_s) if max_s > 0.0 => (1.0 - pod.cooldown_elapsed / max_s).clamp(0.0, 1.0),
-            _ => 1.0,
+        let pod_exit_dur = if phase == SwarmPhase::Error {
+            LIVE_ERROR_EXIT_SECS
+        } else {
+            LIVE_EXIT_FADE_SECS
         };
+        let pod_cooldown_rem = (1.0 - pod.cooldown_elapsed / pod_exit_dur).clamp(0.0, 1.0);
 
         let mut p = ui.ctx.painter(ui.layer, inner_clip);
         p.opacity = presence;
@@ -7769,10 +7948,12 @@ fn draw_subagent_petals(
                 }
             })
             .unwrap_or(0.0);
-        let petal_cooldown_rem = match state.cooldown_limit() {
-            Some(max_s) if max_s > 0.0 => (1.0 - petal.cooldown_elapsed / max_s).clamp(0.0, 1.0),
-            _ => 1.0,
+        let petal_exit_dur = if phase == SwarmPhase::Error {
+            LIVE_ERROR_EXIT_SECS
+        } else {
+            LIVE_EXIT_FADE_SECS
         };
+        let petal_cooldown_rem = (1.0 - petal.cooldown_elapsed / petal_exit_dur).clamp(0.0, 1.0);
 
         let petal_brand = run
             .map(|r| infer_endpoint_brand(&r.node, &r.model, r.backend, None, None))
@@ -8236,12 +8417,10 @@ fn draw_floating_hud_bar(
     let mut trigger_pulse = false;
     let mut toggle_auto_fit = false;
     let mut toggle_auto_focus = false;
-    let mut cycle_cooldown = false;
     let mut trigger_arrange = false;
     let mut trigger_clear = false;
     let mut clear_focus_core = false;
 
-    let cd_label = format!("CD: {}", COOLDOWN_LABELS[state.cooldown_idx]);
     let peer_count = live.swarm_connected_peers.len();
     let active_pods_len = state.active_graph().pods.len();
     let active_runs_len = state.active_graph().runs.len();
@@ -8273,14 +8452,13 @@ fn draw_floating_hud_bar(
             let pulse_w = 86.0;
             let fit_w = 74.0;
             let af_w = 82.0;
-            let cd_w = 70.0;
             let arr_w = 90.0;
             let clr_w = 48.0;
             let gap = 6.0;
-            let show_arrange = avail.width() >= 860.0;
-            let show_autofocus = avail.width() >= 760.0;
+            let show_arrange = avail.width() >= 820.0;
+            let show_autofocus = avail.width() >= 720.0;
 
-            let mut right_w = conn_w + gap + pulse_w + gap + fit_w + gap + cd_w + gap + clr_w;
+            let mut right_w = conn_w + gap + pulse_w + gap + fit_w + gap + clr_w;
             if show_autofocus {
                 right_w += af_w + gap;
             }
@@ -8450,11 +8628,6 @@ fn draw_floating_hud_bar(
                     ui.space(gap);
                 }
 
-                if swarm_hud_button(ui, &cd_label, None, cd_w, true, false) {
-                    cycle_cooldown = true;
-                }
-                ui.space(gap);
-
                 if show_arrange {
                     if swarm_hud_button(
                         ui,
@@ -8513,10 +8686,6 @@ fn draw_floating_hud_bar(
         {
             state.focus_entity(sel);
         }
-        ctx.request_repaint();
-    }
-    if cycle_cooldown {
-        state.cooldown_idx = (state.cooldown_idx + 1) % COOLDOWN_SECS.len();
         ctx.request_repaint();
     }
     if trigger_arrange {
@@ -9988,6 +10157,7 @@ fn draw_right_inspector_panel(
                             &mut next_selection,
                             &mut toggle_focus_core,
                             &mut enter_replay_6h,
+                            &mut action,
                         );
                     }
                     SwarmSelection::Wire(req_id) => {
@@ -10114,6 +10284,7 @@ fn draw_core_inspector_body(
     next_selection: &mut Option<SwarmSelection>,
     toggle_focus_core: &mut Option<Option<String>>,
     enter_replay_6h: &mut bool,
+    action: &mut SwarmAction,
 ) {
     let cores = graph.active_cores();
     let multi_core = cores.len() > 1;
@@ -10129,7 +10300,7 @@ fn draw_core_inspector_body(
         .map(|(k, _, _)| k.clone())
         .unwrap_or_else(|| SwarmGraph::normalize_orch_key(&orch.name));
 
-    // Per-Core metrics when 2+ Cores are active (fixes clicking a second Core still showing the first!)
+    // Per-Core metrics when 2+ Cores are active (shows strictly the clicked Core!)
     let core_runs: Vec<&SwarmRun> = if multi_core {
         graph
             .runs
@@ -10172,53 +10343,6 @@ fn draw_core_inspector_body(
         agg
     };
 
-    // Multi-Core Switcher Strip + 1-click Focus Core filter
-    if multi_core {
-        ui.styled_text(
-            "ACTIVE ORCHESTRATOR CORES",
-            TextStyle::new(9.0).weight(Weight::Semibold).mono(),
-            TEXT_MUTED,
-        );
-        ui.space(4.0);
-        for chunk in cores.chunks(2) {
-            ui.grid(2, 6.0, |ui, col| {
-                if let Some((ck, _, st)) = chunk.get(col) {
-                    let (h, ws) = split_orchestrator_id(&st.name);
-                    let lbl = ws.unwrap_or(h);
-                    let rim = graph.core_rim_color(ck, &cores);
-                    let is_cur = *ck == resolved_key;
-                    let w = ui.available_width();
-                    if swarm_hud_button(ui, &truncate_chars(&lbl, 16), Some(rim), w, true, is_cur) {
-                        *next_selection = Some(SwarmSelection::Core(ck.clone()));
-                    }
-                }
-            });
-            ui.space(5.0);
-        }
-        let is_focused = focused_core_key == Some(resolved_key.as_str());
-        let focus_lbl = if is_focused {
-            "Show All Project Cores"
-        } else {
-            "Focus Only This Core"
-        };
-        let fw = ui.available_width();
-        if swarm_hud_button(
-            ui,
-            focus_lbl,
-            Some(if is_focused { SEMANTIC_AMBER } else { SEMANTIC_TEAL }),
-            fw,
-            true,
-            is_focused,
-        ) {
-            *toggle_focus_core = Some(if is_focused {
-                None
-            } else {
-                Some(resolved_key.clone())
-            });
-        }
-        ui.space(8.0);
-    }
-
     let (status_lbl, status_col, is_active) = orchestrator_status_presentation(
         &orch.status,
         core_agg.active_routes,
@@ -10229,7 +10353,7 @@ fn draw_core_inspector_body(
     let core_rim_col = graph.core_rim_color(&resolved_key, &cores);
     let core_brand_tex = brands.image_for(&orch.name, "", None, None);
 
-    // Core Hero Title with Full-Color Brand Medallion
+    // Core Hero Title with Full-Color Brand Medallion (shows ONLY the clicked Core — zero picker clutter)
     {
         let title_w = ui.available_width();
         let title_r = ui.allocate(vec2(title_w, 26.0));
@@ -10256,14 +10380,22 @@ fn draw_core_inspector_body(
             core_rim_col,
             mono_lay.as_ref(),
         );
-        p.text(
-            vec2(
-                title_r.min.x + 30.0,
-                title_r.center().y - title_lay.size.y * 0.5,
-            ),
-            &title_lay,
-            TEXT_PRIMARY,
-        );
+        let title_clip = Rect {
+            min: vec2(title_r.min.x + 30.0, title_r.min.y),
+            max: title_r.max,
+        }
+        .intersect(p.clip);
+        if title_clip.is_positive() {
+            p.clip = title_clip;
+            p.text(
+                vec2(
+                    title_r.min.x + 30.0,
+                    title_r.center().y - title_lay.size.y * 0.5,
+                ),
+                &title_lay,
+                TEXT_PRIMARY,
+            );
+        }
     }
     ui.space(6.0);
 
@@ -10278,7 +10410,29 @@ fn draw_core_inspector_body(
                 true,
             );
         } else if let Some(ref sid) = orch.session_id {
-            draw_rfc_pill(ui, &truncate_chars(sid, 16), None, false);
+            draw_rfc_pill(ui, &truncate_chars(sid, 14), None, false);
+        }
+        if multi_core || focused_core_key.is_some() {
+            let is_focused = focused_core_key == Some(resolved_key.as_str());
+            let focus_lbl = if is_focused { "All Cores" } else { "Focus" };
+            let focus_w = if is_focused { 76.0 } else { 58.0 };
+            if swarm_compact_pill_btn(
+                ui,
+                focus_lbl,
+                focus_w,
+                is_focused,
+                Some(if is_focused {
+                    SEMANTIC_AMBER
+                } else {
+                    SEMANTIC_TEAL
+                }),
+            ) {
+                *toggle_focus_core = Some(if is_focused {
+                    None
+                } else {
+                    Some(resolved_key.clone())
+                });
+            }
         }
     });
 
@@ -10377,6 +10531,14 @@ fn draw_core_inspector_body(
             if core_agg.error_count > 0 { DOT_BAD } else { DOT_OK },
         ),
     });
+
+    // 24H Saved SQLite Telemetry & Cloud Spend Saved Scorecard
+    if let Some(ref analytics) = live.trace_analytics
+        && analytics.total_calls > 0
+    {
+        ui.space(10.0);
+        draw_saved_analytics_card(ui, analytics);
+    }
 
     // Live Fleet Throughput Oscilloscope Waveform (real sampled tok/s history)
     if graph.fleet_tps_history.len() >= 2
@@ -10601,110 +10763,209 @@ fn draw_core_inspector_body(
     let mut recent: Vec<&SwarmRun> = core_runs;
     recent.sort_by_key(|r| std::cmp::Reverse(r.order_idx));
 
+    let mut showed_replay_cta = false;
     if recent.is_empty() {
         draw_recessed_card(ui, |ui| {
             ui.styled_text(
-                "No live routes right now. Stream requests through the daemon, click Test Pulse, or replay your recent fleet session.",
-                TextStyle::new(11.5),
+                "No live routes in flight. Stream requests, click Test Pulse, or inspect saved traces below.",
+                TextStyle::new(11.2),
                 TEXT_MUTED,
             );
             if mode == SwarmMode::Live {
-                ui.space(10.0);
+                ui.space(8.0);
                 let bw = ui.available_width();
                 if swarm_hud_button(ui, "Replay Last 6H", Some(SEMANTIC_TEAL), bw, true, true) {
                     *enter_replay_6h = true;
                 }
+                showed_replay_cta = true;
             }
         });
-        return;
+    } else {
+        for run in recent.into_iter().take(8) {
+            let w = ui.available_width();
+            let row_h = 54.0;
+            let resp = ui.allocate_response(vec2(w, row_h), Sense::Click);
+            if resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let ph_col = phase_primary_color(run.phase, AccentPreset::ProMonochrome);
+            let node_col = graph
+                .pods
+                .get(&run.endpoint_id)
+                .map(|p| p.color)
+                .unwrap_or_else(|| graph.lookup_node_color(&run.node, &run.model, run.backend));
+            let head = format!(
+                "[{}] {}",
+                truncate_chars(&run.node, 10),
+                truncate_chars(&run.model, 22)
+            );
+            let meta = format!(
+                "{} · {}",
+                run.phase.label(),
+                if run.effective_tps() > 0.0 {
+                    format_compact_tps(run.effective_tps())
+                } else {
+                    format!("{:.0}ms", run.effective_latency_ms())
+                }
+            );
+            let snippet = if !run.prompt_preview.trim().is_empty() {
+                truncate_chars(&collapse_whitespace(&run.prompt_preview), 44)
+            } else if let Some(ref task) = run.task_type {
+                format!("task: {task}")
+            } else {
+                run.request_id.clone()
+            };
+
+            let head_lay = ui.layout_text(&head, &TextStyle::new(11.5).weight(Weight::Semibold));
+            let meta_lay =
+                ui.layout_text(&meta, &TextStyle::new(10.0).weight(Weight::Medium).mono());
+            let snip_lay = ui.layout_text(&snippet, &TextStyle::new(10.5));
+
+            {
+                let mut p = ui.painter();
+                draw_glass_card_frame(&mut p, resp.rect, 10.0, resp.hovered);
+                let dot_c = vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 15.0);
+                p.fill(
+                    Rect::from_center_size(dot_c, Vec2::splat(6.0)),
+                    Corner::Capsule,
+                    if run.phase == SwarmPhase::Error {
+                        DOT_BAD
+                    } else {
+                        ph_col.lerp(node_col, 0.35)
+                    },
+                );
+                let head_clip = Rect {
+                    min: vec2(resp.rect.min.x + 21.0, resp.rect.min.y + 6.0),
+                    max: vec2(
+                        (resp.rect.max.x - 14.0 - meta_lay.size.x).max(resp.rect.min.x + 48.0),
+                        resp.rect.min.y + 26.0,
+                    ),
+                }
+                .intersect(p.clip);
+                if head_clip.is_positive() {
+                    let old_clip = p.clip;
+                    p.clip = head_clip;
+                    p.text(
+                        vec2(resp.rect.min.x + 21.0, resp.rect.min.y + 8.0),
+                        &head_lay,
+                        TEXT_PRIMARY,
+                    );
+                    p.clip = old_clip;
+                }
+                p.text(
+                    vec2(
+                        resp.rect.max.x - 10.0 - meta_lay.size.x,
+                        resp.rect.min.y + 9.0,
+                    ),
+                    &meta_lay,
+                    if run.phase == SwarmPhase::Error {
+                        DOT_BAD
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                );
+                let snip_clip = Rect {
+                    min: vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 28.0),
+                    max: vec2(resp.rect.max.x - 10.0, resp.rect.max.y - 4.0),
+                }
+                .intersect(p.clip);
+                if snip_clip.is_positive() {
+                    let old_clip = p.clip;
+                    p.clip = snip_clip;
+                    p.text(
+                        vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 30.0),
+                        &snip_lay,
+                        TEXT_MUTED,
+                    );
+                    p.clip = old_clip;
+                }
+            }
+
+            if resp.clicked() {
+                let wire_exists = graph.petals.contains_key(&run.request_id)
+                    || graph.pods.values().any(|p| p.primary_run_id == run.request_id);
+                if wire_exists {
+                    *next_selection = Some(SwarmSelection::Wire(run.request_id.clone()));
+                } else if graph.pods.contains_key(&run.endpoint_id) {
+                    *next_selection = Some(SwarmSelection::Pod(run.endpoint_id.clone()));
+                }
+            }
+            ui.space(6.0);
+        }
     }
 
-    for run in recent.into_iter().take(16) {
-        let w = ui.available_width();
-        let row_h = 54.0;
-        let resp = ui.allocate_response(vec2(w, row_h), Sense::Click);
-        if resp.hovered {
-            ui.ctx.cursor = Cursor::Pointer;
-        }
-        let ph_col = phase_primary_color(run.phase, AccentPreset::ProMonochrome);
-        let node_col = graph
-            .pods
-            .get(&run.endpoint_id)
-            .map(|p| p.color)
-            .unwrap_or_else(|| graph.lookup_node_color(&run.node, &run.model, run.backend));
-        let head = format!(
-            "[{}] {}",
-            truncate_chars(&run.node, 10),
-            truncate_chars(&run.model, 22)
-        );
-        let meta = format!(
-            "{} · {}",
-            run.phase.label(),
-            if run.effective_tps() > 0.0 {
-                format_compact_tps(run.effective_tps())
-            } else {
-                format!("{:.0}ms", run.effective_latency_ms())
-            }
-        );
-        let snippet = if !run.prompt_preview.trim().is_empty() {
-            truncate_chars(&collapse_whitespace(&run.prompt_preview), 44)
-        } else if let Some(ref task) = run.task_type {
-            format!("task: {task}")
+    // Saved SQLite Traces (1-click jump straight into Traces Waterfall + Hardware Context)
+    if let Some(ref tl) = live.traces_list
+        && !tl.spans.is_empty()
+    {
+        let (_, parsed_ws) = split_orchestrator_id(&orch.name);
+        let ws_filter = orch.workspace.clone().or(parsed_ws);
+        let matched_ws: Vec<&LlmSpanSummary> = ws_filter
+            .as_deref()
+            .map(|ws| {
+                let wsl = ws.trim().to_ascii_lowercase();
+                if wsl.is_empty() {
+                    Vec::new()
+                } else {
+                    tl.spans
+                        .iter()
+                        .filter(|sp| {
+                            sp.project_name.to_ascii_lowercase().contains(&wsl)
+                                || sp.span_name.to_ascii_lowercase().contains(&wsl)
+                                || sp.input_preview.to_ascii_lowercase().contains(&wsl)
+                        })
+                        .collect()
+                }
+            })
+            .unwrap_or_default();
+
+        let (section_lbl, spans_to_show): (String, Vec<&LlmSpanSummary>) = if !matched_ws.is_empty()
+        {
+            let ws_name = ws_filter.as_deref().unwrap_or("PROJECT");
+            (
+                format!(
+                    "SAVED TRACES · {} ({})",
+                    truncate_chars(&ws_name.to_ascii_uppercase(), 14),
+                    matched_ws.len()
+                ),
+                matched_ws,
+            )
         } else {
-            run.request_id.clone()
+            (
+                format!("SAVED TRACES · SQLITE ({})", tl.total.max(tl.spans.len())),
+                tl.spans.iter().collect(),
+            )
         };
 
-        let head_lay = ui.layout_text(&head, &TextStyle::new(11.5).weight(Weight::Semibold));
-        let meta_lay = ui.layout_text(&meta, &TextStyle::new(10.0).weight(Weight::Medium).mono());
-        let snip_lay = ui.layout_text(&snippet, &TextStyle::new(10.5));
+        ui.space(10.0);
+        ui.styled_text(
+            &section_lbl,
+            TextStyle::new(10.0).weight(Weight::Semibold).mono(),
+            TEXT_MUTED,
+        );
+        ui.space(6.0);
 
-        {
-            let mut p = ui.painter();
-            draw_glass_card_frame(&mut p, resp.rect, 10.0, resp.hovered);
-            let dot_c = vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 15.0);
-            p.fill(
-                Rect::from_center_size(dot_c, Vec2::splat(6.0)),
-                Corner::Capsule,
-                if run.phase == SwarmPhase::Error {
-                    DOT_BAD
-                } else {
-                    ph_col.lerp(node_col, 0.35)
-                },
+        for sp in spans_to_show.into_iter().take(8) {
+            let n_col = graph.lookup_node_color(
+                &sp.node,
+                &sp.model,
+                backend_from_provider_str(&sp.provider),
             );
-            p.text(
-                vec2(resp.rect.min.x + 21.0, resp.rect.min.y + 8.0),
-                &head_lay,
-                TEXT_PRIMARY,
-            );
-            p.text(
-                vec2(
-                    resp.rect.max.x - 10.0 - meta_lay.size.x,
-                    resp.rect.min.y + 9.0,
-                ),
-                &meta_lay,
-                if run.phase == SwarmPhase::Error {
-                    DOT_BAD
-                } else {
-                    TEXT_SECONDARY
-                },
-            );
-            p.text(
-                vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 30.0),
-                &snip_lay,
-                TEXT_MUTED,
-            );
+            if draw_saved_trace_card(ui, sp, n_col) {
+                *action = SwarmAction::JumpToTrace {
+                    trace_id: sp.trace_id.clone(),
+                };
+            }
+            ui.space(6.0);
         }
 
-        if resp.clicked() {
-            let wire_exists = graph.petals.contains_key(&run.request_id)
-                || graph.pods.values().any(|p| p.primary_run_id == run.request_id);
-            if wire_exists {
-                *next_selection = Some(SwarmSelection::Wire(run.request_id.clone()));
-            } else if graph.pods.contains_key(&run.endpoint_id) {
-                *next_selection = Some(SwarmSelection::Pod(run.endpoint_id.clone()));
+        if mode == SwarmMode::Live && !showed_replay_cta {
+            ui.space(4.0);
+            let bw = ui.available_width();
+            if swarm_hud_button(ui, "Replay Last 6H", Some(SEMANTIC_TEAL), bw, true, false) {
+                *enter_replay_6h = true;
             }
         }
-        ui.space(6.0);
     }
 }
 
@@ -11502,6 +11763,14 @@ fn draw_endpoint_inspector_body(
         });
     }
 
+    // Real-World Coding Reliability & Speed Benchmark Scorecard for this Endpoint's Model
+    if let Some((eval_opt, bench_opt)) =
+        match_model_eval_and_bench(&run.model, &live.coding_evals, &live.benchmarks)
+    {
+        ui.space(8.0);
+        draw_endpoint_reliability_scorecard(ui, eval_opt, bench_opt, node_col);
+    }
+
     // Generous Scannable <think> & Live Output Reader (replaces retired standalone Reader tab!)
     let copyable_output = endpoint_inspector_copy_text(run, stream_filter);
     ui.space(10.0);
@@ -11638,7 +11907,54 @@ fn draw_endpoint_inspector_body(
         });
     }
 
-    ui.space(12.0);
+    // Saved SQLite Traces on this Endpoint (1-click jump straight into Traces Waterfall)
+    if let Some(ref tl) = live.traces_list
+        && !tl.spans.is_empty()
+    {
+        let model_tail = normalize_model_tail(&run.model);
+        let mut endpoint_spans: Vec<&LlmSpanSummary> = tl
+            .spans
+            .iter()
+            .filter(|sp| {
+                let sp_tail = normalize_model_tail(&sp.model);
+                let node_match = sp.node.eq_ignore_ascii_case(&run.node);
+                let model_match = !model_tail.is_empty()
+                    && (sp_tail == model_tail
+                        || (model_tail.len() >= 5 && sp_tail.contains(&model_tail))
+                        || (sp_tail.len() >= 5 && model_tail.contains(&sp_tail)));
+                node_match || model_match
+            })
+            .collect();
+        endpoint_spans.sort_by(|a, b| {
+            let a_exact = a.node.eq_ignore_ascii_case(&run.node)
+                && normalize_model_tail(&a.model) == model_tail;
+            let b_exact = b.node.eq_ignore_ascii_case(&run.node)
+                && normalize_model_tail(&b.model) == model_tail;
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
+        });
+
+        if !endpoint_spans.is_empty() {
+            ui.space(10.0);
+            ui.styled_text(
+                &format!("SAVED TRACES ON ENDPOINT ({})", endpoint_spans.len()),
+                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+                TEXT_MUTED,
+            );
+            ui.space(6.0);
+            for sp in endpoint_spans.into_iter().take(5) {
+                if draw_saved_trace_card(ui, sp, node_col) {
+                    *action = SwarmAction::JumpToTrace {
+                        trace_id: sp.trace_id.clone(),
+                    };
+                }
+                ui.space(6.0);
+            }
+        }
+    }
+
+    ui.space(10.0);
     let full_w = ui.available_width();
     let half_w = ((full_w - 6.0) * 0.5).max(80.0);
     ui.horizontal(|ui| {
@@ -12331,6 +12647,370 @@ fn draw_tinted_card(ui: &mut Ui, tint: Color, f: impl FnOnce(&mut Ui)) {
         ui.ctx.set(id.with("h"), actual_h);
         ui.ctx.request_repaint();
     }
+}
+
+fn format_usd_saved(usd: f64) -> String {
+    if !usd.is_finite() || usd <= 0.0 {
+        "$0.00".to_string()
+    } else if usd >= 100.0 {
+        format!("${usd:.0}")
+    } else if usd >= 1.0 {
+        format!("${usd:.2}")
+    } else {
+        format!("${usd:.3}")
+    }
+}
+
+fn normalize_model_tail(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let tail = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    tail.split(':').next().unwrap_or(tail).trim().to_string()
+}
+
+fn match_model_eval_and_bench<'a>(
+    model: &str,
+    evals: &'a [CodingEvalSummary],
+    benchmarks: &'a [BenchmarkRecord],
+) -> Option<(Option<&'a CodingEvalSummary>, Option<&'a BenchmarkRecord>)> {
+    let target_full = model.trim().to_ascii_lowercase();
+    let target_tail = normalize_model_tail(model);
+    if target_tail.is_empty() {
+        return None;
+    }
+
+    let matches_str = |cand: &str| -> bool {
+        let cf = cand.trim().to_ascii_lowercase();
+        if cf.is_empty() {
+            return false;
+        }
+        let ct = normalize_model_tail(&cf);
+        cf == target_full
+            || ct == target_tail
+            || (target_tail.len() >= 5 && ct.contains(&target_tail))
+            || (ct.len() >= 5 && target_tail.contains(&ct))
+    };
+
+    let matched_eval = evals.iter().find(|e| {
+        (e.runs > 0 || !e.best_tasks.is_empty())
+            && (matches_str(&e.model_id)
+                || matches_str(&e.display_name)
+                || e.aliases.iter().any(|a| matches_str(a)))
+    });
+    let matched_bench = benchmarks.iter().find(|b| {
+        b.decode_tok_s > 0.0 && (matches_str(&b.model_id) || matches_str(&b.display_name))
+    });
+
+    if matched_eval.is_some() || matched_bench.is_some() {
+        Some((matched_eval, matched_bench))
+    } else {
+        None
+    }
+}
+
+fn draw_saved_analytics_card(ui: &mut Ui, analytics: &TraceAnalyticsResponse) {
+    let saved_est = analytics
+        .cloud_savings
+        .iter()
+        .find(|s| s.tier_id.eq_ignore_ascii_case("sonnet"))
+        .or_else(|| analytics.cloud_savings.iter().find(|s| s.estimated_usd > 0.0));
+
+    draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
+        let hdr_w = ui.available_width();
+        let hdr_r = ui.allocate(vec2(hdr_w, 18.0));
+        let title_lay = ui.layout_text(
+            "24H SAVED ANALYTICS · SQLITE",
+            &TextStyle::new(9.0).weight(Weight::Semibold).mono(),
+        );
+        let saved_str = saved_est
+            .filter(|s| s.estimated_usd > 0.0)
+            .map(|s| format!("Saved {}", format_usd_saved(s.estimated_usd)));
+        let saved_lay = saved_str.as_deref().map(|s| {
+            ui.layout_text(s, &TextStyle::new(9.2).weight(Weight::Bold).mono())
+        });
+        {
+            let mut p = ui.painter();
+            p.text(
+                vec2(hdr_r.min.x, hdr_r.center().y - title_lay.size.y * 0.5),
+                &title_lay,
+                TEXT_MUTED,
+            );
+            if let Some(ref sl) = saved_lay {
+                let pw = sl.size.x + 12.0;
+                let pr = Rect::from_min_size(
+                    vec2(hdr_r.max.x - pw, hdr_r.min.y),
+                    vec2(pw, 18.0),
+                );
+                p.fill(pr, Corner::Capsule, BG_BLACK.lerp(DOT_OK, 0.22).alpha(0.88));
+                p.stroke(pr, Corner::Capsule, 1.0, DOT_OK.alpha(0.68));
+                p.text_centered(pr, sl, DOT_OK.lerp(TEXT_PRIMARY, 0.28), 1.0);
+            }
+        }
+
+        ui.space(6.0);
+        let calls_val = if analytics.error_calls > 0 {
+            format!("{} ({}e)", analytics.total_calls, analytics.error_calls)
+        } else {
+            analytics.total_calls.to_string()
+        };
+        let ttft_val = if analytics.p50_ttft_ms > 0.0 {
+            format!("{:.0}ms", analytics.p50_ttft_ms)
+        } else {
+            "—".to_string()
+        };
+        let speed_val = if analytics.avg_decode_tps > 0.0 {
+            format_compact_tps(analytics.avg_decode_tps)
+        } else {
+            "—".to_string()
+        };
+
+        let row_w = ui.available_width();
+        let metrics_r = ui.allocate(vec2(row_w, 28.0));
+        let col_w = (metrics_r.width() / 3.0).max(52.0);
+        let cols = [
+            ("CALLS", calls_val.as_str(), TEXT_PRIMARY),
+            ("P50 TTFT", ttft_val.as_str(), SWARM_TOOL_INK),
+            (
+                "AVG SPEED",
+                speed_val.as_str(),
+                if analytics.avg_decode_tps > 0.0 {
+                    DOT_OK
+                } else {
+                    TEXT_SECONDARY
+                },
+            ),
+        ];
+        let lbl_st = TextStyle::new(8.2).weight(Weight::Semibold).mono();
+        let val_st = TextStyle::new(11.4).weight(Weight::Bold).mono();
+        let laid: Vec<_> = cols
+            .iter()
+            .map(|(l, v, c)| (ui.layout_text(l, &lbl_st), ui.layout_text(v, &val_st), *c))
+            .collect();
+        {
+            let mut p = ui.painter();
+            for (idx, (ll, vl, vc)) in laid.iter().enumerate() {
+                let x = metrics_r.min.x + idx as f32 * col_w;
+                p.text(vec2(x, metrics_r.min.y), ll, TEXT_MUTED);
+                p.text(vec2(x, metrics_r.min.y + 13.0), vl, *vc);
+            }
+        }
+
+        ui.space(4.0);
+        let tok_line = format!(
+            "{} in · {} out · {} thk · P95 {:.1}s",
+            format_compact_count(analytics.prompt_tokens),
+            format_compact_count(analytics.completion_tokens),
+            format_compact_count(analytics.reasoning_tokens),
+            (analytics.p95_latency_ms / 1000.0).max(0.0),
+        );
+        ui.styled_text(&tok_line, TextStyle::new(9.6).mono(), TEXT_SECONDARY);
+    });
+}
+
+fn draw_endpoint_reliability_scorecard(
+    ui: &mut Ui,
+    eval_opt: Option<&CodingEvalSummary>,
+    bench_opt: Option<&BenchmarkRecord>,
+    node_col: Color,
+) {
+    draw_tinted_card(ui, node_col.lerp(SEMANTIC_BLUE, 0.35), |ui| {
+        let hdr_w = ui.available_width();
+        let hdr_r = ui.allocate(vec2(hdr_w, 16.0));
+        let title_lay = ui.layout_text(
+            "RELIABILITY & BENCHMARK",
+            &TextStyle::new(9.0).weight(Weight::Semibold).mono(),
+        );
+        let badge_txt = match (eval_opt, bench_opt) {
+            (Some(ev), _) if ev.runs > 0 => format!("{} runs", ev.runs),
+            (_, Some(_)) => "BENCHMARKED".to_string(),
+            _ => "PROFILE".to_string(),
+        };
+        let badge_lay = ui.layout_text(
+            &badge_txt,
+            &TextStyle::new(8.8).weight(Weight::Semibold).mono(),
+        );
+        {
+            let mut p = ui.painter();
+            p.text(hdr_r.min, &title_lay, TEXT_MUTED);
+            p.text(
+                vec2(hdr_r.max.x - badge_lay.size.x, hdr_r.min.y),
+                &badge_lay,
+                node_col.lerp(TEXT_PRIMARY, 0.35),
+            );
+        }
+
+        if let Some(ev) = eval_opt {
+            if ev.runs > 0 {
+                ui.space(5.0);
+                let p1 = (ev.attempt_1_pass_rate * 100.0).round();
+                let pf = (ev.final_pass_rate * 100.0).round();
+                let rel_col = if p1 >= 75.0 {
+                    DOT_OK
+                } else if p1 >= 50.0 {
+                    SEMANTIC_AMBER
+                } else {
+                    DOT_BAD
+                };
+                let line = format!(
+                    "Pass@1 {p1:.0}%  ·  Final {pf:.0}%  ·  Avg {:.1} tries",
+                    ev.avg_attempts.max(1.0)
+                );
+                ui.styled_text(
+                    &line,
+                    TextStyle::new(11.0).weight(Weight::Bold).mono(),
+                    rel_col,
+                );
+            }
+            if !ev.best_tasks.is_empty() {
+                ui.space(4.0);
+                ui.styled_text(
+                    &format!("Best at: {}", ev.best_tasks.join(", ")),
+                    TextStyle::new(10.0).mono(),
+                    SWARM_OUTPUT_INK,
+                );
+            }
+        }
+
+        if let Some(b) = bench_opt {
+            ui.space(4.0);
+            let mut parts = vec![format!("Bench {}", format_compact_tps(b.decode_tok_s))];
+            if b.ttft_ms > 0.0 {
+                parts.push(format!("TTFT {:.0}ms", b.ttft_ms));
+            }
+            if b.tok_per_w > 0.0 {
+                parts.push(format!("{:.2} t/W", b.tok_per_w));
+            }
+            ui.styled_text(&parts.join(" · "), TextStyle::new(10.0).mono(), TEXT_SECONDARY);
+        }
+    });
+}
+
+/// Clickable Liquid Glass Saved Trace row card (returns `true` when clicked to open Traces tab).
+fn draw_saved_trace_card(ui: &mut Ui, sp: &LlmSpanSummary, node_col: Color) -> bool {
+    let w = ui.available_width();
+    let row_h = 56.0;
+    let resp = ui.allocate_response(vec2(w, row_h), Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+
+    let dot_col = if sp.status_ok {
+        DOT_OK.lerp(node_col, 0.30)
+    } else {
+        DOT_BAD
+    };
+    let head = format!(
+        "[{}] {}",
+        truncate_chars(&sp.node, 10),
+        truncate_chars(&sp.model, 22)
+    );
+    let clock = format_hh_mm_ss(sp.started_at_ms);
+    let short_clock = clock.get(..5).unwrap_or(&clock);
+    let metric = if !sp.status_ok {
+        match sp.status_code {
+            Some(c) => format!("ERR {c}"),
+            None => "ERR".to_string(),
+        }
+    } else if let Some(tps) = sp.decode_tps.filter(|&v| v >= 1.0) {
+        format_compact_tps(tps)
+    } else {
+        format!("{:.1}s", (sp.latency_ms / 1000.0).max(0.0))
+    };
+    let meta = format!("{short_clock} · {metric}");
+    let tok_str = if sp.total_tokens > 0 {
+        format!("{}t", format_compact_count(sp.total_tokens))
+    } else if sp.completion_tokens > 0 {
+        format!("{}t", format_compact_count(sp.completion_tokens))
+    } else {
+        String::new()
+    };
+    let raw_snip = if !sp.input_preview.trim().is_empty() {
+        collapse_whitespace(&sp.input_preview)
+    } else if !sp.output_preview.trim().is_empty() {
+        collapse_whitespace(&sp.output_preview)
+    } else {
+        sp.span_name.clone()
+    };
+    let snippet = truncate_chars(&raw_snip, 52);
+
+    let head_lay = ui.layout_text(&head, &TextStyle::new(11.2).weight(Weight::Semibold));
+    let meta_lay = ui.layout_text(&meta, &TextStyle::new(9.6).weight(Weight::Medium).mono());
+    let snip_lay = ui.layout_text(&snippet, &TextStyle::new(10.2));
+    let tok_lay = (!tok_str.is_empty())
+        .then(|| ui.layout_text(&tok_str, &TextStyle::new(9.4).weight(Weight::Medium).mono()));
+
+    {
+        let mut p = ui.painter();
+        draw_glass_card_frame(&mut p, resp.rect, 10.0, resp.hovered);
+        if resp.hovered {
+            p.stroke(resp.rect, 10.0, 1.0, node_col.alpha(0.55));
+        }
+
+        let dot_c = vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 15.0);
+        p.fill(
+            Rect::from_center_size(dot_c, Vec2::splat(6.0)),
+            Corner::Capsule,
+            dot_col,
+        );
+
+        let head_max_x = (resp.rect.max.x - 14.0 - meta_lay.size.x).max(resp.rect.min.x + 48.0);
+        let head_clip = Rect {
+            min: vec2(resp.rect.min.x + 21.0, resp.rect.min.y + 6.0),
+            max: vec2(head_max_x, resp.rect.min.y + 26.0),
+        }
+        .intersect(p.clip);
+        if head_clip.is_positive() {
+            let old = p.clip;
+            p.clip = head_clip;
+            p.text(
+                vec2(resp.rect.min.x + 21.0, resp.rect.min.y + 8.0),
+                &head_lay,
+                TEXT_PRIMARY,
+            );
+            p.clip = old;
+        }
+        p.text(
+            vec2(
+                resp.rect.max.x - 10.0 - meta_lay.size.x,
+                resp.rect.min.y + 9.0,
+            ),
+            &meta_lay,
+            if sp.status_ok { TEXT_SECONDARY } else { DOT_BAD },
+        );
+
+        let tok_w = tok_lay.as_ref().map(|t| t.size.x + 8.0).unwrap_or(0.0);
+        let snip_max_x = (resp.rect.max.x - 10.0 - tok_w).max(resp.rect.min.x + 40.0);
+        let snip_clip = Rect {
+            min: vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 29.0),
+            max: vec2(snip_max_x, resp.rect.max.y - 4.0),
+        }
+        .intersect(p.clip);
+        if snip_clip.is_positive() {
+            let old = p.clip;
+            p.clip = snip_clip;
+            p.text(
+                vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 31.0),
+                &snip_lay,
+                if resp.hovered { TEXT_SECONDARY } else { TEXT_MUTED },
+            );
+            p.clip = old;
+        }
+        if let Some(ref tl) = tok_lay {
+            p.text(
+                vec2(
+                    resp.rect.max.x - 10.0 - tl.size.x,
+                    resp.rect.min.y + 32.0,
+                ),
+                tl,
+                if resp.hovered {
+                    SEMANTIC_TEAL
+                } else {
+                    TEXT_MUTED
+                },
+            );
+        }
+    }
+
+    resp.clicked()
 }
 
 /// Honest, data-driven circular gauge anchored cleanly at 12 o'clock (`-FRAC_PI_2`) — zero fake spinning!
@@ -13831,9 +14511,9 @@ mod tests {
             HitTarget::Spark(first_spark.id.clone())
         );
 
-        // Hovering pauses 10s spark cooldown; unhovering expires after 10s
+        // Hovering pauses 4s spark cooldown; unhovering expires after 4s max
         state.hovered = HitTarget::Spark(first_spark.id.clone());
-        for _ in 0..240 {
+        for _ in 0..100 {
             state.tick(0.05, None);
         }
         assert!(
@@ -13841,12 +14521,12 @@ mod tests {
             "hovered spark must not expire"
         );
         state.hovered = HitTarget::Background;
-        for _ in 0..220 {
+        for _ in 0..86 {
             state.tick(0.05, None);
         }
         assert!(
             !state.live_graph.sparks.contains_key(&first_spark.id),
-            "unhovered spark should expire after 10s"
+            "unhovered spark should expire within 4.0s max"
         );
     }
 
@@ -14024,11 +14704,9 @@ mod tests {
     }
 
     #[test]
-    fn flow_default_cooldown_retracts_smoothly_and_auto_fit_defaults_on() {
+    fn true_to_life_nodes_and_secondary_cores_exit_smoothly_and_auto_fit_defaults_on() {
         let mut state = SwarmCanvasState::default();
         assert!(state.auto_fit, "auto_fit should default to true");
-        assert_eq!(state.cooldown_idx, 0, "default cooldown should be Flow (4.5s)");
-        assert_eq!(state.cooldown_limit(), Some(4.5));
 
         state
             .live_graph
@@ -14055,28 +14733,86 @@ mod tests {
         );
         let ep_id = endpoint_key("local", "ModelF");
 
-        // Advance 3.5s -> inside the final 2.0s fade window (2.5s..4.5s)
-        for _ in 0..70 {
+        // Advance 1.1s -> inside true-to-life exit fade window (0.45s..1.80s)
+        for _ in 0..22 {
             state.tick(0.05, None);
         }
         assert!(state.live_graph.pods.contains_key(&ep_id));
         let mid_fade = state.live_graph.pods[&ep_id].fade_t;
-        assert!(mid_fade > 0.3 && mid_fade < 0.75, "expected mid-fade, got {mid_fade}");
+        assert!(
+            mid_fade > 0.25 && mid_fade < 0.75,
+            "expected smooth mid-exit fade, got {mid_fade}"
+        );
 
-        // Hover pauses fade and restores full opacity
+        // Hover pauses exit and restores full opacity
         state.hovered = HitTarget::Pod(ep_id.clone());
-        for _ in 0..60 {
+        for _ in 0..30 {
             state.tick(0.05, None);
         }
         assert!(state.live_graph.pods.contains_key(&ep_id));
         assert!((state.live_graph.pods[&ep_id].fade_t - 1.0).abs() < 1e-3);
 
-        // Unhover -> finishes remaining ~1.0s and retracts cleanly
+        // Unhover -> finishes remaining ~0.7s and exits cleanly
         state.hovered = HitTarget::Background;
-        for _ in 0..30 {
+        for _ in 0..20 {
             state.tick(0.05, None);
         }
         assert!(!state.live_graph.pods.contains_key(&ep_id));
+
+        // Secondary idle Project Core fades out smoothly over 4.0s while keeping primary Core alive
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 1000,
+                orchestrator: "Antigravity · Local-AI-Dash".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("Working".to_string()),
+                detail: None,
+                session_id: Some("s1".to_string()),
+            },
+            None,
+        );
+        state.live_graph.ingest_event(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: 1050,
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                goal: None,
+                status: "idle".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: Some("s2".to_string()),
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.orchestrators.len(), 2);
+        // Advance 3.3s -> FuzzerLLM Core should be fading smoothly
+        for _ in 0..66 {
+            state.tick(0.05, None);
+        }
+        let fuzz_key = SwarmGraph::normalize_orch_key("Antigravity · FuzzerLLM");
+        let fuzz_fade = state
+            .live_graph
+            .core_fade
+            .get(&fuzz_key)
+            .copied()
+            .unwrap_or(1.0);
+        assert!(
+            fuzz_fade < 0.7,
+            "expected idle secondary Core to fade smoothly, got {fuzz_fade}"
+        );
+        // Advance another 1.0s -> FuzzerLLM Core exits cleanly, primary Core stays!
+        for _ in 0..20 {
+            state.tick(0.05, None);
+        }
+        assert_eq!(state.live_graph.orchestrators.len(), 1);
+        assert!(
+            state
+                .live_graph
+                .orchestrators
+                .contains_key(&SwarmGraph::normalize_orch_key(
+                    "Antigravity · Local-AI-Dash"
+                ))
+        );
     }
 
     #[test]

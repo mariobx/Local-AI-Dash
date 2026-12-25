@@ -66,7 +66,35 @@ pub fn workspace_basename(raw: &str) -> Option<String> {
     Some(truncate_utf8(base, 48))
 }
 
-/// Splits a canonical orchestrator label (`"Antigravity · Local-AI-Dash"`) into `(harness, Some(workspace))`.
+fn is_known_harness(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower == "antigravity"
+        || lower.starts_with("antigravity-")
+        || lower.starts_with("antigravity_")
+        || lower == "agy"
+        || lower == "claude"
+        || lower == "claude-code"
+        || lower == "claude_code"
+        || lower == "claude code"
+        || lower == "claude-desktop"
+        || lower == "claude_desktop"
+        || lower == "claude desktop"
+        || lower == "cursor"
+        || lower.starts_with("cursor-")
+        || lower.starts_with("cursor_")
+        || lower == "gemini"
+        || lower == "gemini-cli"
+        || lower == "gemini_cli"
+        || lower == "gemini cli"
+        || lower == "codex"
+        || lower == "codex-cli"
+        || lower == "openai-codex"
+        || lower == "kimi"
+}
+
+/// Splits a canonical orchestrator label (`"Antigravity · Local-AI-Dash"`,
+/// `"Antigravity (FuzzerLLM)"`, `"Antigravity - FuzzerLLM"`, `"Antigravity/FuzzerLLM"`, etc.)
+/// into `(harness, Some(workspace))`.
 pub fn split_orchestrator_id(name: &str) -> (String, Option<String>) {
     let trimmed = name.trim();
     if let Some((head, tail)) = trimmed.split_once(" · ") {
@@ -74,10 +102,32 @@ pub fn split_orchestrator_id(name: &str) -> (String, Option<String>) {
         let ws = workspace_basename(tail);
         return (h, ws);
     }
-    if let Some((head, tail)) = trimmed.split_once("·") {
+    if let Some((head, tail)) = trimmed.split_once('·') {
         let h = normalize_harness_name(head);
         let ws = workspace_basename(tail);
         return (h, ws);
+    }
+    // Also normalize parenthesized form: "Antigravity (FuzzerLLM)"
+    if let Some(open) = trimmed.find('(')
+        && trimmed.ends_with(')')
+    {
+        let head = trimmed[..open].trim();
+        let tail = trimmed[open + 1..trimmed.len() - 1].trim();
+        if is_known_harness(head)
+            && let Some(ws) = workspace_basename(tail)
+        {
+            return (normalize_harness_name(head), Some(ws));
+        }
+    }
+    // Also normalize common LLM separators when prefix is a known harness:
+    // "Antigravity - FuzzerLLM", "Antigravity — FuzzerLLM", "Antigravity: FuzzerLLM", "Antigravity/FuzzerLLM"
+    for sep in [" — ", " - ", ": ", "/"] {
+        if let Some((head, tail)) = trimmed.split_once(sep)
+            && is_known_harness(head)
+            && let Some(ws) = workspace_basename(tail)
+        {
+            return (normalize_harness_name(head), Some(ws));
+        }
     }
     (normalize_harness_name(trimmed), None)
 }

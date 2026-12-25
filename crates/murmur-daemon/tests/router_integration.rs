@@ -4482,3 +4482,101 @@ async fn mcp_server_hooks_secrets_engines_and_csrf_guard_end_to_end() {
         "removed remote node must be immediately evicted from DaemonState"
     );
 }
+
+#[tokio::test]
+async fn remote_proxy_overrides_caller_user_agent_with_gateway_header() {
+    use axum::http::HeaderMap as AxumHeaderMap;
+
+    let captured_ua = Arc::new(std::sync::Mutex::new(String::new()));
+    let cap_clone = Arc::clone(&captured_ua);
+
+    let mock_cloud = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |headers: AxumHeaderMap| {
+            let cap = Arc::clone(&cap_clone);
+            async move {
+                let ua = headers
+                    .get(axum::http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                *cap.lock().expect("lock") = ua.clone();
+                if ua.to_ascii_lowercase().contains("python")
+                    || ua.to_ascii_lowercase().contains("urllib")
+                    || !ua.starts_with("murmur-gateway/")
+                {
+                    return (StatusCode::FORBIDDEN, "error code: 1010").into_response();
+                }
+                Json(json!({
+                    "id": "chatcmpl-ua-ok",
+                    "object": "chat.completion",
+                    "model": "k3.1-pro",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "OK"},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let (mock_url, _mock_h) = spawn_axum(mock_cloud).await;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 11435,
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+            ..BackendConfig::default()
+        },
+        remote_nodes: vec![RemoteNode {
+            name: "kimi".to_string(),
+            url: format!("{mock_url}/v1"),
+            ephemeral: true,
+            api_key_env: None,
+            protocol: RemoteProtocol::OpenAi,
+        }],
+        storage: murmur_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(reqwest::header::USER_AGENT, "Python-urllib/3.12")
+        .json(&json!({
+            "model": "kimi/k3.1-pro",
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 4
+        }))
+        .send()
+        .await
+        .expect("proxy request");
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let upstream_ua = captured_ua.lock().expect("lock").clone();
+    assert!(
+        upstream_ua.starts_with("murmur-gateway/"),
+        "expected clean murmur-gateway UA upstream, got '{upstream_ua}'"
+    );
+    assert!(
+        !upstream_ua.contains("Python-urllib"),
+        "caller Python-urllib UA must never leak upstream"
+    );
+}

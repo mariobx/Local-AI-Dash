@@ -409,6 +409,7 @@ pub struct BackendProber {
 impl BackendProber {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .user_agent(crate::state::GATEWAY_USER_AGENT)
             .connect_timeout(PROBE_TIMEOUT)
             .timeout(PROBE_TIMEOUT)
             .pool_max_idle_per_host(4)
@@ -699,6 +700,7 @@ pub struct RemoteNodeProber {
 impl RemoteNodeProber {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .user_agent(crate::state::GATEWAY_USER_AGENT)
             .connect_timeout(REMOTE_PROBE_TIMEOUT)
             .timeout(REMOTE_PROBE_TIMEOUT)
             .pool_max_idle_per_host(4)

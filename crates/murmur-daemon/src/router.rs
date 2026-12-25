@@ -315,7 +315,7 @@ enum ProxyTarget {
 pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -489,13 +489,18 @@ impl SwarmHeaders {
         }
     }
 
-    /// Smart 5-second auto-correlation: if the request carried no explicit orchestrator header
-    /// and fell back to `"Local Client"`, snap it to the most recently active Project Core.
+    /// Smart auto-correlation: if the request carried no explicit orchestrator header
+    /// and fell back to a generic transport client (`"Local Client"`, `"curl"`,
+    /// `"Orchestrator"`, etc.), attach it to the active/most-recent real Orchestrator Core
+    /// rather than spawning a separate `"curl"` or `"Local Client"` Core!
     pub(crate) fn with_smart_correlation(mut self, state: &DaemonState) -> Self {
         if self.explicit_orchestrator.is_none()
-            && self.orchestrator == "Local Client"
-            && let Some(active) = state.recent_active_orchestrator(5_000)
+            && crate::state::is_generic_transport_client(&self.orchestrator)
+            && let Some(active) = state.recent_active_orchestrator(15 * 60 * 1_000)
         {
+            if self.agent_name.is_none() && self.orchestrator.eq_ignore_ascii_case("curl") {
+                self.agent_name = Some("curl".to_string());
+            }
             self.orchestrator = active;
         }
         self
@@ -1132,13 +1137,16 @@ async fn proxy_openai_request(
         if is_hop_by_hop(&lower)
             || lower == "authorization"
             || lower == "content-type"
+            || lower == "user-agent"
             || (is_llm_endpoint && lower.starts_with("x-murmur-"))
         {
             continue;
         }
         req_builder = req_builder.header(name.clone(), value.clone());
     }
-    req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+    req_builder = req_builder
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::USER_AGENT, crate::state::GATEWAY_USER_AGENT);
 
     // Propagate Swarm correlation & metadata headers to remote HTTP peer Murmur nodes
     // so both daemons share the exact same correlation_id for cross-PC deduplication, while

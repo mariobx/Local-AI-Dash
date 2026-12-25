@@ -22,6 +22,10 @@ use crate::backends::{
 };
 use crate::wakelock::WakeLockManager;
 
+/// Clean gateway User-Agent sent on all outbound upstream requests so caller-side HTTP
+/// client signatures (e.g. `Python-urllib/3.12`) are never forwarded to cloud WAFs.
+pub const GATEWAY_USER_AGENT: &str = concat!("murmur-gateway/", env!("CARGO_PKG_VERSION"));
+
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const ROLLUP_INTERVAL_TICKS: u64 = 60;
@@ -372,6 +376,26 @@ fn append_tail_utf8(buf: &mut String, piece: &str, max_bytes: usize) {
     }
 }
 
+/// Transport/CLI clients that carry no true orchestrator identity (e.g. `curl`, Python
+/// `urllib`/`httpx`/`requests`, generic `Local Client`). When a real Orchestrator Core
+/// (Antigravity, Claude Code, Codex, Hermes, etc.) is active, these attach to it rather
+/// than spawning noisy separate `"curl"` or `"Local Client"` Cores.
+pub(crate) fn is_generic_transport_client(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "" | "orchestrator"
+            | "mcp client"
+            | "local client"
+            | "curl"
+            | "http client"
+            | "python"
+            | "wget"
+            | "httpie"
+            | "postman"
+            | "insomnia"
+    )
+}
+
 /// Bounded in-memory tracker for the live Swarm topology visualizer.
 #[derive(Debug, Default)]
 pub struct SwarmTracker {
@@ -389,7 +413,12 @@ pub struct SwarmTracker {
 }
 
 impl SwarmTracker {
-    fn resolve_canonical_orch(&mut self, raw_name: &str, session_id: Option<&str>) -> (String, String, Option<String>) {
+    fn resolve_canonical_orch(
+        &mut self,
+        raw_name: &str,
+        session_id: Option<&str>,
+        now_ms: i64,
+    ) -> (String, String, Option<String>) {
         let composed = if raw_name.trim().is_empty() {
             self.orchestrator.name.clone()
         } else {
@@ -401,7 +430,7 @@ impl SwarmTracker {
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(prev_key) = self.session_to_orch.get(sid).cloned() {
                 if ws.is_none() && prev_key != candidate_key {
-                    // An event without workspace arrived for a session already bound to a
+                    // Event without workspace arrived for a session already bound to a
                     // workspace-qualified Core (e.g. MCP/hook without cwd): reuse the rich Core!
                     if let Some(prev_st) = self.orchestrators.get(&prev_key) {
                         return (prev_key, prev_st.name.clone(), prev_st.workspace.clone());
@@ -423,6 +452,98 @@ impl SwarmTracker {
                 }
             } else {
                 self.session_to_orch.insert(sid.to_string(), candidate_key.clone());
+            }
+        }
+
+        // When an MCP call omits harness or workspace (e.g. `orchestrator: "FuzzerLLM"` OR
+        // bare `orchestrator: "Antigravity"` OR `"FuzzerLLM Agent"`), match against an already
+        // tracked workspace-qualified Core so a single tab NEVER spawns a second Core!
+        if ws.is_none() {
+            let norm_raw = composed
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>();
+
+            // 1. Direct workspace match (e.g. "FuzzerLLM", "fuzzer-llm", "FuzzerLLM Orchestrator" -> "Antigravity · FuzzerLLM")
+            if !norm_raw.is_empty() {
+                let ws_match = self
+                    .orchestrators
+                    .iter()
+                    .filter(|(_, o)| {
+                        o.workspace.as_deref().is_some_and(|w| {
+                            let nw: String = w
+                                .to_ascii_lowercase()
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric())
+                                .collect();
+                            !nw.is_empty()
+                                && (nw == norm_raw
+                                    || (nw.len() >= 4 && norm_raw.contains(&nw)))
+                        })
+                    })
+                    .max_by_key(|(_, o)| (!o.status.eq_ignore_ascii_case("idle"), o.updated_at_ms))
+                    .map(|(k, o)| (k.clone(), o.name.clone(), o.workspace.clone()));
+                if let Some((mk, mn, mws)) = ws_match {
+                    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                        self.session_to_orch.insert(sid.to_string(), mk.clone());
+                    }
+                    return (mk, mn, mws);
+                }
+            }
+
+            // 2. Bare harness match (e.g. MCP sent `orchestrator: "Antigravity"` with no workspace
+            //    while `Antigravity · FuzzerLLM` / `Antigravity · Local-AI-Dash` is active).
+            let same_harness_match = self
+                .orchestrators
+                .iter()
+                .filter(|(_, o)| {
+                    o.workspace.is_some()
+                        && split_orchestrator_id(&o.name)
+                            .0
+                            .eq_ignore_ascii_case(&harness)
+                        && now_ms.saturating_sub(o.updated_at_ms) <= 10 * 60 * 1_000
+                })
+                .max_by_key(|(_, o)| (!o.status.eq_ignore_ascii_case("idle"), o.updated_at_ms))
+                .map(|(k, o)| (k.clone(), o.name.clone(), o.workspace.clone()));
+            if let Some((mk, mn, mws)) = same_harness_match {
+                if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    self.session_to_orch.insert(sid.to_string(), mk.clone());
+                }
+                return (mk, mn, mws);
+            }
+
+            // 3. Generic unattributed transport clients ("Orchestrator", "MCP Client",
+            //    "Local Client", "curl", etc.) -> attach cleanly to the active/most-recent
+            //    real Orchestrator Core so curl / Python scripts never spawn fake Cores!
+            if is_generic_transport_client(&harness)
+                && let Some(recent_name) =
+                    self.recent_active_orchestrator(now_ms, 30 * 60 * 1_000)
+            {
+                let rk = recent_name.to_ascii_lowercase();
+                if let Some(ro) = self.orchestrators.get(&rk) {
+                    return (rk, ro.name.clone(), ro.workspace.clone());
+                }
+            }
+        }
+
+        // If a real Orchestrator Core arrives, drop any stale generic transport Core
+        // ("curl", "Local Client", "Orchestrator") that has no active in-flight runs.
+        if !is_generic_transport_client(&composed) {
+            let stale_generics: Vec<String> = self
+                .orchestrators
+                .iter()
+                .filter(|(k, o)| {
+                    *k != &candidate_key
+                        && is_generic_transport_client(&o.name)
+                        && !self.runs.values().any(|r| {
+                            !r.phase.is_terminal() && r.orchestrator.eq_ignore_ascii_case(&o.name)
+                        })
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for gk in stale_generics {
+                self.orchestrators.remove(&gk);
             }
         }
 
@@ -452,9 +573,7 @@ impl SwarmTracker {
             {
                 continue;
             }
-            if orch.name.eq_ignore_ascii_case("Orchestrator")
-                || orch.name.eq_ignore_ascii_case("Local Client")
-            {
+            if is_generic_transport_client(&orch.name) {
                 continue;
             }
             // Prefer workspace-qualified active orchestrators over bare idle ones.
@@ -472,7 +591,9 @@ impl SwarmTracker {
         best.map(|o| o.name.clone())
     }
 
-    pub fn apply(&mut self, event: &SwarmEvent, now_ms: i64) {
+    /// Applies a Swarm event and returns the canonicalized event to broadcast over `/api/v1/stream`
+    /// (or `None` when suppressing a bare MCP-init phantom pulse).
+    pub fn apply(&mut self, event: &SwarmEvent, now_ms: i64) -> Option<SwarmEvent> {
         match event {
             SwarmEvent::OrchestratorPulse {
                 ts_ms,
@@ -484,64 +605,26 @@ impl SwarmTracker {
                 session_id,
             } => {
                 let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
-                let (orch_key, clean_name, ws) =
-                    self.resolve_canonical_orch(orchestrator, session_id.as_deref());
 
-                // Suppress bare idle "MCP client connected" phantom pulses when a workspace-qualified
-                // Core for the same harness is already tracked.
-                if ws.is_none()
+                // Suppress bare idle "MCP client connected" phantom handshake pulses when a
+                // workspace-qualified Core for the same harness is already tracked — so MCP
+                // reconnects never spawn a phantom Core OR overwrite an active Core's status!
+                let (raw_harness, raw_ws) = split_orchestrator_id(orchestrator);
+                if raw_ws.is_none()
                     && detail.as_deref() == Some("MCP client connected")
                     && self.orchestrators.values().any(|o| {
                         o.workspace.is_some()
-                            && split_orchestrator_id(&o.name).0.eq_ignore_ascii_case(&clean_name)
+                            && split_orchestrator_id(&o.name)
+                                .0
+                                .eq_ignore_ascii_case(&raw_harness)
                     })
                 {
-                    return;
+                    return None;
                 }
 
-                let update_state = |st: &mut SwarmOrchestratorState| {
-                    st.name = clean_name.clone();
-                    if ws.is_some() {
-                        st.workspace = ws.clone();
-                    }
-                    if !status.trim().is_empty() {
-                        st.status = status.trim().to_string();
-                    }
-                    if let Some(g) = goal
-                        && !g.trim().is_empty()
-                    {
-                        st.goal = Some(truncate_utf8(g.trim(), 512));
-                    }
-                    let is_idle = st.status.eq_ignore_ascii_case("idle");
-                    if let Some(t) = active_task
-                        && !t.trim().is_empty()
-                    {
-                        st.active_task = Some(truncate_utf8(t.trim(), 256));
-                    } else if is_idle {
-                        st.active_task = None;
-                    }
-                    if let Some(d) = detail
-                        && !d.trim().is_empty()
-                    {
-                        st.detail = Some(truncate_utf8(d.trim(), 512));
-                    } else if is_idle {
-                        st.detail = None;
-                    }
-                    if let Some(sid) = session_id
-                        && !sid.trim().is_empty()
-                    {
-                        let clean_sid = truncate_utf8(sid.trim(), 128);
-                        st.session_id = Some(clean_sid.clone());
-                        if !st.active_sessions.iter().any(|s| s == &clean_sid) {
-                            st.active_sessions.push(clean_sid);
-                            if st.active_sessions.len() > 16 {
-                                st.active_sessions.remove(0);
-                            }
-                        }
-                    }
-                    st.updated_at_ms = st.updated_at_ms.max(effective_ts);
-                };
-                update_state(&mut self.orchestrator);
+                let (orch_key, clean_name, ws) =
+                    self.resolve_canonical_orch(orchestrator, session_id.as_deref(), now_ms);
+
                 let entry = self
                     .orchestrators
                     .entry(orch_key)
@@ -550,7 +633,60 @@ impl SwarmTracker {
                         workspace: ws.clone(),
                         ..Default::default()
                     });
-                update_state(entry);
+                entry.name = clean_name.clone();
+                if ws.is_some() {
+                    entry.workspace = ws.clone();
+                }
+                if !status.trim().is_empty() {
+                    entry.status = status.trim().to_string();
+                }
+                if let Some(g) = goal
+                    && !g.trim().is_empty()
+                {
+                    entry.goal = Some(truncate_utf8(g.trim(), 512));
+                }
+                let is_idle = entry.status.eq_ignore_ascii_case("idle");
+                if let Some(t) = active_task
+                    && !t.trim().is_empty()
+                {
+                    entry.active_task = Some(truncate_utf8(t.trim(), 256));
+                } else if is_idle {
+                    entry.active_task = None;
+                }
+                if let Some(d) = detail
+                    && !d.trim().is_empty()
+                {
+                    entry.detail = Some(truncate_utf8(d.trim(), 512));
+                } else if is_idle {
+                    entry.detail = None;
+                }
+                if let Some(sid) = session_id
+                    && !sid.trim().is_empty()
+                {
+                    let clean_sid = truncate_utf8(sid.trim(), 128);
+                    entry.session_id = Some(clean_sid.clone());
+                    if !entry.active_sessions.iter().any(|s| s == &clean_sid) {
+                        entry.active_sessions.push(clean_sid);
+                        if entry.active_sessions.len() > 16 {
+                            entry.active_sessions.remove(0);
+                        }
+                    }
+                }
+                entry.updated_at_ms = entry.updated_at_ms.max(effective_ts);
+                // Mirror the exact canonical Core cleanly so legacy `self.orchestrator` NEVER mixes
+                // `active_sessions` across different projects!
+                self.orchestrator = entry.clone();
+
+                let mut out = event.clone();
+                if let SwarmEvent::OrchestratorPulse {
+                    orchestrator: ref mut o,
+                    ..
+                } = out
+                {
+                    *o = clean_name;
+                }
+                self.prune(now_ms);
+                return Some(out);
             }
             SwarmEvent::Dispatch {
                 ts_ms,
@@ -572,15 +708,9 @@ impl SwarmTracker {
                 ..
             } => {
                 let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
-                let resolved_orch = if !orchestrator.trim().is_empty() && orchestrator != "Orchestrator" {
+                let resolved_orch = if !orchestrator.trim().is_empty() {
                     let (orch_key, clean_name, ws) =
-                        self.resolve_canonical_orch(orchestrator, trace_id.as_deref());
-                    self.orchestrator.name = clean_name.clone();
-                    if ws.is_some() {
-                        self.orchestrator.workspace = ws.clone();
-                    }
-                    self.orchestrator.updated_at_ms =
-                        self.orchestrator.updated_at_ms.max(effective_ts);
+                        self.resolve_canonical_orch(orchestrator, trace_id.as_deref(), now_ms);
                     let entry = self
                         .orchestrators
                         .entry(orch_key)
@@ -593,22 +723,23 @@ impl SwarmTracker {
                     if entry.status.eq_ignore_ascii_case("idle") {
                         entry.status = "active".to_string();
                     }
+                    self.orchestrator = entry.clone();
                     clean_name
                 } else {
                     if self.orchestrator.updated_at_ms == 0 {
                         self.orchestrator.updated_at_ms = effective_ts;
                     }
-                    orchestrator.clone()
+                    if self.orchestrator.status.eq_ignore_ascii_case("idle") {
+                        self.orchestrator.status = "active".to_string();
+                    }
+                    self.orchestrator.name.clone()
                 };
-                if self.orchestrator.status.eq_ignore_ascii_case("idle") {
-                    self.orchestrator.status = "active".to_string();
-                }
 
                 let summary = SwarmRunSummary {
                     request_id: request_id.clone(),
                     correlation_id: correlation_id.clone(),
                     parent_request_id: parent_request_id.clone(),
-                    orchestrator: resolved_orch,
+                    orchestrator: resolved_orch.clone(),
                     agent_name: agent_name.clone(),
                     node: if node.trim().is_empty() {
                         "local".to_string()
@@ -643,6 +774,16 @@ impl SwarmTracker {
                 };
                 self.live_token_acc.remove(request_id);
                 self.runs.insert(request_id.clone(), summary);
+                let mut ev_out = event.clone();
+                if let SwarmEvent::Dispatch {
+                    orchestrator: ref mut o,
+                    ..
+                } = ev_out
+                {
+                    *o = resolved_orch;
+                }
+                self.prune(now_ms);
+                return Some(ev_out);
             }
             SwarmEvent::Token {
                 ts_ms,
@@ -835,6 +976,7 @@ impl SwarmTracker {
             }
         }
         self.prune(now_ms);
+        Some(event.clone())
     }
 
     pub fn snapshot(&mut self, now_ms: i64) -> SwarmSnapshotResponse {
@@ -969,6 +1111,7 @@ impl DaemonState {
         let wake_lock = WakeLockManager::new(wake_mode);
         let registry = ModelRegistry::with_custom_entries(config.custom_aliases.clone());
         let client = reqwest::Client::builder()
+            .user_agent(GATEWAY_USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -1075,17 +1218,20 @@ impl DaemonState {
         self.setup_completed.store(done, Ordering::Relaxed);
     }
 
-    /// Updates the in-memory Swarm tracker and broadcasts the event over `/api/v1/stream`.
+    /// Updates the in-memory Swarm tracker and broadcasts the canonicalized event over `/api/v1/stream`.
+    /// Bare phantom MCP-init events suppressed by the tracker are NOT broadcast to the GUI.
     pub fn record_swarm_event(&self, event: SwarmEvent) {
         let now_ms = now_epoch_ms();
-        {
+        let canonical = {
             let mut tracker = self
                 .hive
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tracker.apply(&event, now_ms);
+            tracker.apply(&event, now_ms)
+        };
+        if let Some(ev) = canonical {
+            let _ = self.events_tx.send(StreamEvent::Swarm { event: ev });
         }
-        let _ = self.events_tx.send(StreamEvent::Swarm { event });
     }
 
     /// Returns the most recently active canonical orchestrator within `max_age_ms`
@@ -2052,5 +2198,124 @@ mod tests {
             tracker.recent_active_orchestrator(t0 + 500, 5_000).as_deref(),
             Some("Antigravity · FuzzerLLM")
         );
+
+        // 6. MCP `report_status` from FuzzerLLM passing bare project name ("FuzzerLLM"),
+        //    parenthesized ("Antigravity (FuzzerLLM)"), or bare harness ("Antigravity")
+        //    MUST merge into the existing canonical Core AND emit rewritten canonical WS events!
+        let ev_ws_only = tracker.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 600,
+                orchestrator: "FuzzerLLM".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("mcp report".to_string()),
+                detail: Some("Workspace-only MCP name".to_string()),
+                session_id: None,
+            },
+            t0 + 600,
+        );
+        assert!(matches!(
+            ev_ws_only,
+            Some(SwarmEvent::OrchestratorPulse { ref orchestrator, .. })
+                if orchestrator == "Antigravity · FuzzerLLM"
+        ));
+
+        let ev_paren = tracker.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 700,
+                orchestrator: "Antigravity (FuzzerLLM)".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("pytest".to_string()),
+                detail: None,
+                session_id: None,
+            },
+            t0 + 700,
+        );
+        assert!(matches!(
+            ev_paren,
+            Some(SwarmEvent::OrchestratorPulse { ref orchestrator, .. })
+                if orchestrator == "Antigravity · FuzzerLLM"
+        ));
+
+        let ev_bare_harness = tracker.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 800,
+                orchestrator: "Antigravity".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("run_command".to_string()),
+                detail: Some("No workspace/session passed".to_string()),
+                session_id: None,
+            },
+            t0 + 800,
+        );
+        assert!(matches!(
+            ev_bare_harness,
+            Some(SwarmEvent::OrchestratorPulse { ref orchestrator, .. })
+                if orchestrator == "Antigravity · FuzzerLLM"
+        ));
+
+        // Bare MCP-init phantom is suppressed from WS broadcast too (`None`)!
+        let ev_phantom = tracker.apply(
+            &SwarmEvent::OrchestratorPulse {
+                ts_ms: t0 + 900,
+                orchestrator: "antigravity-client".to_string(),
+                goal: None,
+                status: "idle".to_string(),
+                active_task: None,
+                detail: Some("MCP client connected".to_string()),
+                session_id: None,
+            },
+            t0 + 900,
+        );
+        assert!(ev_phantom.is_none());
+
+        // 7. Generic HTTP transport dispatches ("curl", "Local Client") MUST attach to
+        //    the active Orchestrator Core rather than spawning separate "curl"/"Local Client" Cores!
+        for (req_id, raw_client) in [("req-curl", "curl"), ("req-local", "Local Client")] {
+            let ev_disp = tracker.apply(
+                &SwarmEvent::Dispatch {
+                    ts_ms: t0 + 950,
+                    request_id: req_id.to_string(),
+                    correlation_id: None,
+                    parent_request_id: None,
+                    orchestrator: raw_client.to_string(),
+                    agent_name: None,
+                    node: "local".to_string(),
+                    backend: BackendKind::LlamaServer,
+                    model: "Qwen3-Coder-32B".to_string(),
+                    asked_model: "local/Qwen3-Coder-32B".to_string(),
+                    task_type: None,
+                    route_reason: None,
+                    attempt: None,
+                    prompt_preview: "test".to_string(),
+                    system_preview: None,
+                    stream: true,
+                    trace_id: None,
+                    span_id: None,
+                },
+                t0 + 950,
+            );
+            assert!(
+                matches!(
+                    ev_disp,
+                    Some(SwarmEvent::Dispatch { ref orchestrator, .. })
+                        if orchestrator == "Antigravity · FuzzerLLM"
+                ),
+                "generic transport client '{raw_client}' should attach to active Core, got {ev_disp:?}"
+            );
+        }
+
+        let snap2 = tracker.snapshot(t0 + 1_000);
+        assert_eq!(
+            snap2.orchestrators.len(),
+            2,
+            "MCP variants and curl/Local Client must NEVER spawn duplicate Cores: {:?}",
+            snap2.orchestrators.iter().map(|o| &o.name).collect::<Vec<_>>()
+        );
+        // Legacy `orchestrator` field must NOT mix `active_sessions` from other projects!
+        assert_eq!(snap2.orchestrator.name, "Antigravity · FuzzerLLM");
+        assert_eq!(snap2.orchestrator.active_sessions, vec!["conv-fuzz".to_string()]);
     }
 }
