@@ -2707,6 +2707,7 @@ impl HiveGraph {
         viewport_center: Vec2,
         selection: &Option<HiveSelection>,
         hovered: &HitTarget,
+        hovered_dock_node: Option<&str>,
     ) -> Vec<ComputedWireGeom> {
         let mut out = Vec::new();
         let zoom = camera.zoom;
@@ -2815,6 +2816,8 @@ impl HiveGraph {
             let alpha = ((travel_t * 4.0).clamp(0.25, 1.0).max(ease_out_cubic(pod.spawn_t))
                 * pod.fade_t)
                 .clamp(0.0, 1.0);
+            let dock_linked = hovered_dock_node
+                .is_some_and(|k| k == pod.node.trim().to_ascii_lowercase());
             out.push(ComputedWireGeom {
                 request_id: pod.primary_run_id.clone(),
                 is_ring2: false,
@@ -2829,7 +2832,9 @@ impl HiveGraph {
                 alpha,
                 phase,
                 is_selected: matches!(selection.as_ref(), Some(HiveSelection::Wire(id)) if id == &pod.primary_run_id),
-                is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &pod.primary_run_id),
+                is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &pod.primary_run_id)
+                    || matches!(hovered, HitTarget::Pod(id) if id == &pod.id)
+                    || dock_linked,
             });
         }
 
@@ -2891,7 +2896,8 @@ impl HiveGraph {
                 alpha,
                 phase,
                 is_selected: matches!(selection.as_ref(), Some(HiveSelection::Wire(id)) if id == &petal.request_id),
-                is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &petal.request_id),
+                is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &petal.request_id)
+                    || matches!(hovered, HitTarget::Petal(id) if id == &petal.request_id),
             });
         }
 
@@ -4533,6 +4539,7 @@ pub fn show_hive_mind_fullscreen(
         viewport_center,
         &state.selection,
         &state.hovered,
+        state.hovered_dock_node.as_deref(),
     );
     let agg = state.active_graph().aggregate_metrics();
 
@@ -5272,6 +5279,21 @@ fn orchestrator_status_presentation(
     }
 }
 
+fn format_core_orchestrator_title(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("Orchestrator".to_string(), None);
+    }
+    if let Some((head, tail)) = trimmed.split_once(" · ") {
+        let h = head.trim();
+        let t = tail.trim();
+        if !h.is_empty() && !t.is_empty() {
+            return (truncate_chars(h, 16), Some(truncate_chars(t, 16)));
+        }
+    }
+    (truncate_chars(trimmed, 16), None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_center_core(
     ui: &mut Ui,
@@ -5467,7 +5489,7 @@ fn draw_center_core(
         return;
     }
 
-    let name_text = truncate_chars(&graph.orchestrator.name, 16);
+    let (name_text, orch_tag) = format_core_orchestrator_title(&graph.orchestrator.name);
     let peer_count = live.hive_connected_peers.len();
 
     let sub_line = if let Some(ref goal) = graph.orchestrator.goal
@@ -5479,6 +5501,11 @@ fn draw_center_core(
         format!(
             "{online_nodes} nodes online · {peer_count} peer{}",
             if peer_count == 1 { "" } else { "s" }
+        )
+    } else if let Some(tag) = orch_tag {
+        format!(
+            "{tag} · {online_nodes} node{}",
+            if online_nodes == 1 { "" } else { "s" }
         )
     } else {
         format!(
@@ -7338,6 +7365,7 @@ struct HiveTooltipContent {
     hint: Option<&'static str>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_hive_hover_tooltip(
     graph: &HiveGraph,
     hovered: &HitTarget,
@@ -7345,6 +7373,9 @@ fn build_hive_hover_tooltip(
     snapshot: Option<&DashboardSnapshot>,
     hovered_dock: Option<&FleetDockEntry>,
     accent: AccentPreset,
+    mode: HiveMode,
+    replay_playing: bool,
+    connected: bool,
 ) -> Option<HiveTooltipContent> {
     if let Some(dock) = hovered_dock {
         let mut status_parts: Vec<String> = Vec::new();
@@ -7445,6 +7476,55 @@ fn build_hive_hover_tooltip(
     }
 
     match hovered {
+        HitTarget::Core => {
+            if matches!(selection, Some(HiveSelection::Core)) {
+                return None;
+            }
+            let agg = graph.aggregate_metrics();
+            let (status_tag, status_col, is_active) = orchestrator_status_presentation(
+                &graph.orchestrator.status,
+                agg.active_routes,
+                mode,
+                replay_playing,
+            );
+            let online_nodes = count_online_nodes(snapshot, connected);
+            let subtitle = if agg.active_routes > 0 {
+                format!(
+                    "{} active route{} · {} · {online_nodes} nodes online",
+                    agg.active_routes,
+                    if agg.active_routes == 1 { "" } else { "s" },
+                    format_compact_tps(agg.aggregate_tps),
+                )
+            } else {
+                format!(
+                    "{online_nodes} node{} online · {} recent route{}",
+                    if online_nodes == 1 { "" } else { "s" },
+                    agg.total_routes,
+                    if agg.total_routes == 1 { "" } else { "s" },
+                )
+            };
+            let detail = graph
+                .orchestrator
+                .active_task
+                .as_deref()
+                .or(graph.orchestrator.goal.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && (is_active || mode == HiveMode::Replay))
+                .map(|s| truncate_chars(s, 96));
+            let hint = if mode == HiveMode::Live && agg.active_routes == 0 {
+                Some("Click for fleet stats & 6H replay")
+            } else {
+                Some("Click to inspect orchestrator")
+            };
+            Some(HiveTooltipContent {
+                color: status_col,
+                tag: status_tag.to_string(),
+                title: truncate_chars(graph.orchestrator.name.trim(), 42),
+                subtitle,
+                detail,
+                hint,
+            })
+        }
         HitTarget::Spark(sid) => {
             if matches!(selection, Some(HiveSelection::Spark(id)) if id == sid) {
                 return None;
@@ -7579,6 +7659,9 @@ fn draw_hive_hover_tooltip(
         live.snapshot.as_ref(),
         hovered_dock.map(|(e, _)| e),
         accent,
+        state.mode,
+        state.replay.playing,
+        live.connected,
     ) else {
         return;
     };
@@ -11649,6 +11732,7 @@ mod tests {
             vp,
             &state.selection,
             &state.hovered,
+            None,
         );
         let first_spark = state.live_graph.ordered_sparks()[0].clone();
         let sp_screen = state.camera.world_to_screen(first_spark.pos, vp);
@@ -11688,6 +11772,7 @@ mod tests {
             vp,
             &state.selection,
             &state.hovered,
+            None,
         );
 
         let core_r = Rect::from_center_size(Vec2::ZERO, CORE_SIZE);
@@ -11984,6 +12069,9 @@ mod tests {
             None,
             None,
             AccentPreset::AppleBlue,
+            HiveMode::Live,
+            false,
+            true,
         )
         .expect("spark tooltip should build");
         assert!(!spark_tip.title.is_empty());
@@ -11997,6 +12085,9 @@ mod tests {
                 None,
                 None,
                 AccentPreset::AppleBlue,
+                HiveMode::Live,
+                false,
+                true,
             )
             .is_none()
         );
@@ -12010,6 +12101,9 @@ mod tests {
             None,
             None,
             AccentPreset::AppleBlue,
+            HiveMode::Live,
+            false,
+            true,
         )
         .expect("petal tooltip should build");
         assert!(!petal_tip.subtitle.is_empty());
@@ -12022,6 +12116,9 @@ mod tests {
             None,
             None,
             AccentPreset::AppleBlue,
+            HiveMode::Live,
+            false,
+            true,
         )
         .expect("wire tooltip should build");
         assert_eq!(wire_tip.tag, "ROUTE");
@@ -12035,6 +12132,9 @@ mod tests {
             None,
             dock_entries.first(),
             AccentPreset::AppleBlue,
+            HiveMode::Live,
+            false,
+            true,
         )
         .expect("dock tooltip should build");
         assert_eq!(dock_tip.tag, "LIVE NODE");
@@ -12229,5 +12329,59 @@ mod tests {
             .next_error_after(first_err.comp_end_s + 1.0)
             .expect("should wrap back to first error");
         assert_eq!(wrapped.span.span_id, "bulk-150");
+    }
+
+    #[test]
+    fn core_title_splits_compound_orchestrator_names_and_builds_core_tooltip_and_wire_link() {
+        assert_eq!(
+            format_core_orchestrator_title("Antigravity · local-orch"),
+            ("Antigravity".to_string(), Some("local-orch".to_string()))
+        );
+        assert_eq!(
+            format_core_orchestrator_title("Antigravity"),
+            ("Antigravity".to_string(), None)
+        );
+        assert_eq!(
+            format_core_orchestrator_title("   "),
+            ("Orchestrator".to_string(), None)
+        );
+
+        let mut state = HiveMindState::default();
+        state.live_graph.orchestrator.name = "Antigravity · local-orch".to_string();
+        let tip = build_hive_hover_tooltip(
+            &state.live_graph,
+            &HitTarget::Core,
+            None,
+            None,
+            None,
+            AccentPreset::default(),
+            HiveMode::Live,
+            false,
+            true,
+        )
+        .expect("hovering unselected Core should build a tooltip");
+        assert_eq!(tip.tag, "IDLE");
+        assert_eq!(tip.title, "Antigravity · local-orch");
+        assert_eq!(tip.hint, Some("Click for fleet stats & 6H replay"));
+
+        // Hovering a Fleet Dock chip cross-highlights the connecting Core -> Pod wire too
+        state.seed_demo_burst();
+        let wires = state.live_graph.build_wire_geometries(
+            HiveCamera::default(),
+            vec2(640.0, 400.0),
+            &None,
+            &HitTarget::Background,
+            Some("nyx"),
+        );
+        let nyx_wire = wires
+            .iter()
+            .find(|w| !w.is_ring2 && w.request_id.contains("nyx"))
+            .expect("demo burst has NYX Ring-1 wire");
+        assert!(nyx_wire.is_hovered, "dock hover should illuminate connecting wire");
+        let local_wire = wires
+            .iter()
+            .find(|w| !w.is_ring2 && w.request_id.contains("local"))
+            .expect("demo burst has local Ring-1 wire");
+        assert!(!local_wire.is_hovered, "unrelated wires should stay unhovered");
     }
 }
