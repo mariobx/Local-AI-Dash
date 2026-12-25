@@ -7890,7 +7890,7 @@ fn draw_right_inspector_panel(
                             &mut pod_run_override,
                             &mut next_stream_filter,
                             &mut copy_payload,
-                            &mut focus_clicked,
+                            &mut action,
                         );
                     }
                     HiveSelection::Petal(req_id) => {
@@ -7912,11 +7912,17 @@ fn draw_right_inspector_panel(
                             &mut pod_run_override,
                             &mut next_stream_filter,
                             &mut copy_payload,
-                            &mut focus_clicked,
+                            &mut action,
                         );
                     }
                     HiveSelection::Spark(spark_id) => {
-                        draw_spark_inspector_body(ui, spark_id, graph, &mut next_selection);
+                        draw_spark_inspector_body(
+                            ui,
+                            spark_id,
+                            graph,
+                            &mut next_selection,
+                            &mut copy_payload,
+                        );
                     }
                 });
         });
@@ -8794,7 +8800,7 @@ fn draw_endpoint_inspector_body(
     pod_run_override: &mut Option<(String, String)>,
     next_stream_filter: &mut Option<InspectorStreamFilter>,
     copy_payload: &mut Option<String>,
-    focus_clicked: &mut bool,
+    action: &mut HiveAction,
 ) {
     let pod = graph.pods.get(ep_id);
     let active_req_id = if let Some(forced) = forced_run_id {
@@ -9067,6 +9073,31 @@ fn draw_endpoint_inspector_body(
         ),
     });
 
+    if run.phase == HivePhase::Error {
+        ui.space(8.0);
+        draw_tinted_card(ui, DOT_BAD, |ui| {
+            let hdr = if run.status_code > 0 {
+                format!("ERROR DIAGNOSTIC · HTTP {}", run.status_code)
+            } else {
+                "ERROR DIAGNOSTIC".to_string()
+            };
+            ui.styled_text(
+                &hdr,
+                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+                DOT_BAD.lerp(TEXT_PRIMARY, 0.25),
+            );
+            ui.space(4.0);
+            ui.styled_text(
+                run.error
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Upstream request failed."),
+                TextStyle::new(11.2).mono(),
+                TEXT_PRIMARY,
+            );
+        });
+    }
+
     // Generous Scannable <think> & Live Output Reader (replaces retired standalone Reader tab!)
     let copyable_output = endpoint_inspector_copy_text(run, stream_filter);
     ui.space(10.0);
@@ -9208,11 +9239,22 @@ fn draw_endpoint_inspector_body(
     let half_w = ((full_w - 6.0) * 0.5).max(80.0);
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
-        if hive_hud_button(ui, "Inspect Wire", Some(SEMANTIC_TEAL), half_w, true, true) {
+        if hive_hud_button(ui, "Inspect Wire", Some(SEMANTIC_TEAL), half_w, true, false) {
             *next_selection = Some(HiveSelection::Wire(run.request_id.clone()));
         }
-        if hive_hud_button(ui, "Focus Node", None, half_w, true, false) {
-            *focus_clicked = true;
+        let has_trace = run.trace_id.is_some();
+        if hive_hud_button(
+            ui,
+            "View in Traces",
+            Some(SEMANTIC_BLUE),
+            half_w,
+            has_trace,
+            has_trace,
+        ) && let Some(ref tid) = run.trace_id
+        {
+            *action = HiveAction::JumpToTrace {
+                trace_id: tid.clone(),
+            };
         }
     });
 }
@@ -9222,6 +9264,7 @@ fn draw_spark_inspector_body(
     spark_id: &str,
     graph: &HiveGraph,
     next_selection: &mut Option<HiveSelection>,
+    copy_payload: &mut Option<String>,
 ) {
     let Some(sp) = graph.sparks.get(spark_id) else {
         ui.styled_text("Spark has faded out.", TextStyle::new(12.0), TEXT_MUTED);
@@ -9293,14 +9336,27 @@ fn draw_spark_inspector_body(
     });
 
     ui.space(12.0);
-    let btn_w = ui.available_width();
-    if hive_hud_button(ui, "Inspect Anchor Node", Some(col), btn_w, true, false) {
-        *next_selection = Some(match &sp.anchor {
-            SparkAnchor::Core => HiveSelection::Core,
-            SparkAnchor::Pod(ep) => HiveSelection::Pod(ep.clone()),
-            SparkAnchor::Petal(rid) => HiveSelection::Petal(rid.clone()),
-        });
-    }
+    let full_w = ui.available_width();
+    let copy_w = 88.0;
+    let anchor_w = (full_w - copy_w - 6.0).max(100.0);
+    let detail_text = if sp.detail.trim().is_empty() {
+        sp.label.clone()
+    } else {
+        sp.detail.clone()
+    };
+    ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        if hive_hud_button(ui, "Inspect Anchor Node", Some(col), anchor_w, true, false) {
+            *next_selection = Some(match &sp.anchor {
+                SparkAnchor::Core => HiveSelection::Core,
+                SparkAnchor::Pod(ep) => HiveSelection::Pod(ep.clone()),
+                SparkAnchor::Petal(rid) => HiveSelection::Petal(rid.clone()),
+            });
+        }
+        if hive_hud_button(ui, "Copy Detail", None, copy_w, true, false) {
+            *copy_payload = Some(detail_text.clone());
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
