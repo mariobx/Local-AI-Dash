@@ -2997,6 +2997,7 @@ pub struct HiveMindState {
     selection: Option<HiveSelection>,
     last_drawn_selection: Option<HiveSelection>,
     hovered: HitTarget,
+    hovered_dock_node: Option<String>,
     drag: Option<DragSession>,
     inspector_stream_filter: InspectorStreamFilter,
 
@@ -3024,6 +3025,7 @@ impl Default for HiveMindState {
             selection: None,
             last_drawn_selection: None,
             hovered: HitTarget::Background,
+            hovered_dock_node: None,
             drag: None,
             inspector_stream_filter: InspectorStreamFilter::Split,
             cooldown_idx: 0, // Flow (4.5s) default
@@ -4826,8 +4828,14 @@ pub fn show_hive_mind_fullscreen(
         if scrub_action != HiveAction::None {
             action = scrub_action;
         }
+        state.hovered_dock_node = None;
     } else {
         hovered_dock = draw_live_fleet_dock(ctx, area, usable_w, glass_mat, state, live);
+        let next_dock = hovered_dock.as_ref().map(|(e, _)| e.node_key.clone());
+        if state.hovered_dock_node != next_dock {
+            state.hovered_dock_node = next_dock;
+            ctx.request_repaint();
+        }
     }
 
     // 6C. Transient Zoom-Level / Return-to-Fit Pill (0px chrome while Auto-Fit is ON!)
@@ -5627,7 +5635,12 @@ fn draw_endpoint_pods(
             pod_micro_footer(&pod.node, pod.brand, live.snapshot.as_ref());
 
         let is_selected = matches!(&state.selection, Some(HiveSelection::Pod(id)) if id == &pod.id);
-        let is_hovered = matches!(&state.hovered, HitTarget::Pod(id) if id == &pod.id);
+        let dock_linked = state
+            .hovered_dock_node
+            .as_deref()
+            .is_some_and(|k| k == pod.node.trim().to_ascii_lowercase());
+        let is_hovered =
+            matches!(&state.hovered, HitTarget::Pod(id) if id == &pod.id) || dock_linked;
 
         let petal_count = graph
             .petals
@@ -5648,6 +5661,8 @@ fn draw_endpoint_pods(
         let pod_id = ui.make_id(("hive_pod_glass", &pod.id));
         let glow_strength = if is_selected {
             0.78
+        } else if dock_linked {
+            0.70
         } else if !phase.is_terminal() {
             0.52 + pod.flash_t * 0.34
         } else {
@@ -7148,6 +7163,19 @@ fn draw_live_fleet_dock(
 
     let mut clicked_pod: Option<(String, Option<Vec2>)> = None;
     let mut hovered_chip: Option<(FleetDockEntry, Rect)> = None;
+    let canvas_hovered_node: Option<String> = match &state.hovered {
+        HitTarget::Pod(ep_id) => state
+            .live_graph
+            .pods
+            .get(ep_id)
+            .map(|p| p.node.trim().to_ascii_lowercase()),
+        HitTarget::Petal(req_id) | HitTarget::Wire(req_id) => state
+            .live_graph
+            .runs
+            .get(req_id)
+            .map(|r| r.node.trim().to_ascii_lowercase()),
+        _ => None,
+    };
 
     Panel::new("hive_live_fleet_dock", dock_rect)
         .corner(Corner::Capsule)
@@ -7183,11 +7211,13 @@ fn draw_live_fleet_dock(
                 let col = chip.entry.color;
                 let active = chip.entry.active_threads > 0;
                 let sel = chip.entry.is_selected;
+                let canvas_linked = canvas_hovered_node.as_deref()
+                    == Some(chip.entry.node_key.as_str());
                 let persistent_down =
                     !chip.entry.online && !chip.entry.ephemeral && chip.entry.primary_pod_id.is_none();
 
-                let fill_col = if sel {
-                    BG_BLACK.lerp(col, 0.24).alpha(0.90)
+                let fill_col = if sel || canvas_linked {
+                    BG_BLACK.lerp(col, if sel { 0.24 } else { 0.20 }).alpha(0.90)
                 } else if active {
                     BG_BLACK.lerp(col, 0.14).alpha(0.84)
                 } else if persistent_down {
@@ -7199,6 +7229,8 @@ fn draw_live_fleet_dock(
                 };
                 let stroke_col = if sel {
                     col.alpha(0.92)
+                } else if canvas_linked {
+                    col.alpha(0.84)
                 } else if active {
                     col.alpha(if resp.hovered { 0.80 } else { 0.52 })
                 } else if chip.entry.primary_pod_id.is_some() {
