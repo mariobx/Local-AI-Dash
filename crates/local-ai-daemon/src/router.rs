@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, FromRequestParts, OriginalUri, State};
+use axum::extract::{ConnectInfo, FromRequestParts, OriginalUri, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
@@ -17,10 +17,11 @@ use local_ai_core::{
     AliasEntryInfo, AliasesResponse, BackendHealth, BackendKind, HealthResponse,
     ModelsListResponse, OpenAiErrorBody, OpenAiErrorResponse, RouteDecision, scan_folder_readiness,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::backends::{backend_base_url, build_remote_unified_models};
+use crate::backends::{REMOTE_PROBE_HEADER, backend_base_url, build_remote_unified_models};
 use crate::otlp::{LlmTraceCollector, parse_incoming_trace_context};
 use crate::state::{ActiveRequestGuard, DaemonState, now_epoch};
 use crate::wakelock::InferenceGuard;
@@ -53,11 +54,26 @@ async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthRes
     })
 }
 
-async fn models_handler(State(state): State<Arc<DaemonState>>) -> Json<ModelsListResponse> {
-    let (probe, remote_nodes) = tokio::join!(
-        state.prober.probe_all(&state.config, false),
-        state.remote_prober.probe_all(&state.config, false),
-    );
+#[derive(Debug, Default, Deserialize)]
+struct ModelsQuery {
+    #[serde(default)]
+    local_only: bool,
+}
+
+async fn models_handler(
+    State(state): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(query): Query<ModelsQuery>,
+) -> Json<ModelsListResponse> {
+    let local_only = query.local_only || headers.contains_key(REMOTE_PROBE_HEADER);
+    let (probe, remote_nodes) = if local_only {
+        (state.prober.probe_all(&state.config, false).await, Vec::new())
+    } else {
+        tokio::join!(
+            state.prober.probe_all(&state.config, false),
+            state.remote_prober.probe_all(&state.config, false),
+        )
+    };
     let mut backends = probe.backend_health_map(&state.config);
     for rnode in &remote_nodes {
         backends.insert(

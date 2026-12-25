@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -499,6 +499,7 @@ impl Default for BackendProber {
 const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_CACHE_TTL: Duration = Duration::from_secs(5);
 const REMOTE_OFFLINE_TTL: Duration = Duration::from_secs(6);
+pub const REMOTE_PROBE_HEADER: &str = "x-local-ai-dash-probe";
 
 #[derive(Debug, Clone)]
 struct RemoteNodeCacheEntry {
@@ -637,17 +638,17 @@ async fn probe_single_remote_node(
     }
     let models_url = format!("{base}/v1/models");
     let start = Instant::now();
-    let req = apply_auth(client.get(&models_url), api_key);
+    let req = apply_auth(
+        client
+            .get(&models_url)
+            .header(REMOTE_PROBE_HEADER, "1"),
+        api_key,
+    );
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
             let latency_ms = round_2(start.elapsed().as_secs_f64() * 1000.0);
             let body = resp.json::<Value>().await.unwrap_or(Value::Null);
-            let (state, _meta) = parse_openai_models_payload(&body);
-            let models: Vec<String> = state
-                .models
-                .into_iter()
-                .filter(|m| !ModelRegistry::is_auxiliary_artifact(m))
-                .collect();
+            let models = parse_remote_models_payload(&body);
             (true, latency_ms, models, None)
         }
         Ok(resp) => {
@@ -671,6 +672,60 @@ async fn probe_single_remote_node(
             (false, 0.0, Vec::new(), Some(reason))
         }
     }
+}
+
+/// Parses a remote `/v1/models` payload while filtering out already-proxied transitive peer
+/// models (preventing mutual `PeerA <-> PeerB` model-list amplification loops) and deduplicating.
+fn parse_remote_models_payload(body: &Value) -> Vec<String> {
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .or_else(|| body.get("models").and_then(Value::as_array));
+
+    let Some(arr) = items else {
+        return Vec::new();
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        // Skip entries that are already proxied from another remote node on the peer.
+        if item
+            .get("node")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        if item
+            .get("owned_by")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("remote"))
+            || item
+                .get("backend")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("remote"))
+        {
+            continue;
+        }
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .or_else(|| item.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if id.is_empty() || ModelRegistry::is_auxiliary_artifact(id) {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    out
 }
 
 /// Converts online remote node models into `UnifiedModelInfo` entries prefixed as
@@ -1553,6 +1608,30 @@ mod tests {
         assert_eq!(
             meta["Qwen4-35B-A3B/UD-Q4_K_XL"].context_length,
             Some(1_048_576)
+        );
+    }
+
+    #[test]
+    fn parse_remote_models_skips_transitive_peer_models_and_deduplicates() {
+        let payload = serde_json::json!({
+            "object": "list",
+            "data": [
+                {"id": "gemma-4-26B-A4B-it", "owned_by": "llama-server", "backend": "llama-server"},
+                {"id": "gemma-4-26B-A4B-it", "owned_by": "llama-server"},
+                {"id": "Ananke/ornith", "owned_by": "remote", "backend": "remote", "node": "Ananke"},
+                {"id": "Ananke/NYX/qwen4", "node": "Ananke"},
+                {"id": "colab/Qwen3.8-27B-Coder390", "owned_by": "remote"},
+                {"id": "ornith-ai/Ornith-1.5-122B", "owned_by": "vllm"},
+                {"id": "mmproj-BF16.gguf", "owned_by": "llama-server"}
+            ]
+        });
+        let models = parse_remote_models_payload(&payload);
+        assert_eq!(
+            models,
+            vec![
+                "gemma-4-26B-A4B-it".to_string(),
+                "ornith-ai/Ornith-1.5-122B".to_string(),
+            ]
         );
     }
 }

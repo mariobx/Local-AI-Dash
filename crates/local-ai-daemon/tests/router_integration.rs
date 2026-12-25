@@ -2158,3 +2158,124 @@ async fn otlp_http_ingest_query_fts_analytics_export_and_prune() {
     assert!(prune.ok);
     assert_eq!(prune.deleted, 1);
 }
+
+#[tokio::test]
+async fn mutual_remote_peer_probe_does_not_amplify_or_reexport_remote_models() {
+    let saw_probe_header = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_hdr_srv = Arc::clone(&saw_probe_header);
+
+    // Mock peer returns both its own local model AND an already-proxied remote model
+    // (simulating an older peer daemon that ignores X-Local-AI-Dash-Probe).
+    let mock_peer = Router::new().route(
+        "/v1/models",
+        get(move |headers: axum::http::HeaderMap| {
+            let saw_hdr_srv = Arc::clone(&saw_hdr_srv);
+            async move {
+                if headers.contains_key("x-local-ai-dash-probe") {
+                    saw_hdr_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "gemma-4-26B-A4B-it", "owned_by": "llama-server", "backend": "llama-server"},
+                        {"id": "Ananke/ornith", "owned_by": "remote", "backend": "remote", "node": "Ananke"},
+                        {"id": "Ananke/NYX/qwen4", "node": "Ananke"}
+                    ]
+                }))
+            }
+        }),
+    );
+    let (mock_peer_url, _p_h) = spawn_axum(mock_peer).await;
+
+    let tmp_dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        models_dir: None,
+        hermes_env_path: tmp_dir.path().join("missing.env"),
+        wake_lock: Some(WakeLockMode::Off),
+        remote_nodes: vec![local_ai_core::RemoteNode {
+            name: "NYX".to_string(),
+            url: mock_peer_url,
+            ephemeral: false,
+            api_key_env: None,
+        }],
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: tmp_dir.path().join("bench.json"),
+            coding_evals_path: tmp_dir.path().join("coding_evals.jsonl"),
+            model_profiles_path: tmp_dir.path().join("profiles.json"),
+            dynamic_nodes_path: tmp_dir.path().join("missing-nodes.json"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("in-memory sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Normal /v1/models includes ONLY the peer's local model (NYX/gemma-4-26B-A4B-it),
+    // never NYX/Ananke/ornith or NYX/Ananke/NYX/qwen4.
+    let body: Value = client
+        .get(format!("{daemon_url}/v1/models"))
+        .send()
+        .await
+        .expect("get /v1/models")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        saw_probe_header.load(std::sync::atomic::Ordering::SeqCst),
+        "RemoteNodeProber must send X-Local-AI-Dash-Probe header"
+    );
+    let remote_ids: Vec<String> = body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter(|m| m.get("node").and_then(Value::as_str) == Some("NYX"))
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(ToString::to_string))
+        .collect();
+    assert_eq!(remote_ids, vec!["NYX/gemma-4-26B-A4B-it".to_string()]);
+
+    // 2. Peer-probe /v1/models (X-Local-AI-Dash-Probe: 1) omits remote nodes entirely.
+    let probe_body: Value = client
+        .get(format!("{daemon_url}/v1/models"))
+        .header("x-local-ai-dash-probe", "1")
+        .send()
+        .await
+        .expect("get probe /v1/models")
+        .json()
+        .await
+        .expect("probe json");
+    let probe_remote_count = probe_body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter(|m| m.get("node").and_then(Value::as_str).is_some())
+        .count();
+    assert_eq!(probe_remote_count, 0);
+
+    // 3. ?local_only=true also omits remote nodes.
+    let local_body: Value = client
+        .get(format!("{daemon_url}/v1/models?local_only=true"))
+        .send()
+        .await
+        .expect("get local_only /v1/models")
+        .json()
+        .await
+        .expect("local_only json");
+    let local_remote_count = local_body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .filter(|m| m.get("node").and_then(Value::as_str).is_some())
+        .count();
+    assert_eq!(local_remote_count, 0);
+}
