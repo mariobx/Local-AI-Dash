@@ -702,6 +702,8 @@ struct HiveGraph {
     node_color_map: HashMap<String, Color>,
     fleet_tps_history: VecDeque<f32>,
     tps_sample_accum: f32,
+    /// Real-event-driven Core dispatch/heartbeat shockwave `(progress 0..1, color)`.
+    core_pulse: Option<(f32, Color)>,
     next_order_idx: u64,
 }
 
@@ -719,6 +721,7 @@ impl Default for HiveGraph {
             node_color_map: HashMap::new(),
             fleet_tps_history: VecDeque::with_capacity(TPS_SPARKLINE_CAP),
             tps_sample_accum: 0.0,
+            core_pulse: None,
             next_order_idx: 1,
         }
     }
@@ -736,6 +739,7 @@ impl HiveGraph {
         self.node_color_map.clear();
         self.fleet_tps_history.clear();
         self.tps_sample_accum = 0.0;
+        self.core_pulse = None;
     }
 
     fn alloc_order(&mut self) -> u64 {
@@ -1075,6 +1079,15 @@ impl HiveGraph {
                     self.orchestrator.session_id = session_id.clone();
                 }
                 self.orchestrator.updated_at_ms = *ts_ms;
+                let (_, pulse_col, active) = orchestrator_status_presentation(
+                    &self.orchestrator.status,
+                    0,
+                    HiveMode::Live,
+                    false,
+                );
+                if active {
+                    self.core_pulse = Some((0.0, pulse_col));
+                }
                 self.maybe_spawn_pulse_spark(*ts_ms, active_task.as_deref(), detail.as_deref());
             }
             HiveEvent::Dispatch {
@@ -1165,6 +1178,7 @@ impl HiveGraph {
                     local_host,
                 );
                 let assigned_color = self.assign_endpoint_color(&clean_node, brand);
+                self.core_pulse = Some((0.0, assigned_color));
 
                 let resolved_parent = parent_request_id
                     .as_deref()
@@ -2178,6 +2192,16 @@ impl HiveGraph {
         let pos_k = 1.0 - (-dt * 11.5).exp();
         let spawn_step = dt * 4.4;
         let flash_decay = dt * 1.45;
+
+        // 0. Advance real-event Core dispatch/heartbeat shockwave ring
+        if let Some((ref mut t, _)) = self.core_pulse {
+            *t += dt / 0.68;
+            if *t >= 1.0 {
+                self.core_pulse = None;
+            } else {
+                needs_fast_repaint = true;
+            }
+        }
 
         // 1. Advance traveling route beams (`travel_t: 0..1`) & flying Liquid Glass Prompt Capsules
         let mut arrived_rids: Vec<String> = Vec::new();
@@ -5042,6 +5066,36 @@ fn draw_spark_tethers(
 // Pass 3 + 4A: Center Orchestrator Core (Real Fleet Share Segmented Ring)
 // ---------------------------------------------------------------------------
 
+fn orchestrator_status_presentation(
+    raw_status: &str,
+    active_routes: usize,
+    mode: HiveMode,
+    replay_playing: bool,
+) -> (&'static str, Color, bool) {
+    if mode == HiveMode::Replay {
+        return if replay_playing {
+            ("REPLAYING", SEMANTIC_TEAL, true)
+        } else {
+            ("PAUSED", SEMANTIC_TEAL, false)
+        };
+    }
+    let st = raw_status.trim().to_ascii_lowercase();
+    match st.as_str() {
+        "verifying" | "testing" | "validating" | "verify" => ("VERIFYING", SEMANTIC_TEAL, true),
+        "planning" | "thinking" | "reasoning" | "plan" => ("PLANNING", SEMANTIC_PURPLE, true),
+        "triage" | "auditing" | "reviewing" | "audit" => ("TRIAGE", SEMANTIC_AMBER, true),
+        "error" | "failed" | "blocked" => ("ERROR", DOT_BAD, true),
+        "" | "idle" | "done" | "ready" | "standby" => {
+            if active_routes > 0 {
+                ("ORCHESTRATING", DOT_OK, true)
+            } else {
+                ("IDLE", DOT_IDLE, false)
+            }
+        }
+        _ => ("ORCHESTRATING", DOT_OK, true),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_center_core(
     ui: &mut Ui,
@@ -5062,9 +5116,12 @@ fn draw_center_core(
         return;
     }
 
-    let is_active = agg.active_routes > 0
-        || graph.orchestrator.status.eq_ignore_ascii_case("active")
-        || graph.orchestrator.status.eq_ignore_ascii_case("orchestrating");
+    let (status_text, status_col, is_active) = orchestrator_status_presentation(
+        &graph.orchestrator.status,
+        agg.active_routes,
+        state.mode,
+        state.replay.playing,
+    );
     let is_selected = state.selection == Some(HiveSelection::Core);
     let is_hovered = state.hovered == HitTarget::Core;
 
@@ -5136,11 +5193,17 @@ fn draw_center_core(
                 cursor += sweep + gap;
             }
         } else {
-            let idle_alpha = 0.20 + breathe * 0.14;
+            let idle_alpha = if is_active {
+                0.38 + breathe * 0.22
+            } else {
+                0.20 + breathe * 0.14
+            };
             let tick_count = online_nodes.clamp(1, 8);
             let tick_step = TAU / tick_count as f32;
             let tick_sweep = (0.18_f32).min(tick_step * 0.35);
-            let idle_col = if accent.is_monochrome() {
+            let idle_col = if is_active {
+                status_col.alpha(idle_alpha)
+            } else if accent.is_monochrome() {
                 Color::white(idle_alpha)
             } else {
                 accent.accent_color().alpha(idle_alpha)
@@ -5159,6 +5222,33 @@ fn draw_center_core(
             }
         }
 
+        // Real-event expanding shockwave ring on Orchestrator dispatch / semantic heartbeat
+        if let Some((pulse_t, pulse_col)) = graph.core_pulse {
+            let t = pulse_t.clamp(0.0, 1.0);
+            let wave_r = ring_r + ease_out_cubic(t) * 34.0 * z;
+            let fade = (1.0 - t).powi(2);
+            if fade > 0.02 {
+                p.arc(
+                    c,
+                    wave_r,
+                    (3.6 * z).max(1.4),
+                    0.0,
+                    TAU,
+                    pulse_col.alpha(0.18 * fade),
+                    pulse_col.alpha(0.18 * fade),
+                );
+                p.arc(
+                    c,
+                    wave_r,
+                    (1.3 * z).max(0.8),
+                    0.0,
+                    TAU,
+                    pulse_col.lerp(Color::WHITE, 0.35).alpha(0.58 * fade),
+                    pulse_col.lerp(Color::WHITE, 0.35).alpha(0.58 * fade),
+                );
+            }
+        }
+
         let border_col = if is_selected {
             if accent.is_monochrome() {
                 TEXT_PRIMARY.alpha(0.85)
@@ -5168,7 +5258,7 @@ fn draw_center_core(
         } else if is_hovered {
             BORDER_STRONG
         } else if is_active {
-            Color::white(0.32)
+            status_col.lerp(Color::WHITE, 0.55).alpha(0.42)
         } else {
             BORDER
         };
@@ -5185,24 +5275,6 @@ fn draw_center_core(
         return;
     }
 
-    let status_text = if state.mode == HiveMode::Replay {
-        if state.replay.playing {
-            "REPLAYING"
-        } else {
-            "PAUSED"
-        }
-    } else if is_active {
-        "ORCHESTRATING"
-    } else {
-        "IDLE"
-    };
-    let status_col = if state.mode == HiveMode::Replay {
-        SEMANTIC_TEAL
-    } else if is_active {
-        DOT_OK
-    } else {
-        DOT_IDLE
-    };
     let name_text = truncate_chars(&graph.orchestrator.name, 16);
     let peer_count = live.hive_connected_peers.len();
 
@@ -7671,7 +7743,15 @@ fn draw_right_inspector_panel(
                 .fade(10.0, 10.0)
                 .show(ui, |ui| match &active_sel {
                     HiveSelection::Core => {
-                        draw_core_inspector_body(ui, graph, live, agg, &mut next_selection);
+                        draw_core_inspector_body(
+                            ui,
+                            graph,
+                            live,
+                            agg,
+                            state.mode,
+                            state.replay.playing,
+                            &mut next_selection,
+                        );
                     }
                     HiveSelection::Wire(req_id) => {
                         draw_wire_inspector_body(
@@ -7762,10 +7842,16 @@ fn draw_core_inspector_body(
     graph: &HiveGraph,
     live: &LiveDataState,
     agg: FleetAggregate,
+    mode: HiveMode,
+    replay_playing: bool,
     next_selection: &mut Option<HiveSelection>,
 ) {
-    let is_active = agg.active_routes > 0
-        || graph.orchestrator.status.eq_ignore_ascii_case("active");
+    let (status_lbl, status_col, is_active) = orchestrator_status_presentation(
+        &graph.orchestrator.status,
+        agg.active_routes,
+        mode,
+        replay_playing,
+    );
 
     ui.styled_text(
         &graph.orchestrator.name,
@@ -7776,12 +7862,7 @@ fn draw_core_inspector_body(
 
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
-        draw_rfc_pill(
-            ui,
-            if is_active { "ORCHESTRATING" } else { "IDLE" },
-            Some(if is_active { DOT_OK } else { DOT_IDLE }),
-            is_active,
-        );
+        draw_rfc_pill(ui, status_lbl, Some(status_col), is_active);
         if let Some(ref sid) = graph.orchestrator.session_id {
             draw_rfc_pill(ui, &truncate_chars(sid, 18), None, false);
         }
@@ -11270,5 +11351,56 @@ mod tests {
         // Pod 1 stays on the left half-plane from count=2 -> count=3
         assert!(ring1_angle(1, 2).cos() < -0.5);
         assert!(ring1_angle(1, 3).cos() < -0.5);
+    }
+
+    #[test]
+    fn orchestrator_status_and_core_pulse_reflect_real_lifecycle_events() {
+        assert_eq!(
+            orchestrator_status_presentation("verifying", 0, HiveMode::Live, false),
+            ("VERIFYING", SEMANTIC_TEAL, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("planning", 0, HiveMode::Live, false),
+            ("PLANNING", SEMANTIC_PURPLE, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("triage", 0, HiveMode::Live, false),
+            ("TRIAGE", SEMANTIC_AMBER, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("error", 0, HiveMode::Live, false),
+            ("ERROR", DOT_BAD, true)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("idle", 0, HiveMode::Live, false),
+            ("IDLE", DOT_IDLE, false)
+        );
+        assert_eq!(
+            orchestrator_status_presentation("idle", 2, HiveMode::Live, false),
+            ("ORCHESTRATING", DOT_OK, true)
+        );
+
+        let mut state = HiveMindState::default();
+        assert!(state.live_graph.core_pulse.is_none());
+        state.live_graph.ingest_event(
+            &HiveEvent::OrchestratorPulse {
+                ts_ms: 100,
+                orchestrator: "Antigravity".to_string(),
+                goal: Some("Verify tests".to_string()),
+                status: "verifying".to_string(),
+                active_task: Some("pytest".to_string()),
+                detail: None,
+                session_id: None,
+            },
+            None,
+        );
+        assert!(state.live_graph.core_pulse.is_some());
+        for _ in 0..20 {
+            state.tick(0.05, None);
+        }
+        assert!(
+            state.live_graph.core_pulse.is_none(),
+            "core pulse shockwave should decay cleanly after 0.68s"
+        );
     }
 }
