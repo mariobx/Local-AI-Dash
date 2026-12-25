@@ -505,28 +505,23 @@ impl SwarmOrchestratorState {
         }
     }
 
-    /// Returns whichever subtitle happened most recently: explicit `report_status` (preferred on
-    /// tie) or the last distinct user prompt sent.
+    /// Returns the last explicit `report_status` whenever one has been sent, staying on it across
+    /// subsequent hook/cron prompts; falls back to the last prompt / goal if no `report_status`
+    /// has been emitted yet.
     pub fn hero_subtitle(&self) -> Option<&str> {
-        let rep = self.status_report.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let prm = self
-            .last_prompt
+        if let Some(rep) = self
+            .status_report
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(rep);
+        }
+        self.last_prompt
             .as_deref()
             .or(self.goal.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match (rep, prm) {
-            (Some(r), Some(p)) => {
-                if self.status_report_ts_ms >= self.last_prompt_ts_ms {
-                    Some(r)
-                } else {
-                    Some(p)
-                }
-            }
-            (Some(r), None) => Some(r),
-            (None, Some(p)) => Some(p),
-            (None, None) => None,
-        }
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -882,13 +877,13 @@ mod tests {
     }
 
     #[test]
-    fn hero_subtitle_prefers_report_status_until_new_user_prompt_arrives() {
+    fn hero_subtitle_stays_on_report_status_and_falls_back_to_last_prompt() {
         let mut st = SwarmOrchestratorState::default();
-        // 1. User sends initial prompt via PreInvocation hook -> shown on Core.
+        // 1. Before any report_status, falls back to the last prompt sent.
         st.record_pulse_subtitle(100, Some("Build Task Orbs"), Some("Reasoning next step"), None);
         assert_eq!(st.hero_subtitle(), Some("Build Task Orbs"));
 
-        // 2. Orchestrator emits explicit report_status -> overrides Core subtitle.
+        // 2. Explicit report_status takes over on the Core.
         st.record_pulse_subtitle(
             200,
             Some("Build Task Orbs"),
@@ -897,12 +892,15 @@ mod tests {
         );
         assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
 
-        // 3. Subsequent tool hook carries same old lastUserInput -> MUST NOT clobber report_status!
+        // 3. Subsequent tool hooks AND new prompts/crons keep the last sent report_status!
         st.record_pulse_subtitle(300, Some("Build Task Orbs"), Some("read_file"), Some("render.rs"));
         assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
 
-        // 4. User sends a BRAND NEW prompt -> takes over until next report_status!
-        st.record_pulse_subtitle(400, Some("Now push to GitHub"), Some("Reasoning next step"), None);
-        assert_eq!(st.hero_subtitle(), Some("Now push to GitHub"));
+        st.record_pulse_subtitle(400, Some("Log Scanner (5m)"), Some("Reasoning next step"), None);
+        assert_eq!(st.hero_subtitle(), Some("Wiring curved Bezier Task Cards"));
+
+        // 4. Next explicit report_status updates it cleanly.
+        st.record_pulse_subtitle(500, Some("Build Task Orbs"), Some("Deployed & verified"), None);
+        assert_eq!(st.hero_subtitle(), Some("Deployed & verified"));
     }
 }
