@@ -6,8 +6,9 @@ use rust_glass::prelude::*;
 
 use crate::client::LiveDataState;
 use crate::theme::{
-    BG_ACTIVE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, BORDER_SUBTLE, DOT_BAD, DOT_IDLE,
-    DOT_OK, SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, truncate_chars,
+    BG_ACTIVE, BG_ELEVATED, BORDER_STRONG, BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_OK,
+    SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_glass_card_frame,
+    truncate_chars,
 };
 
 struct FleetNodePill {
@@ -204,8 +205,7 @@ pub fn draw_fleet_strip(
 
     {
         let mut p = ui.painter();
-        p.fill(strip_rect, 10.0, BG_SURFACE);
-        p.stroke(strip_rect, 10.0, 1.0, BORDER);
+        draw_glass_card_frame(&mut p, strip_rect, 10.0, false);
         p.text(
             vec2(
                 strip_rect.min.x + 10.0,

@@ -22,7 +22,6 @@ use crate::tabs::models_settings::{
 };
 use crate::tabs::performance::{PerfTabState, show_performance_tab};
 use crate::tabs::slots::{SlotsTabState, show_slots_tab};
-use crate::tabs::token_peek::{TokenPeekTabState, show_token_peek_fullscreen};
 use crate::tabs::traces::{TracesTabState, show_traces_tab};
 use crate::theme::{
     AccentPreset, BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, TEXT_MUTED, TEXT_PRIMARY,
@@ -48,9 +47,7 @@ pub struct DashApp {
     appearance: UiAppearanceState,
     perf_state: PerfTabState,
     slots_state: SlotsTabState,
-    peek_state: TokenPeekTabState,
     hive_state: HiveMindState,
-    peek_hive_mode: bool,
     models_state: ModelsSettingsState,
     bench_state: BenchTabState,
     traces_state: TracesTabState,
@@ -92,9 +89,7 @@ impl DashApp {
             appearance,
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
-            peek_state: TokenPeekTabState::default(),
             hive_state: HiveMindState::default(),
-            peek_hive_mode: true,
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
             traces_state: TracesTabState::default(),
@@ -128,9 +123,7 @@ impl DashApp {
             appearance: UiAppearanceState::default(),
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
-            peek_state: TokenPeekTabState::default(),
             hive_state,
-            peek_hive_mode: false,
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
             traces_state: TracesTabState::default(),
@@ -140,16 +133,17 @@ impl DashApp {
         }
     }
 
-    pub fn set_peek_hive_mode(&mut self, hive: bool) {
-        self.peek_hive_mode = hive;
-    }
-
     pub fn hive_reset_idle(&mut self) {
         self.hive_state = HiveMindState::default();
     }
 
     pub fn hive_seed_demo_burst(&mut self) {
         self.hive_state.seed_demo_burst();
+    }
+
+    pub fn hive_enter_replay_demo(&mut self) {
+        let live = self.current_live_state();
+        self.hive_state.enter_replay_mode_for_demo(&live);
     }
 
     pub fn hive_select_core(&mut self) {
@@ -303,7 +297,7 @@ impl App for DashApp {
             self.appearance.reduce_transparency,
         );
 
-        // 2. Main workspace — Peek (Hive Mind / Reader) takes the full viewport; other tabs use ScrollArea.
+        // 2. Main workspace — Hive (Live / Replay) takes the full viewport; other tabs use ScrollArea.
         if self.selected_tab == 1 {
             let peek_rect = rect(
                 pad_x,
@@ -311,41 +305,22 @@ impl App for DashApp {
                 screen.width() - pad_x * 2.0,
                 (screen.height() - header_h - 30.0).max(200.0),
             );
-            if self.peek_hive_mode {
-                match show_hive_mind_fullscreen(
-                    ctx,
-                    peek_rect,
-                    header_mat,
-                    self.appearance.accent_preset,
-                    &mut self.hive_state,
-                    &live,
-                ) {
-                    HiveAction::None => {}
-                    HiveAction::SwitchToReader { pinned_stream } => {
-                        self.peek_hive_mode = false;
-                        if let Some(stream) = pinned_stream {
-                            self.peek_state.selected_source_model = Some(stream);
-                            self.peek_state.paused = false;
-                            self.peek_state.scroll_from_bottom = 0.0;
-                        }
-                    }
-                    HiveAction::JumpToTrace { trace_id } => {
-                        self.selected_tab = 5;
-                        self.traces_state.selected_trace_id = Some(trace_id.clone());
-                        pending_cmds.push(ClientCommand::FetchTraceDetail(trace_id));
-                    }
+            match show_hive_mind_fullscreen(
+                ctx,
+                peek_rect,
+                header_mat,
+                self.appearance.accent_preset,
+                &mut self.hive_state,
+                &live,
+            ) {
+                HiveAction::None => {}
+                HiveAction::JumpToTrace { trace_id } => {
+                    self.selected_tab = 5;
+                    self.traces_state.selected_trace_id = Some(trace_id.clone());
+                    pending_cmds.push(ClientCommand::FetchTraceDetail(trace_id));
                 }
-            } else {
-                show_token_peek_fullscreen(
-                    ctx,
-                    peek_rect,
-                    header_mat,
-                    &mut self.peek_state,
-                    &live,
-                );
-                if self.peek_state.switch_to_hive_requested {
-                    self.peek_state.switch_to_hive_requested = false;
-                    self.peek_hive_mode = true;
+                HiveAction::FetchReplayTraces { since_ms } => {
+                    pending_cmds.push(ClientCommand::FetchReplayTraces { since_ms });
                 }
             }
         } else {
@@ -400,7 +375,7 @@ impl App for DashApp {
             .unwrap_or(0);
         let tabs: [(Icon, &str, Option<usize>); TAB_COUNT] = [
             (Icon::Flash, "Slots", Some(slots_count)),
-            (Icon::Eye, "Peek", None),
+            (Icon::Eye, "Hive", None),
             (Icon::Sliders, "Performance", None),
             (Icon::Layers, "Models", Some(models_count)),
             (Icon::Star, "Benchmarks", Some(bench_count)),
@@ -864,32 +839,6 @@ impl App for DashApp {
             }
         }
         // Dispatch UI side effects cleanly outside borrow closures
-        if let Some(target_model) = self.peek_state.clear_peek_requested.take() {
-            if let Some(ref client) = self.client {
-                match target_model {
-                    Some(ref m) => client.clear_peek_model(m),
-                    None => client.clear_peek(),
-                }
-            } else if let Some(ref mut demo) = self.demo_state {
-                if let Some(ref m) = target_model {
-                    demo.peek_buffers.remove(m);
-                    demo.peek_model_tps.remove(m);
-                    demo.peek_labels.remove(m);
-                    demo.peek_nodes.remove(m);
-                    if demo.peek_model == *m {
-                        demo.peek_buffer.clear();
-                        demo.peek_tps = 0.0;
-                    }
-                } else {
-                    demo.peek_buffer.clear();
-                    demo.peek_tps = 0.0;
-                    demo.peek_buffers.clear();
-                    demo.peek_model_tps.clear();
-                    demo.peek_labels.clear();
-                    demo.peek_nodes.clear();
-                }
-            }
-        }
         if let Some(win) = pending_window {
             pending_cmds.push(ClientCommand::FetchHistory(win));
         }
@@ -1920,6 +1869,38 @@ Verification passed across **all 11 local models** with zero memory growth and l
             output_per_1m_usd: t.output_per_1m_usd,
         })
         .collect();
+    let mut demo_replay_spans = demo_summaries.clone();
+    demo_replay_spans.push(LlmSpanSummary {
+        span_id: "a1b2c3d400000004".to_string(),
+        trace_id: "00112233445566778899aabbccddeeff".to_string(),
+        parent_span_id: None,
+        span_name: "ChatCompletion".to_string(),
+        span_kind: "LLM".to_string(),
+        project_name: "Antigravity".to_string(),
+        started_at_ms: demo_trace_ts + 4_200,
+        ended_at_ms: demo_trace_ts + 6_100,
+        latency_ms: 1900.0,
+        ttft_ms: Some(210.0),
+        decode_tps: Some(86.4),
+        node: "kimi".to_string(),
+        provider: "remote:kimi".to_string(),
+        model: "k3.1-pro".to_string(),
+        asked_model: "kimi/k3.1-pro".to_string(),
+        status_code: Some(200),
+        status_ok: true,
+        error_message: None,
+        prompt_tokens: 2_100,
+        completion_tokens: 490,
+        reasoning_tokens: 160,
+        total_tokens: 2_590,
+        has_reasoning: true,
+        has_tool_calls: false,
+        source: "proxy".to_string(),
+        input_preview: "Review cross-PC WebSocket deduplication edge cases.".to_string(),
+        output_preview: "Deduplication via X-Hive-Correlation-Id cleanly prevents double counting across peer hops.".to_string(),
+    });
+    demo_replay_spans.sort_by_key(|s| s.started_at_ms);
+
     let traces_list = Some(TracesListResponse {
         total: 42,
         limit: 100,
@@ -2068,6 +2049,8 @@ Verification passed across **all 11 local models** with zero memory growth and l
         status_toast: None,
         active_node_name: "Local".to_string(),
         active_node_url: "http://127.0.0.1:11435".to_string(),
+        hive_replay_spans: demo_replay_spans,
+        hive_replay_gen: 1,
         ..Default::default()
     }
 }

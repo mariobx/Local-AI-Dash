@@ -221,7 +221,7 @@ impl App for MeasureTabsApp {
         }
         let tabs: [(Icon, &str, Option<usize>); 6] = [
             (Icon::Flash, "Slots", Some(4)),
-            (Icon::Eye, "Peek", None),
+            (Icon::Eye, "Hive", None),
             (Icon::Sliders, "Performance", None),
             (Icon::Layers, "Models", Some(9)),
             (Icon::Star, "Benchmarks", Some(7)),
@@ -254,20 +254,6 @@ fn render_all_tabs_themes_and_compact_size() {
     let (out_dir, _tmp_guard) = screenshot_output_dir();
     let cases = [
         ("tab_0_slots.png", 0, AccentPreset::ProMonochrome, 1280, 800),
-        (
-            "tab_1_peek.png",
-            1,
-            AccentPreset::ProMonochrome,
-            1280,
-            800,
-        ),
-        (
-            "tab_1_peek_960x640.png",
-            1,
-            AccentPreset::ProMonochrome,
-            960,
-            640,
-        ),
         (
             "tab_2_performance.png",
             2,
@@ -405,10 +391,12 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     let (width, height) = (1280u32, 800u32);
 
     // Capture reference frames for each tab via direct DashApp initialization.
+    // Put Hive (tab 1) in calm idle mode so cross-tab pixel diffs stay deterministic.
     let mut refs: Vec<Vec<u8>> = Vec::with_capacity(6);
     for tab in 0..6 {
         let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
         let mut app = DashApp::with_demo_data(tab);
+        app.hive_reset_idle();
         app.set_accent_preset(AccentPreset::ProMonochrome);
         app.setup(&mut h.ctx);
         h.settle(&mut app, 2.0);
@@ -435,6 +423,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
 
     let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
     let mut app = DashApp::with_demo_data(0);
+    app.hive_reset_idle();
     app.set_accent_preset(AccentPreset::ProMonochrome);
     app.setup(&mut h.ctx);
     h.settle(&mut app, 2.0);
@@ -455,7 +444,7 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
     };
 
     let sequence = [
-        (1usize, "Peek", 0usize),
+        (1usize, "Hive", 0usize),
         (2usize, "Performance", 1usize),
         (3usize, "Models", 2usize),
         (4usize, "Benchmarks", 3usize),
@@ -539,51 +528,6 @@ fn interactive_top_tab_bar_switching_and_no_bottom_bar() {
 }
 
 #[test]
-fn render_peek_scrolled_with_scrollbar() {
-    let (out_dir, _tmp_guard) = screenshot_output_dir();
-    let (width, height) = (1280u32, 800u32);
-    let mut h = Headless::new(width, height, 1.0).expect("headless GPU host");
-    let mut app = DashApp::with_demo_data(1);
-    app.set_accent_preset(AccentPreset::ProMonochrome);
-    app.setup(&mut h.ctx);
-    h.settle(&mut app, 2.0);
-    let before = h.pixels();
-
-    // Move cursor onto the Peek stage and scroll up toward earlier thinking/code.
-    h.step(
-        &mut app,
-        1.0 / 60.0,
-        &[Event::PointerMoved(vec2(640.0, 420.0))],
-    );
-    for _ in 0..6 {
-        h.step(
-            &mut app,
-            1.0 / 60.0,
-            &[Event::Scroll(vec2(0.0, 120.0))],
-        );
-    }
-    h.settle(&mut app, 2.0);
-    let wants_repaint = h.ctx.wants_repaint();
-    let after = h.pixels();
-    let changed = diff_fraction(&before, &after);
-    assert!(
-        changed > 0.01,
-        "Expected wheel scroll on Peek stage to shift content (diff={changed:.4})"
-    );
-    assert_oled_black_gutters("tab_1_peek_scrolled.png", &after, width, height);
-    let out_path = out_dir.join("tab_1_peek_scrolled.png");
-    let (luma_mean, luma_std, luma_min, luma_max, distinct_colors) =
-        save_and_verify_png(&out_path, width, height, &after);
-    println!(
-        "RENDERED tab_1_peek_scrolled.png ({width}x{height}): diff={changed:.3} mean={luma_mean:.2} std={luma_std:.2} range=[{luma_min},{luma_max}] distinct>={distinct_colors} wants_repaint={wants_repaint}"
-    );
-    assert!(
-        !wants_repaint,
-        "Runaway repaint detected on tab_1_peek_scrolled.png"
-    );
-}
-
-#[test]
 fn render_benchmarks_expanded_task_drawer() {
     let (out_dir, _tmp_guard) = screenshot_output_dir();
     let (width, height) = (1280u32, 800u32);
@@ -626,14 +570,13 @@ fn render_benchmarks_expanded_task_drawer() {
 fn render_hive_mind_all_states_and_inspectors() {
     let (out_dir, _tmp_guard) = screenshot_output_dir();
 
-    // 1. Active multi-node + subagent petals Hive Mind at 1280x800 & 960x640
+    // 1. Active multi-node + 4-thread filaments + brand emblems + flying prompt + sparks at 1280x800 & 960x640
     for (name, w, h) in [
         ("hive_active_1280x800.png", 1280u32, 800u32),
         ("hive_active_960x640.png", 960u32, 640u32),
     ] {
         let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
         let mut app = DashApp::with_demo_data(1);
-        app.set_peek_hive_mode(true);
         app.set_accent_preset(AccentPreset::ProMonochrome);
         app.setup(&mut host.ctx);
         for _ in 0..24 {
@@ -653,7 +596,6 @@ fn render_hive_mind_all_states_and_inspectors() {
         let (w, h) = (1280u32, 800u32);
         let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
         let mut app = DashApp::with_demo_data(1);
-        app.set_peek_hive_mode(true);
         app.hive_reset_idle();
         app.set_accent_preset(AccentPreset::ProMonochrome);
         app.setup(&mut host.ctx);
@@ -669,7 +611,27 @@ fn render_hive_mind_all_states_and_inspectors() {
         );
     }
 
-    // 3. All 3 Click-Everywhere Right-Side Liquid Glass Inspectors (Core, Wire, Pod)
+    // 3. Quick-Timelapse Replay mode with slim 38pt floating Liquid Glass scrubber
+    {
+        let (w, h) = (1280u32, 800u32);
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = DashApp::with_demo_data(1);
+        app.hive_enter_replay_demo();
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..28 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let rgba = host.pixels();
+        assert_oled_black_gutters("hive_replay_scrubber.png", &rgba, w, h);
+        let out_path = out_dir.join("hive_replay_scrubber.png");
+        let (mean, std, min_l, max_l, distinct) = save_and_verify_png(&out_path, w, h, &rgba);
+        println!(
+            "RENDERED hive_replay_scrubber.png ({w}x{h}): mean={mean:.2} std={std:.2} range=[{min_l},{max_l}] distinct>={distinct}"
+        );
+    }
+
+    // 4. All 3 Click-Everywhere Right-Side Liquid Glass Inspectors (Core, Wire, Pod)
     type SelectFn = fn(&mut DashApp);
     let inspector_cases: [(&str, SelectFn); 3] = [
         ("hive_inspector_core.png", DashApp::hive_select_core),
@@ -681,7 +643,6 @@ fn render_hive_mind_all_states_and_inspectors() {
         let (w, h) = (1280u32, 800u32);
         let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
         let mut app = DashApp::with_demo_data(1);
-        app.set_peek_hive_mode(true);
         select_fn(&mut app);
         app.set_accent_preset(AccentPreset::ProMonochrome);
         app.setup(&mut host.ctx);
@@ -705,19 +666,17 @@ fn render_hive_mind_all_states_and_inspectors() {
         prev_pixels = Some(rgba);
     }
 
-    // 4. Interactive pan & zoom camera check on Hive canvas
+    // 5. Interactive pan & zoom camera check on Hive canvas (verifies Auto-Fit yields on manual zoom)
     {
         let (w, h) = (1280u32, 800u32);
         let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
         let mut app = DashApp::with_demo_data(1);
-        app.set_peek_hive_mode(true);
         app.set_accent_preset(AccentPreset::ProMonochrome);
         app.setup(&mut host.ctx);
         for _ in 0..16 {
             host.step(&mut app, 1.0 / 60.0, &[]);
         }
         let before = host.pixels();
-        // Scroll-zoom in at canvas center and drag pan.
         host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(vec2(640.0, 440.0))]);
         for _ in 0..4 {
             host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0.0, 120.0))]);

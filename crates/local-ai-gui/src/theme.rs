@@ -291,6 +291,13 @@ pub fn draw_ambient_backdrop(ctx: &mut Context, preset: AccentPreset) {
             1.0,
             Color::white(0.06),
         );
+
+        // Restrained interior architectural light ribs (strictly away from OLED black gutters)
+        // so frosted Liquid Glass cards across every tab refract crisp specular rim highlights.
+        let rib_upper = Rect::from_center_size(vec2(w * 0.34, h * 0.36), vec2(w * 0.46, 36.0));
+        p.shadow(rib_upper, Corner::Capsule, 110.0, Color::white(0.045));
+        let rib_lower = Rect::from_center_size(vec2(w * 0.68, h * 0.72), vec2(w * 0.42, 34.0));
+        p.shadow(rib_lower, Corner::Capsule, 110.0, Color::white(0.038));
     } else {
         let accent = preset.accent_color();
         let secondary = preset.secondary_glow();
@@ -305,6 +312,12 @@ pub fn draw_ambient_backdrop(ctx: &mut Context, preset: AccentPreset) {
 
         let right_edge = Rect::from_center_size(vec2(w + 20.0, 68.0), vec2(w * 0.26, h * 0.22));
         p.shadow(right_edge, Corner::Capsule, 180.0, secondary.alpha(0.08));
+
+        // Subtle interior ambient ribs for workspace glass card refraction.
+        let rib_upper = Rect::from_center_size(vec2(w * 0.35, h * 0.38), vec2(w * 0.44, 34.0));
+        p.shadow(rib_upper, Corner::Capsule, 120.0, accent.alpha(0.055));
+        let rib_lower = Rect::from_center_size(vec2(w * 0.66, h * 0.74), vec2(w * 0.40, 32.0));
+        p.shadow(rib_lower, Corner::Capsule, 120.0, secondary.alpha(0.045));
 
         p.line(
             vec2(0.0, 0.5),
@@ -537,13 +550,48 @@ pub fn draw_header_stat_pill(
     p.text(vec2(x, cy - v_lay.size.y * 0.5), &v_lay, value_color);
 }
 
-/// Paints an elevated `#121214` (or active `#242428`) card frame with `1pt` hairline border.
-pub fn draw_surface_card_frame(p: &mut Painter<'_>, rect: Rect, radius: f32, active: bool) {
+/// Returns a refined dark OLED frosted Liquid Glass material tuned for dashboard cards,
+/// fleet strips, chart surfaces, and inspector tiles (respects `reduce_transparency` inside `Painter::glass`).
+pub fn card_glass_material(active: bool) -> Material {
+    let mut m = Material::REGULAR;
+    m.blur = if active { 18.0 } else { 15.0 };
+    m.refraction = if active { 10.0 } else { 7.5 };
+    m.depth = if active { 10.0 } else { 8.0 };
+    m.outer_refraction = 1.6;
+    m.outer_depth = 2.6;
+    m.dispersion = 0.025;
+    m.saturation = 1.08;
+    m.dark_range = (0.04, 0.20);
+    m.rim = if active { 0.50 } else { 0.38 };
+    m.rim_width = 0.85;
+    m.rim_base = if active { 0.28 } else { 0.20 };
+    m.dark_edge = 0.30;
+    m.inner_glow = if active { 0.14 } else { 0.09 };
+    m.inner_shadow = 0.06;
+    m.light_spill = if active { 0.14 } else { 0.10 };
+    m.shadow = 0.26;
+    m.shadow_radius = 12.0;
+    m.shadow_y = 4.0;
+    m.tint = Some(if active {
+        BG_ACTIVE.alpha(0.76)
+    } else {
+        BG_SURFACE.alpha(0.74)
+    });
+    m
+}
+
+/// Paints a refracting OLED Liquid Glass card frame with a `1pt` specular hairline rim.
+pub fn draw_glass_card_frame(p: &mut Painter<'_>, rect: Rect, radius: f32, active: bool) {
     let corner = Corner::Radius(radius);
-    let bg = if active { BG_ACTIVE } else { BG_SURFACE };
+    let glass = Glass::new(rect, corner, card_glass_material(active)).darkness(1.0);
+    p.glass(&glass);
     let border = if active { BORDER_STRONG } else { BORDER };
-    p.fill(rect, corner, bg);
     p.stroke(rect, corner, 1.0, border);
+}
+
+/// Paints a frosted OLED Liquid Glass card frame (alias kept for compatibility across tabs/charts).
+pub fn draw_surface_card_frame(p: &mut Painter<'_>, rect: Rect, radius: f32, active: bool) {
+    draw_glass_card_frame(p, rect, radius, active);
 }
 
 /// Returns true if `color` is close to monochrome silver-white (`#F5F5F7`).

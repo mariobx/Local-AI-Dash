@@ -6,6 +6,8 @@ use rust_glass::context::Cursor;
 use rust_glass::paint::Feather;
 use rust_glass::prelude::*;
 
+use crate::theme::draw_glass_card_frame;
+
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 // RFC-LLM OLED Dark Mode surface & border tokens.
@@ -261,6 +263,7 @@ pub fn draw_area_chart(
     let w = ui.available_width().max(200.0);
     let h = height.max(112.0);
     let card = ui.allocate(vec2(w, h));
+    let dark = ui.surface.darkness() > 0.5;
     let pal = CardPalette::for_surface(ui.surface);
 
     let avg = sanitize_series(avg_points);
@@ -318,9 +321,13 @@ pub fn draw_area_chart(
 
     let mut p = ui.painter();
 
-    // Pure OLED card background with crisp 1pt hairline border.
-    p.fill(card, 12.0, pal.fill);
-    p.stroke(card, 12.0, 1.0, pal.border);
+    // Frosted OLED Liquid Glass card frame with crisp 1pt specular rim.
+    if dark {
+        draw_glass_card_frame(&mut p, card, 12.0, false);
+    } else {
+        p.fill(card, 12.0, pal.fill);
+        p.stroke(card, 12.0, 1.0, pal.border);
+    }
 
     // Header row: restrained 6px dot + title left, live readout + monochrome peak pill right.
     let header_cy = card.top() + 21.0;
@@ -491,22 +498,8 @@ pub fn draw_sparkline_card(
         node.label(format!("{title}: {value_str}")).selected(selected);
     }
 
+    let dark = ui.surface.darkness() > 0.5;
     let pal = CardPalette::for_surface(ui.surface);
-    // Matches RFC-LLM think.html .file-item / .file-item.active.
-    let fill = if selected {
-        pal.active
-    } else if res.hovered {
-        pal.elevated
-    } else {
-        pal.fill
-    };
-    let border = if selected {
-        pal.border_strong
-    } else if res.hovered {
-        pal.border
-    } else {
-        pal.border_subtle
-    };
 
     // Pre-layout text before painting.
     let title_layout = ui.layout_text(title, &TextStyle::new(11.5).weight(Weight::Medium));
@@ -524,8 +517,31 @@ pub fn draw_sparkline_card(
     );
 
     let mut p = ui.painter();
-    p.fill(rect, 10.0, fill);
-    p.stroke(rect, 10.0, 1.0, border);
+    if dark {
+        draw_glass_card_frame(&mut p, rect, 10.0, selected);
+        if res.hovered && !selected {
+            p.fill(rect, 10.0, Color::white(0.035));
+            p.stroke(rect, 10.0, 1.0, Color::white(0.24));
+        }
+    } else {
+        // Matches RFC-LLM think.html .file-item / .file-item.active.
+        let fill = if selected {
+            pal.active
+        } else if res.hovered {
+            pal.elevated
+        } else {
+            pal.fill
+        };
+        let border = if selected {
+            pal.border_strong
+        } else if res.hovered {
+            pal.border
+        } else {
+            pal.border_subtle
+        };
+        p.fill(rect, 10.0, fill);
+        p.stroke(rect, 10.0, 1.0, border);
+    }
 
     let text_x = rect.left() + 12.0;
     let title_y = rect.top() + 10.0;
@@ -642,6 +658,7 @@ pub fn draw_memory_composition_bar(ui: &mut Ui, snap: &DashboardSnapshot) {
         "System Memory Composition"
     };
 
+    let dark = ui.surface.darkness() > 0.5;
     let pal = CardPalette::for_surface(ui.surface);
 
     let color_ai = MEM_AI_MODELS;
@@ -717,8 +734,12 @@ pub fn draw_memory_composition_bar(ui: &mut Ui, snap: &DashboardSnapshot) {
     };
 
     let mut p = ui.painter();
-    p.fill(card, 12.0, pal.fill);
-    p.stroke(card, 12.0, 1.0, pal.border);
+    if dark {
+        draw_glass_card_frame(&mut p, card, 12.0, false);
+    } else {
+        p.fill(card, 12.0, pal.fill);
+        p.stroke(card, 12.0, 1.0, pal.border);
+    }
 
     // Title row.
     let header_cy = card.top() + 21.0;

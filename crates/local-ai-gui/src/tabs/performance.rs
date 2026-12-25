@@ -9,6 +9,7 @@ use rust_glass::prelude::*;
 use crate::charts::{draw_area_chart, draw_memory_composition_bar, draw_sparkline_card};
 use crate::client::LiveDataState;
 use crate::fleet_strip::draw_fleet_strip;
+use crate::theme::draw_glass_card_frame;
 
 const WINDOWS: &[&str] = &["1m", "5m", "15m", "1h", "6h", "24h"];
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -17,7 +18,6 @@ const PANE_GAP: f32 = 16.0;
 const MAX_SENSORS_PER_GROUP: usize = 5;
 
 // RFC-LLM OLED surface & typography tokens.
-const OLED_SURFACE: Color = Color::hex(0x121214);
 const OLED_ELEVATED: Color = Color::hex(0x18181B);
 const OLED_TEXT: Color = Color::hex(0xF5F5F7);
 const OLED_TEXT_SECONDARY: Color = Color::hex(0xA1A1AA);
@@ -128,21 +128,6 @@ fn draw_sensor_group_card(
     max_items: usize,
 ) {
     let dark = ui.surface.darkness() > 0.5;
-    let fill = if dark {
-        OLED_SURFACE
-    } else {
-        Color::rgba(1.0, 1.0, 1.0, 0.92)
-    };
-    let elevated = if dark {
-        OLED_ELEVATED
-    } else {
-        Color::hex(0xF4F4F5)
-    };
-    let border = if dark {
-        Color::white(0.14)
-    } else {
-        Color::black(0.12)
-    };
     let divider = if dark {
         Color::white(0.08)
     } else {
@@ -194,21 +179,36 @@ fn draw_sensor_group_card(
     };
 
     let mut p = ui.painter();
-    p.fill(card, 12.0, fill);
-
-    // Elevated header strip clipped cleanly to the card's top rounded corners (RFC-LLM .step-card).
     let header_rect = Rect::from_min_size(card.min, vec2(card.width(), header_h));
-    let mask = p.add_mask(card, 12.0, false, Feather::default());
-    p.with_mask(mask, |p| {
-        p.fill(header_rect, 0.0, elevated);
-        p.line(
-            vec2(card.left(), card.top() + header_h),
-            vec2(card.right(), card.top() + header_h),
-            1.0,
-            divider,
-        );
-    });
-    p.stroke(card, 12.0, 1.0, border);
+    if dark {
+        draw_glass_card_frame(&mut p, card, 12.0, false);
+        // Frosted header tint clipped cleanly inside the 1pt specular glass rim.
+        let mask = p.add_mask(card.shrink(1.0), 11.0, false, Feather::default());
+        p.with_mask(mask, |p| {
+            p.fill(header_rect, 0.0, Color::white(0.045));
+            p.line(
+                vec2(card.left(), card.top() + header_h),
+                vec2(card.right(), card.top() + header_h),
+                1.0,
+                divider,
+            );
+        });
+    } else {
+        p.fill(card, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.92));
+
+        // Elevated header strip clipped cleanly to the card's top rounded corners (RFC-LLM .step-card).
+        let mask = p.add_mask(card, 12.0, false, Feather::default());
+        p.with_mask(mask, |p| {
+            p.fill(header_rect, 0.0, Color::hex(0xF4F4F5));
+            p.line(
+                vec2(card.left(), card.top() + header_h),
+                vec2(card.right(), card.top() + header_h),
+                1.0,
+                divider,
+            );
+        });
+        p.stroke(card, 12.0, 1.0, Color::black(0.12));
+    }
 
     let dot_c = vec2(card.left() + 14.0, card.top() + header_h * 0.5);
     p.fill(Rect::from_center_size(dot_c, Vec2::splat(6.0)), Corner::Capsule, accent);

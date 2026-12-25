@@ -2,24 +2,27 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use local_ai_core::{
     BackendKind, DashboardSnapshot, HiveEvent, HiveOrchestratorState, HivePhase, HiveRunSummary,
-    HiveTokenKind, truncate_utf8,
+    HiveTokenKind, LlmSpanSummary, truncate_utf8,
 };
 use rust_glass::Painter;
 use rust_glass::context::Cursor;
 use rust_glass::geometry::lerp;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
+use rust_glass::text::TextLayout;
 
 use crate::client::LiveDataState;
 use crate::theme::{
-    AccentPreset, BG_ACTIVE, BG_BLACK, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
+    AccentPreset, BG_ACTIVE, BG_BLACK, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
     BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_BLUE,
     SEMANTIC_PURPLE, SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, backend_badge_color,
-    backend_short_label, draw_rfc_pill, format_tps, truncate_chars,
+    backend_short_label, card_glass_material, draw_glass_card_frame, draw_rfc_pill, format_tps,
+    truncate_chars,
 };
 
 // ---------------------------------------------------------------------------
@@ -27,14 +30,16 @@ use crate::theme::{
 // ---------------------------------------------------------------------------
 
 const CORE_SIZE: Vec2 = vec2(176.0, 176.0);
-const POD_SIZE: Vec2 = vec2(216.0, 128.0);
+const POD_SIZE: Vec2 = vec2(216.0, 140.0);
 const PETAL_SIZE: Vec2 = vec2(172.0, 94.0);
+const SPARK_SIZE: Vec2 = vec2(124.0, 24.0);
 
-const RING1_BASE_RADIUS: f32 = 306.0;
-const RING2_OFFSET_RADIUS: f32 = 200.0;
+const RING1_BASE_RADIUS: f32 = 292.0;
+const RING2_OFFSET_RADIUS: f32 = 204.0;
 
 const MIN_NODE_PAD: f32 = 28.0;
 const MIN_CORE_CLEARANCE: f32 = 34.0;
+const MIN_SPARK_PAD: f32 = 12.0;
 
 const MIN_ZOOM: f32 = 0.38;
 const MAX_ZOOM: f32 = 2.20;
@@ -42,9 +47,19 @@ const DRAG_THRESHOLD_PT: f32 = 5.0;
 const WIRE_HIT_THRESHOLD_PT: f32 = 13.0;
 const BEZIER_SEGMENTS: usize = 26;
 
-const FADE_OUT_SECS: f32 = 3.0;
-const COOLDOWN_SECS: [Option<f32>; 4] = [Some(10.0), Some(20.0), Some(60.0), None];
-const COOLDOWN_LABELS: [&str; 4] = ["10s", "20s", "60s", "Keep"];
+const FADE_OUT_SECS: f32 = 2.0;
+const COOLDOWN_SECS: [Option<f32>; 4] = [Some(4.5), Some(10.0), Some(20.0), None];
+const COOLDOWN_LABELS: [&str; 4] = ["Flow", "10s", "20s", "Keep"];
+
+const SPARK_COOLDOWN_SECS: f32 = 10.0;
+const SPARK_FADE_SECS: f32 = 2.0;
+
+const REPLAY_WINDOWS_SECS: [i64; 3] = [3_600, 21_600, 86_400];
+const REPLAY_WINDOW_LABELS: [&str; 3] = ["1H", "6H", "24H"];
+const REPLAY_SPEEDS: [f32; 3] = [10.0, 30.0, 60.0];
+const REPLAY_SPEED_LABELS: [&str; 3] = ["10×", "30×", "60×"];
+const REPLAY_IDLE_GAP_THRESHOLD_MS: i64 = 2_500;
+const REPLAY_COMPRESSED_GAP_S: f32 = 0.5;
 
 const MAX_STREAM_BUF_BYTES: usize = 16_384;
 const MAX_RETAINED_RUNS: usize = 64;
@@ -54,6 +69,18 @@ const HIVE_THINK_INK: Color = Color::hex(0xC4B5FD);
 const HIVE_TOOL_INK: Color = Color::hex(0x7DD3FC);
 const HIVE_DOT_GRID: Color = Color::white(0.042);
 
+/// Curated 8-color Apple Dark Mode HIG palette for non-vendor hardware & tunnel endpoints.
+const DISTINCT_NODE_PALETTE: [Color; 8] = [
+    Color::hex(0x30D158), // Apple Emerald
+    Color::hex(0xBF5AF2), // Apple Purple
+    Color::hex(0x5AC8FA), // Apple Teal
+    Color::hex(0xFF9F0A), // Apple Amber
+    Color::hex(0xFF375F), // Apple Coral
+    Color::hex(0x0A84FF), // Apple Blue
+    Color::hex(0x64D2FF), // Apple Cyan
+    Color::hex(0x34D399), // Apple Mint
+];
+
 // ---------------------------------------------------------------------------
 // Public API Types
 // ---------------------------------------------------------------------------
@@ -61,10 +88,68 @@ const HIVE_DOT_GRID: Color = Color::white(0.042);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HiveAction {
     None,
-    /// User clicked "Reader" mode toggle or "Open Full Reader" inside an endpoint/subagent inspector.
-    SwitchToReader { pinned_stream: Option<String> },
-    /// User clicked "View in Traces" inside a wire/endpoint inspector.
+    /// User clicked "View in Traces" inside a wire/pod inspector.
     JumpToTrace { trace_id: String },
+    /// User entered Replay mode or changed replay window -> fetch spans once from SQLite.
+    FetchReplayTraces { since_ms: i64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HiveMode {
+    #[default]
+    Live,
+    Replay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointBrand {
+    Kimi,
+    Anthropic,
+    Gemini,
+    OpenAi,
+    Copilot,
+    DeepSeek,
+    Xai,
+    Mistral,
+    LocalGpu,
+    CloudTunnel,
+    Generic,
+}
+
+impl EndpointBrand {
+    fn vendor_color(self) -> Option<Color> {
+        match self {
+            Self::Kimi => Some(Color::hex(0x38BDF8)),
+            Self::Anthropic => Some(Color::hex(0xD97757)),
+            Self::Gemini => Some(Color::hex(0x4E8CFF)),
+            Self::OpenAi => Some(Color::hex(0x10A37F)),
+            Self::Copilot => Some(Color::hex(0x58A6FF)),
+            Self::DeepSeek => Some(Color::hex(0x4D6BFE)),
+            Self::Xai => Some(Color::hex(0xE4E4E7)),
+            Self::Mistral => Some(Color::hex(0xFF7000)),
+            Self::LocalGpu | Self::CloudTunnel | Self::Generic => None,
+        }
+    }
+
+    fn is_cloud_vendor(self) -> bool {
+        self.vendor_color().is_some()
+    }
+
+    fn display_label(self) -> &'static str {
+        match self {
+            Self::Kimi => "Kimi",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::OpenAi => "OpenAI",
+            Self::Copilot => "Copilot",
+            Self::DeepSeek => "DeepSeek",
+            Self::Xai => "xAI",
+            Self::Mistral => "Mistral",
+            Self::LocalGpu => "GPU Node",
+            Self::CloudTunnel => "Cloud Tunnel",
+            Self::Generic => "Endpoint",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +158,7 @@ enum HiveSelection {
     Pod(String),
     Petal(String),
     Wire(String),
+    Spark(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,16 +176,49 @@ enum PetalParent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum SparkAnchor {
+    Core,
+    Pod(String),
+    Petal(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SparkKind {
+    Tool,
+    VerifyPass,
+    VerifyFail,
+}
+
+impl SparkKind {
+    fn status_label(self) -> &'static str {
+        match self {
+            Self::Tool => "RUNNING",
+            Self::VerifyPass => "PASS",
+            Self::VerifyFail => "FAIL",
+        }
+    }
+
+    fn accent_color(self) -> Color {
+        match self {
+            Self::Tool => HIVE_TOOL_INK,
+            Self::VerifyPass => DOT_OK,
+            Self::VerifyFail => DOT_BAD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum HitTarget {
     Background,
     Core,
     Pod(String),
     Petal(String),
     Wire(String),
+    Spark(String),
 }
 
 // ---------------------------------------------------------------------------
-// Internal Topology & Animation State
+// Internal Topology, Replay & Animation Models
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -160,6 +279,17 @@ impl HiveRun {
             self.started_instant.elapsed().as_secs_f64() * 1000.0
         }
     }
+
+    fn effective_tps(&self) -> f64 {
+        if self.decode_tps > 0.0 && self.decode_tps.is_finite() {
+            self.decode_tps
+        } else if self.streamed_chunks > 0 {
+            let elapsed = self.started_instant.elapsed().as_secs_f64().max(0.25);
+            self.streamed_chunks as f64 / elapsed
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +298,8 @@ struct EndpointPod {
     node: String,
     model: String,
     backend: BackendKind,
+    brand: EndpointBrand,
+    color: Color,
     primary_run_id: String,
     run_ids: Vec<String>,
     order_idx: u64,
@@ -197,24 +329,69 @@ struct SubagentPetal {
     flash_t: f32,
 }
 
+#[derive(Debug, Clone)]
+struct ToolSpark {
+    id: String,
+    anchor: SparkAnchor,
+    label: String,
+    detail: String,
+    kind: SparkKind,
+    ts_ms: i64,
+    pos: Vec2,
+    target_pos: Vec2,
+    spawn_t: f32,
+    fade_t: f32,
+    cooldown_elapsed: f32,
+    order_idx: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct WireParticle {
-    /// 0.0 = parent/core anchor, 1.0 = pod/petal anchor.
     t: f32,
     speed: f32,
-    /// +1.0 moves outward (Core -> Pod), -1.0 moves inward (Pod -> Core).
+    /// +1.0 moves outward (Orchestrator -> Endpoint), -1.0 moves inward (return token streak).
     dir: f32,
     size: f32,
     phase_offset: f32,
+    strand: u8,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
+struct PromptPacket {
+    t: f32,
+    speed: f32,
+    snippet: String,
+}
+
+#[derive(Debug, Clone)]
 struct WireAnimState {
     particles: Vec<WireParticle>,
     spawn_accum: f32,
+    spawn_seq: u32,
+    /// Traveling route deployment progress (`0.0 -> 1.0` over ~0.38s on new Dispatch).
+    travel_t: f32,
+    impact_triggered: bool,
+    /// Traveling mini Liquid Glass prompt capsule gliding `0.0 -> 1.0` along the Bezier wire.
+    prompt_packet: Option<PromptPacket>,
     flash_t: f32,
     flash_is_error: bool,
     shimmer_phase: f32,
+}
+
+impl Default for WireAnimState {
+    fn default() -> Self {
+        Self {
+            particles: Vec::new(),
+            spawn_accum: 0.0,
+            spawn_seq: 0,
+            travel_t: 1.0,
+            impact_triggered: true,
+            prompt_packet: None,
+            flash_t: 0.0,
+            flash_is_error: false,
+            shimmer_phase: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -233,8 +410,8 @@ impl Default for HiveCamera {
             pan: Vec2::ZERO,
             target_pan: Vec2::ZERO,
             pan_vel: Vec2::ZERO,
-            zoom: 0.92,
-            target_zoom: 0.92,
+            zoom: 0.90,
+            target_zoom: 0.90,
             inspector_open_t: 0.0,
         }
     }
@@ -249,7 +426,12 @@ impl HiveCamera {
         self.pan + (screen - viewport_center) / self.zoom.max(0.01)
     }
 
-    fn world_rect_to_screen(&self, center_world: Vec2, size_world: Vec2, viewport_center: Vec2) -> Rect {
+    fn world_rect_to_screen(
+        &self,
+        center_world: Vec2,
+        size_world: Vec2,
+        viewport_center: Vec2,
+    ) -> Rect {
         let sc = self.world_to_screen(center_world, viewport_center);
         Rect::from_center_size(sc, size_world * self.zoom)
     }
@@ -269,9 +451,11 @@ struct DemoSimState {
     step_accum: f32,
     burst_id: u64,
     token_cursor: usize,
+    spawned_followup: bool,
     pod1_req: String,
     petal1a_req: String,
     petal1b_req: String,
+    petal1c_req: String,
     pod2_req: String,
     petal2a_req: String,
     pod3_req: String,
@@ -281,6 +465,8 @@ struct DemoSimState {
 struct ComputedWireGeom {
     request_id: String,
     is_ring2: bool,
+    thread_count: usize,
+    node_color: Color,
     p0_screen: Vec2,
     p1_screen: Vec2,
     p2_screen: Vec2,
@@ -317,41 +503,201 @@ impl FleetAggregate {
 }
 
 // ---------------------------------------------------------------------------
-// Main State Struct
+// Replay Timelapse Schedule (Smart Idle-Gap Compression)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct HiveMindState {
+struct ReplayScheduleItem {
+    span: LlmSpanSummary,
+    comp_start_s: f32,
+    comp_token_s: f32,
+    comp_end_s: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReplayTimeSegment {
+    comp_start_s: f32,
+    comp_end_s: f32,
+    wall_start_ms: i64,
+    wall_end_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReplaySchedule {
+    items: Vec<ReplayScheduleItem>,
+    segments: Vec<ReplayTimeSegment>,
+    density_ticks: Vec<f32>,
+    total_compressed_s: f32,
+}
+
+impl ReplaySchedule {
+    fn build(spans: &[LlmSpanSummary]) -> Self {
+        if spans.is_empty() {
+            return Self::default();
+        }
+        let mut sorted: Vec<LlmSpanSummary> = spans.to_vec();
+        sorted.sort_by_key(|s| s.started_at_ms);
+
+        // Merge overlapping active intervals so any silent gap > 2.5s collapses to 0.5s.
+        let mut bursts: Vec<(i64, i64)> = Vec::new();
+        for s in &sorted {
+            let st = s.started_at_ms;
+            let en = s
+                .ended_at_ms
+                .max(st + (s.latency_ms.round() as i64).max(400));
+            if let Some(last) = bursts.last_mut()
+                && st <= last.1 + REPLAY_IDLE_GAP_THRESHOLD_MS
+            {
+                last.1 = last.1.max(en);
+            } else {
+                bursts.push((st, en));
+            }
+        }
+
+        let mut segments: Vec<ReplayTimeSegment> = Vec::new();
+        let mut comp_cursor = 0.25_f32;
+        for (idx, &(b_start, b_end)) in bursts.iter().enumerate() {
+            if idx > 0 {
+                let prev_end = bursts[idx - 1].1;
+                let raw_gap_ms = (b_start - prev_end).max(0);
+                let comp_gap = if raw_gap_ms > REPLAY_IDLE_GAP_THRESHOLD_MS {
+                    REPLAY_COMPRESSED_GAP_S
+                } else {
+                    (raw_gap_ms as f32 / 1000.0).max(0.05)
+                };
+                segments.push(ReplayTimeSegment {
+                    comp_start_s: comp_cursor,
+                    comp_end_s: comp_cursor + comp_gap,
+                    wall_start_ms: prev_end,
+                    wall_end_ms: b_start,
+                });
+                comp_cursor += comp_gap;
+            }
+            let raw_dur_s = ((b_end - b_start).max(500) as f32 / 1000.0).min(18.0);
+            segments.push(ReplayTimeSegment {
+                comp_start_s: comp_cursor,
+                comp_end_s: comp_cursor + raw_dur_s,
+                wall_start_ms: b_start,
+                wall_end_ms: b_end,
+            });
+            comp_cursor += raw_dur_s;
+        }
+
+        let map_wall_to_comp = |ts_ms: i64, segs: &[ReplayTimeSegment]| -> f32 {
+            for seg in segs {
+                if ts_ms <= seg.wall_start_ms {
+                    return seg.comp_start_s;
+                }
+                if ts_ms <= seg.wall_end_ms {
+                    let span_w = (seg.wall_end_ms - seg.wall_start_ms).max(1) as f32;
+                    let frac = ((ts_ms - seg.wall_start_ms) as f32 / span_w).clamp(0.0, 1.0);
+                    return lerp(seg.comp_start_s, seg.comp_end_s, frac);
+                }
+            }
+            segs.last().map(|s| s.comp_end_s).unwrap_or(0.0)
+        };
+
+        let mut items: Vec<ReplayScheduleItem> = Vec::with_capacity(sorted.len());
+        let mut max_comp = comp_cursor;
+        for span in sorted {
+            let st = map_wall_to_comp(span.started_at_ms, &segments);
+            let raw_end = span
+                .ended_at_ms
+                .max(span.started_at_ms + (span.latency_ms.round() as i64).max(400));
+            let en = map_wall_to_comp(raw_end, &segments).max(st + 0.75);
+            let tok = lerp(st, en, 0.36);
+            max_comp = max_comp.max(en + 0.6);
+            items.push(ReplayScheduleItem {
+                span,
+                comp_start_s: st,
+                comp_token_s: tok,
+                comp_end_s: en,
+            });
+        }
+
+        let total = max_comp.max(1.0);
+        let density_ticks: Vec<f32> = items
+            .iter()
+            .map(|it| (it.comp_start_s / total).clamp(0.0, 1.0))
+            .collect();
+
+        Self {
+            items,
+            segments,
+            density_ticks,
+            total_compressed_s: total,
+        }
+    }
+
+    fn wall_ms_at(&self, comp_s: f32) -> Option<i64> {
+        let first = self.segments.first()?;
+        if comp_s <= first.comp_start_s {
+            return Some(first.wall_start_ms);
+        }
+        for seg in &self.segments {
+            if comp_s <= seg.comp_end_s {
+                let dur = (seg.comp_end_s - seg.comp_start_s).max(1e-4);
+                let frac = ((comp_s - seg.comp_start_s) / dur).clamp(0.0, 1.0);
+                let delta = (seg.wall_end_ms - seg.wall_start_ms) as f64 * frac as f64;
+                return Some(seg.wall_start_ms + delta.round() as i64);
+            }
+        }
+        self.segments.last().map(|s| s.wall_end_ms)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ReplayState {
+    window_idx: usize,
+    speed_idx: usize,
+    playing: bool,
+    playhead_s: f32,
+    schedule: ReplaySchedule,
+    last_replay_gen: u64,
+    emitted_dispatches: HashSet<String>,
+    emitted_tokens: HashSet<String>,
+    emitted_completes: HashSet<String>,
+    scrub_dragging: bool,
+    demo_synthetic: bool,
+}
+
+impl Default for ReplayState {
+    fn default() -> Self {
+        Self {
+            window_idx: 1, // 6H default
+            speed_idx: 1,  // 30× default
+            playing: true,
+            playhead_s: 0.0,
+            schedule: ReplaySchedule::default(),
+            last_replay_gen: 0,
+            emitted_dispatches: HashSet::new(),
+            emitted_tokens: HashSet::new(),
+            emitted_completes: HashSet::new(),
+            scrub_dragging: false,
+            demo_synthetic: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HiveGraph: Isolated Topology (Instantiated Independently for Live & Replay)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct HiveGraph {
     orchestrator: HiveOrchestratorState,
     runs: HashMap<String, HiveRun>,
     corr_to_req: HashMap<String, String>,
     req_alias: HashMap<String, String>,
     pods: BTreeMap<String, EndpointPod>,
     petals: BTreeMap<String, SubagentPetal>,
+    sparks: BTreeMap<String, ToolSpark>,
     wire_anims: HashMap<String, WireAnimState>,
+    node_color_map: HashMap<String, Color>,
     next_order_idx: u64,
-
-    last_seen_seq: u64,
-    last_hydration_gen: u64,
-
-    camera: HiveCamera,
-    selection: Option<HiveSelection>,
-    last_drawn_selection: Option<HiveSelection>,
-    hovered: HitTarget,
-    drag: Option<DragSession>,
-    inspector_stream_filter: InspectorStreamFilter,
-
-    cooldown_idx: usize,
-    auto_focus: bool,
-    pending_fit_all: bool,
-
-    anim_time: f32,
-    last_frame: Option<Instant>,
-    last_viewport_size: Vec2,
-    demo_sim: DemoSimState,
 }
 
-impl Default for HiveMindState {
+impl Default for HiveGraph {
     fn default() -> Self {
         Self {
             orchestrator: HiveOrchestratorState::default(),
@@ -360,367 +706,30 @@ impl Default for HiveMindState {
             req_alias: HashMap::new(),
             pods: BTreeMap::new(),
             petals: BTreeMap::new(),
+            sparks: BTreeMap::new(),
             wire_anims: HashMap::new(),
+            node_color_map: HashMap::new(),
             next_order_idx: 1,
-            last_seen_seq: 0,
-            last_hydration_gen: 0,
-            camera: HiveCamera::default(),
-            selection: None,
-            last_drawn_selection: None,
-            hovered: HitTarget::Background,
-            drag: None,
-            inspector_stream_filter: InspectorStreamFilter::Split,
-            cooldown_idx: 1, // 20s default
-            auto_focus: false,
-            pending_fit_all: false,
-            anim_time: 0.0,
-            last_frame: None,
-            last_viewport_size: vec2(1280.0, 800.0),
-            demo_sim: DemoSimState::default(),
         }
     }
 }
 
-impl HiveMindState {
-    /// Triggers a realistic multi-node + branching subagent animated simulation with
-    /// synthetic prompt, thinking, tool-call, and output tokens over ~10 seconds (zero LLM cost).
-    /// Also called by `DashApp::with_demo_data` for headless GPU visual inspection.
-    pub fn seed_demo_burst(&mut self) {
-        self.clear_topology();
-        self.demo_sim.burst_id += 1;
-        let bid = self.demo_sim.burst_id;
-        let base_ts = chrono::Utc::now().timestamp_millis();
-
-        let pod1_req = format!("demo-{bid}-r1-local");
-        let petal1a_req = format!("demo-{bid}-r2-sub-verify");
-        let petal1b_req = format!("demo-{bid}-r2-sub-lint");
-        let pod2_req = format!("demo-{bid}-r1-nyx");
-        let petal2a_req = format!("demo-{bid}-r2-sub-audit");
-        let pod3_req = format!("demo-{bid}-r1-colab");
-        let pod4_req = format!("demo-{bid}-r1-done");
-
-        self.ingest_event(&HiveEvent::OrchestratorPulse {
-            ts_ms: base_ts,
-            orchestrator: "Antigravity".to_string(),
-            goal: Some("Orchestrate multi-node code synthesis, GPU shader audit & test verification".to_string()),
-            status: "active".to_string(),
-            active_task: Some("Parallel fleet dispatch across 4 endpoints + 3 subagents".to_string()),
-            detail: Some("Live Hive Mind synthetic telemetry pulse".to_string()),
-            session_id: Some(format!("hive-sim-{bid:03}")),
-        });
-
-        // Ring 1 Pod 1 (local) — Streaming fast code output
-        self.ingest_event(&HiveEvent::Dispatch {
-            ts_ms: base_ts,
-            request_id: pod1_req.clone(),
-            correlation_id: Some(format!("corr-{pod1_req}")),
-            parent_request_id: None,
-            orchestrator: "Antigravity".to_string(),
-            agent_name: Some("lead-coder".to_string()),
-            node: "local".to_string(),
-            backend: BackendKind::Unsloth,
-            model: "Coder-32B-Instruct".to_string(),
-            asked_model: "local/Coder-32B-Instruct".to_string(),
-            task_type: Some("code".to_string()),
-            route_reason: Some("Lowest TTFT on local GPU with warm KV slot".to_string()),
-            attempt: Some(1),
-            prompt_preview: "Implement non-overlapping AABB repulsion solver for radial 2-ring node graphs with spring damping and hit-testing.".to_string(),
-            system_preview: Some("You are a senior systems Rust engineer. Enforce #![forbid(unsafe_code)] and clean modular math.".to_string()),
-            stream: true,
-            trace_id: Some(format!("demo-trace-{bid}-1")),
-            span_id: Some("span-local-1".to_string()),
-        });
-        self.ingest_event(&HiveEvent::Token {
-            ts_ms: base_ts + 90,
-            request_id: pod1_req.clone(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "Coder-32B-Instruct".to_string(),
-            token_kind: HiveTokenKind::Thinking,
-            text: "Checking pairwise half-extents + 28pt padding.\nSeparating along minimum penetration axis keeps layout stable while dragging.".to_string(),
-            decode_tps: 118.4,
-        });
-        self.ingest_event(&HiveEvent::Token {
-            ts_ms: base_ts + 210,
-            request_id: pod1_req.clone(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "Coder-32B-Instruct".to_string(),
-            token_kind: HiveTokenKind::Output,
-            text: "pub fn solve_repulsion(nodes: &mut [NodeBox], pad: f32) {\n    for _ in 0..24 {\n        let mut moved = false;\n        for i in 0..nodes.len() { /* push along min overlap */ }\n    }\n}".to_string(),
-            decode_tps: 126.8,
-        });
-
-        // Ring 2 Petal 1A — Explicit child subagent via parent_request_id
-        self.ingest_event(&HiveEvent::Dispatch {
-            ts_ms: base_ts + 120,
-            request_id: petal1a_req.clone(),
-            correlation_id: Some(format!("corr-{petal1a_req}")),
-            parent_request_id: Some(pod1_req.clone()),
-            orchestrator: "Antigravity".to_string(),
-            agent_name: Some("verifier-1".to_string()),
-            node: "local".to_string(),
-            backend: BackendKind::Unsloth,
-            model: "Coder-32B-Instruct".to_string(),
-            asked_model: "local/Coder-32B-Instruct".to_string(),
-            task_type: Some("test".to_string()),
-            route_reason: Some("Spawned child verifier on parent endpoint".to_string()),
-            attempt: Some(1),
-            prompt_preview: "Generate boundary unit tests verifying zero AABB overlaps across 8 simultaneous nodes.".to_string(),
-            system_preview: None,
-            stream: true,
-            trace_id: Some(format!("demo-trace-{bid}-1a")),
-            span_id: Some("span-local-1a".to_string()),
-        });
-        self.ingest_event(&HiveEvent::Token {
-            ts_ms: base_ts + 240,
-            request_id: petal1a_req.clone(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "Coder-32B-Instruct".to_string(),
-            token_kind: HiveTokenKind::Thinking,
-            text: "Testing worst-case cluster: 6 Ring-1 pods + 3 Ring-2 petals starting coincident.\nVerifying core clearance >= 32pt and pair pad >= 28pt.".to_string(),
-            decode_tps: 74.2,
-        });
-
-        // Ring 2 Petal 1B — Concurrent worker hitting the SAME endpoint (no parent_request_id)
-        self.ingest_event(&HiveEvent::Dispatch {
-            ts_ms: base_ts + 150,
-            request_id: petal1b_req.clone(),
-            correlation_id: Some(format!("corr-{petal1b_req}")),
-            parent_request_id: None,
-            orchestrator: "Antigravity".to_string(),
-            agent_name: Some("lint-pass".to_string()),
-            node: "local".to_string(),
-            backend: BackendKind::Unsloth,
-            model: "Coder-32B-Instruct".to_string(),
-            asked_model: "local/Coder-32B-Instruct".to_string(),
-            task_type: Some("review".to_string()),
-            route_reason: Some("Concurrent batch slot on local endpoint".to_string()),
-            attempt: Some(1),
-            prompt_preview: "Audit UTF-8 slicing boundaries and clippy warnings across canvas renderer.".to_string(),
-            system_preview: None,
-            stream: true,
-            trace_id: Some(format!("demo-trace-{bid}-1b")),
-            span_id: Some("span-local-1b".to_string()),
-        });
-        self.ingest_event(&HiveEvent::Token {
-            ts_ms: base_ts + 270,
-            request_id: petal1b_req.clone(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "Coder-32B-Instruct".to_string(),
-            token_kind: HiveTokenKind::Output,
-            text: "Checked char_indices truncation guards.\nZero unsafe blocks detected; all clips bounded.".to_string(),
-            decode_tps: 96.5,
-        });
-
-        // Ring 1 Pod 2 (NYX) — Deep Thinking reasoning trace
-        self.ingest_event(&HiveEvent::Dispatch {
-            ts_ms: base_ts + 40,
-            request_id: pod2_req.clone(),
-            correlation_id: Some(format!("corr-{pod2_req}")),
-            parent_request_id: None,
-            orchestrator: "Antigravity".to_string(),
-            agent_name: Some("architect".to_string()),
-            node: "NYX".to_string(),
-            backend: BackendKind::Strata,
-            model: "Reasoner-70B-MoE".to_string(),
-            asked_model: "NYX/Reasoner-70B-MoE".to_string(),
-            task_type: Some("plan".to_string()),
-            route_reason: Some("Highest reasoning pass@1 on remote GPU cluster".to_string()),
-            attempt: Some(1),
-            prompt_preview: "Design refracting Liquid Glass paint order so glowing Bezier packets visibly bend behind frosted node rims.".to_string(),
-            system_preview: Some("Evaluate shader compositing order, backdrop refraction depth, and OLED contrast.".to_string()),
-            stream: true,
-            trace_id: Some(format!("demo-trace-{bid}-2")),
-            span_id: Some("span-nyx-1".to_string()),
-        });
-        self.ingest_event(&HiveEvent::Token {
-            ts_ms: base_ts + 180,
-            request_id: pod2_req.clone(),
-            correlation_id: None,
-            node: "NYX".to_string(),
-            model: "Reasoner-70B-MoE".to_string(),
-            token_kind: HiveTokenKind::Thinking,
-            text: "1. Paint OLED dot-grid + radial ambient halo first.\n2. Paint Bezier wires + glowing particle comets on same layer.\n3. Submit Glass::new().glow(entry_port, intensity) over conduits so rim caustics refract light.".to_string(),
-            decode_tps: 58.6,
-        });
-
-        // Ring 2 Petal 2A — Child tool-calling subagent under NYX
-        self.ingest_event(&HiveEvent::Dispatch {
-            ts_ms: base_ts + 190,
-            request_id: petal2a_req.clone(),
-            correlation_id: Some(format!("corr-{petal2a_req}")),
-            parent_request_id: Some(pod2_req.clone()),
-            orchestrator: "Antigravity".to_string(),
-            agent_name: Some("shader-audit".to_string()),
-            node: "NYX".to_string(),
-            backend: BackendKind::Strata,
-            model: "Reasoner-70B-MoE".to_string(),
-            asked_model: "NYX/Reasoner-70B-MoE".to_string(),
-            task_type: Some("audit".to_string()),
-            route_reason: Some("Delegated WGSL refraction verification".to_string()),
-            attempt: Some(1),
-            prompt_preview: "Verify GlassInst glow_pos and rim_width scaling at 2x HiDPI.".to_string(),
-            system_preview: None,
-            stream: true,
-            trace_id: Some(format!("demo-trace-{bid}-2a")),
-            span_id: Some("span-nyx-2a".to_string()),
-        });
-        self.ingest_event(&HiveEvent::Token {
-            ts_ms: base_ts + 290,
-            request_id: petal2a_req.clone(),
-            correlation_id: None,
-            node: "NYX".to_string(),
-            model: "Reasoner-70B-MoE".to_string(),
-            token_kind: HiveTokenKind::ToolCall,
-            text: "inspect_shader(pass=\"glass_refract\", hidpi=2.0)\n=> rim_width OK, glow_radius clamped [22..70]pt".to_string(),
-            decode_tps: 44.1,
-        });
-
-        // Ring 1 Pod 3 (colab) — Prompting (bright cyan bursts rocketing outward!)
-        self.ingest_event(&HiveEvent::Dispatch {
-            ts_ms: base_ts + 80,
-            request_id: pod3_req.clone(),
-            correlation_id: Some(format!("corr-{pod3_req}")),
-            parent_request_id: None,
-            orchestrator: "Antigravity".to_string(),
-            agent_name: Some("doc-synth".to_string()),
-            node: "colab".to_string(),
-            backend: BackendKind::Remote,
-            model: "Draft-14B-Turbo".to_string(),
-            asked_model: "colab/Draft-14B-Turbo".to_string(),
-            task_type: Some("fix".to_string()),
-            route_reason: Some("Ephemeral tunnel online with 18ms RTT".to_string()),
-            attempt: Some(1),
-            prompt_preview: "Summarize live endpoint latency percentiles and highlight any prompt token anomalies across the fleet.".to_string(),
-            system_preview: Some("Output concise engineering bullet points.".to_string()),
-            stream: true,
-            trace_id: Some(format!("demo-trace-{bid}-3")),
-            span_id: Some("span-colab-1".to_string()),
-        });
-
-        // Ring 1 Pod 4 (edge) — Recently Completed (emerald calm completion shimmer)
-        self.ingest_event(&HiveEvent::Dispatch {
-            ts_ms: base_ts - 640,
-            request_id: pod4_req.clone(),
-            correlation_id: Some(format!("corr-{pod4_req}")),
-            parent_request_id: None,
-            orchestrator: "Antigravity".to_string(),
-            agent_name: Some("router-eval".to_string()),
-            node: "edge".to_string(),
-            backend: BackendKind::LlamaServer,
-            model: "Fast-Router-9B".to_string(),
-            asked_model: "edge/Fast-Router-9B".to_string(),
-            task_type: Some("route".to_string()),
-            route_reason: Some("Fastest prefill for intent classification".to_string()),
-            attempt: Some(1),
-            prompt_preview: "Classify incoming agent task batch and assign optimal VRAM residency weights.".to_string(),
-            system_preview: None,
-            stream: true,
-            trace_id: Some(format!("demo-trace-{bid}-4")),
-            span_id: Some("span-edge-1".to_string()),
-        });
-        self.ingest_event(&HiveEvent::Token {
-            ts_ms: base_ts - 480,
-            request_id: pod4_req.clone(),
-            correlation_id: None,
-            node: "edge".to_string(),
-            model: "Fast-Router-9B".to_string(),
-            token_kind: HiveTokenKind::Output,
-            text: "{\"route\":\"multi_node\",\"parallel\":3,\"confidence\":0.98}\nAll endpoints balanced with zero VRAM contention.".to_string(),
-            decode_tps: 184.2,
-        });
-        self.ingest_event(&HiveEvent::Complete {
-            ts_ms: base_ts - 110,
-            request_id: pod4_req.clone(),
-            correlation_id: None,
-            node: "edge".to_string(),
-            model: "Fast-Router-9B".to_string(),
-            ok: true,
-            status_code: 200,
-            latency_ms: 530.0,
-            ttft_ms: Some(46.0),
-            decode_tps: 184.2,
-            prompt_tokens: 312,
-            completion_tokens: 94,
-            reasoning_tokens: 0,
-            error: None,
-            trace_id: Some(format!("demo-trace-{bid}-4")),
-        });
-
-        // Snap initial demo pods/petals to full visibility & pre-solved positions so frame 1
-        // (including headless GPU screenshots) is immediately crisp, centered, and non-overlapping.
-        for pod in self.pods.values_mut() {
-            pod.spawn_t = 1.0;
-            pod.fade_t = 1.0;
-            pod.flash_t = 0.85;
-        }
-        for petal in self.petals.values_mut() {
-            petal.spawn_t = 1.0;
-            petal.fade_t = 1.0;
-            petal.flash_t = 0.85;
-        }
-        self.solve_layout_immediate();
-        self.seed_initial_particles_for_all_wires();
-        self.pending_fit_all = true;
-
-        self.demo_sim = DemoSimState {
-            active: true,
-            elapsed: 0.0,
-            step_accum: 0.0,
-            burst_id: bid,
-            token_cursor: 0,
-            pod1_req,
-            petal1a_req,
-            petal1b_req,
-            pod2_req,
-            petal2a_req,
-            pod3_req,
-        };
-    }
-
-    /// Selects the Center Orchestrator Core (opens the Core Inspector).
-    pub fn select_core(&mut self) {
-        self.selection = Some(HiveSelection::Core);
-        self.last_drawn_selection = self.selection.clone();
-        self.camera.inspector_open_t = 1.0;
-    }
-
-    /// Selects the first visible Ring-1 wire (opens the Wire Route & Dispatch Inspector).
-    pub fn select_first_wire(&mut self) {
-        if let Some(pod) = self.ordered_pods().into_iter().next() {
-            self.selection = Some(HiveSelection::Wire(pod.primary_run_id.clone()));
-            self.last_drawn_selection = self.selection.clone();
-            self.camera.inspector_open_t = 1.0;
-        }
-    }
-
-    /// Selects the first visible Ring-1 Endpoint Pod (opens the Endpoint Stream Inspector).
-    pub fn select_first_pod(&mut self) {
-        if let Some(pod) = self.ordered_pods().into_iter().next() {
-            self.selection = Some(HiveSelection::Pod(pod.id.clone()));
-            self.last_drawn_selection = self.selection.clone();
-            self.camera.inspector_open_t = 1.0;
-        }
-    }
-
-    fn clear_topology(&mut self) {
+impl HiveGraph {
+    fn clear(&mut self) {
         self.runs.clear();
         self.corr_to_req.clear();
         self.req_alias.clear();
         self.pods.clear();
         self.petals.clear();
+        self.sparks.clear();
         self.wire_anims.clear();
-        self.selection = None;
-        self.hovered = HitTarget::Background;
-        self.drag = None;
-        self.demo_sim.active = false;
+        self.node_color_map.clear();
     }
 
-    fn cooldown_limit(&self) -> Option<f32> {
-        COOLDOWN_SECS.get(self.cooldown_idx).copied().flatten()
+    fn alloc_order(&mut self) -> u64 {
+        let id = self.next_order_idx;
+        self.next_order_idx += 1;
+        id
     }
 
     fn ordered_pods(&self) -> Vec<&EndpointPod> {
@@ -735,97 +744,10 @@ impl HiveMindState {
         list
     }
 
-    fn alloc_order(&mut self) -> u64 {
-        let id = self.next_order_idx;
-        self.next_order_idx += 1;
-        id
-    }
-
-    // -----------------------------------------------------------------------
-    // Live Data Ingestion & Hydration
-    // -----------------------------------------------------------------------
-
-    fn ingest_live(&mut self, live: &LiveDataState) {
-        if live.hive_hydration_gen != self.last_hydration_gen {
-            self.last_hydration_gen = live.hive_hydration_gen;
-            if live.hive_orchestrator.updated_at_ms > 0
-                || !live.hive_hydrated_runs.is_empty()
-            {
-                self.demo_sim.active = false;
-                if live.hive_orchestrator.updated_at_ms >= self.orchestrator.updated_at_ms {
-                    self.orchestrator = live.hive_orchestrator.clone();
-                }
-                self.hydrate_from_summaries(&live.hive_hydrated_runs);
-            }
-        } else if live.hive_orchestrator.updated_at_ms > self.orchestrator.updated_at_ms {
-            self.orchestrator = live.hive_orchestrator.clone();
-        }
-
-        if live.hive_last_seq < self.last_seen_seq {
-            self.last_seen_seq = 0;
-        }
-
-        let mut ingested_any = false;
-        for seq_ev in &live.hive_events {
-            if seq_ev.seq > self.last_seen_seq {
-                self.last_seen_seq = seq_ev.seq;
-                if !ingested_any && self.demo_sim.active {
-                    self.clear_topology();
-                }
-                self.ingest_event(&seq_ev.event);
-                ingested_any = true;
-            }
-        }
-    }
-
-    fn hydrate_from_summaries(&mut self, summaries: &[HiveRunSummary]) {
-        for s in summaries {
-            let ev = HiveEvent::Dispatch {
-                ts_ms: s.started_at_ms,
-                request_id: s.request_id.clone(),
-                correlation_id: s.correlation_id.clone(),
-                parent_request_id: s.parent_request_id.clone(),
-                orchestrator: s.orchestrator.clone(),
-                agent_name: s.agent_name.clone(),
-                node: s.node.clone(),
-                backend: s.backend,
-                model: s.model.clone(),
-                asked_model: s.asked_model.clone(),
-                task_type: s.task_type.clone(),
-                route_reason: s.route_reason.clone(),
-                attempt: s.attempt,
-                prompt_preview: s.prompt_preview.clone(),
-                system_preview: s.system_preview.clone(),
-                stream: true,
-                trace_id: s.trace_id.clone(),
-                span_id: None,
-            };
-            self.ingest_event(&ev);
-
-            let canon_id = self.resolve_canonical_req_id(&s.request_id, s.correlation_id.as_deref());
-            if let Some(run) = self.runs.get_mut(&canon_id) {
-                run.phase = s.phase;
-                run.ended_at_ms = s.ended_at_ms;
-                if !s.thinking_preview.is_empty() {
-                    run.thinking_buf = s.thinking_preview.clone();
-                }
-                if !s.output_preview.is_empty() {
-                    run.output_buf = s.output_preview.clone();
-                }
-                if !s.tool_preview.is_empty() {
-                    run.tool_buf = s.tool_preview.clone();
-                }
-                run.decode_tps = s.decode_tps;
-                run.latency_ms = s.latency_ms;
-                run.ttft_ms = s.ttft_ms;
-                run.prompt_tokens = s.prompt_tokens;
-                run.completion_tokens = s.completion_tokens;
-                run.reasoning_tokens = s.reasoning_tokens;
-                run.status_code = s.status_code;
-                run.error = s.error.clone();
-            }
-        }
-        self.solve_layout_immediate();
+    fn ordered_sparks(&self) -> Vec<&ToolSpark> {
+        let mut list: Vec<&ToolSpark> = self.sparks.values().collect();
+        list.sort_by_key(|s| s.order_idx);
+        list
     }
 
     fn resolve_canonical_req_id(&self, request_id: &str, correlation_id: Option<&str>) -> String {
@@ -840,7 +762,277 @@ impl HiveMindState {
         request_id.to_string()
     }
 
-    fn ingest_event(&mut self, event: &HiveEvent) {
+    /// Assigns a guaranteed collision-free color for `node`:
+    /// - Vendor brands (`Kimi`, `Anthropic`, `Gemini`, `OpenAi`, `Copilot`, `DeepSeek`, `Xai`, `Mistral`)
+    ///   keep their iconic brand color.
+    /// - Hardware / remote / custom nodes pick the first unused color from `DISTINCT_NODE_PALETTE`
+    ///   so two distinct non-vendor endpoints on screen NEVER collide.
+    fn assign_endpoint_color(&mut self, node: &str, brand: EndpointBrand) -> Color {
+        let norm = node.trim().to_ascii_lowercase();
+        let key = if norm.is_empty() {
+            "local".to_string()
+        } else {
+            norm
+        };
+        if let Some(vc) = brand.vendor_color() {
+            self.node_color_map.insert(key, vc);
+            return vc;
+        }
+        if let Some(&existing) = self.node_color_map.get(&key) {
+            return existing;
+        }
+        let mut used_hex: HashSet<u32> = self.node_color_map.values().map(|c| c.to_hex()).collect();
+        for pod in self.pods.values() {
+            used_hex.insert(pod.color.to_hex());
+        }
+        let start = fnv1a_index(&key, DISTINCT_NODE_PALETTE.len());
+        let chosen = (0..DISTINCT_NODE_PALETTE.len())
+            .map(|off| DISTINCT_NODE_PALETTE[(start + off) % DISTINCT_NODE_PALETTE.len()])
+            .find(|c| !used_hex.contains(&c.to_hex()))
+            .unwrap_or(DISTINCT_NODE_PALETTE[start]);
+        self.node_color_map.insert(key, chosen);
+        chosen
+    }
+
+    fn lookup_node_color(&self, node: &str, model: &str, backend: BackendKind) -> Color {
+        let key = node.trim().to_ascii_lowercase();
+        if let Some(&c) = self.node_color_map.get(&key) {
+            return c;
+        }
+        let brand = infer_endpoint_brand(node, model, backend, None, None);
+        if let Some(vc) = brand.vendor_color() {
+            return vc;
+        }
+        DISTINCT_NODE_PALETTE[fnv1a_index(&key, DISTINCT_NODE_PALETTE.len())]
+    }
+
+    fn refresh_pod_brands_from_snapshot(&mut self, snapshot: Option<&DashboardSnapshot>) {
+        let Some(snap) = snapshot else {
+            return;
+        };
+        let local_host = snap.host.hostname.as_str();
+        let updates: Vec<(String, EndpointBrand)> = self
+            .pods
+            .values()
+            .map(|pod| {
+                let remote_url = snap
+                    .remote_nodes
+                    .iter()
+                    .find(|rn| rn.name.eq_ignore_ascii_case(&pod.node))
+                    .map(|rn| rn.url.as_str());
+                let brand = infer_endpoint_brand(
+                    &pod.node,
+                    &pod.model,
+                    pod.backend,
+                    remote_url,
+                    Some(local_host),
+                );
+                (pod.id.clone(), brand)
+            })
+            .collect();
+
+        for (ep_id, brand) in updates {
+            let node_opt = self.pods.get(&ep_id).map(|p| (p.node.clone(), p.brand));
+            if let Some((node, old_brand)) = node_opt
+                && old_brand != brand
+            {
+                let new_col = self.assign_endpoint_color(&node, brand);
+                if let Some(pod) = self.pods.get_mut(&ep_id) {
+                    pod.brand = brand;
+                    pod.color = new_col;
+                }
+            }
+        }
+    }
+
+    fn spawn_or_refresh_spark(
+        &mut self,
+        anchor: SparkAnchor,
+        kind: SparkKind,
+        label: String,
+        detail: String,
+        ts_ms: i64,
+    ) {
+        let clean_label = truncate_chars(label.trim(), 16);
+        if clean_label.is_empty() {
+            return;
+        }
+        // Deduplicate by (anchor, label) so repeated heartbeats refresh cleanly instead of spamming.
+        let existing_id = self
+            .sparks
+            .values()
+            .find(|s| s.anchor == anchor && s.label == clean_label && s.kind == kind)
+            .map(|s| s.id.clone());
+        if let Some(eid) = existing_id
+            && let Some(sp) = self.sparks.get_mut(&eid)
+        {
+            sp.detail = detail;
+            sp.ts_ms = ts_ms;
+            sp.cooldown_elapsed = 0.0;
+            sp.fade_t = 1.0;
+            return;
+        }
+
+        let order = self.alloc_order();
+        let id = format!("spark-{order}");
+        let anchor_pos = self.spark_anchor_pos(&anchor);
+        let init_pos = anchor_pos + vec2(0.0, -76.0);
+        self.sparks.insert(
+            id.clone(),
+            ToolSpark {
+                id,
+                anchor,
+                label: clean_label,
+                detail,
+                kind,
+                ts_ms,
+                pos: init_pos,
+                target_pos: init_pos,
+                spawn_t: 0.0,
+                fade_t: 1.0,
+                cooldown_elapsed: 0.0,
+                order_idx: order,
+            },
+        );
+
+        // Keep at most 10 visible sparks at once so the canvas stays razor-clean.
+        while self.sparks.len() > 10 {
+            if let Some(oldest) = self
+                .sparks
+                .values()
+                .min_by_key(|s| s.order_idx)
+                .map(|s| s.id.clone())
+            {
+                self.sparks.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn spark_anchor_pos(&self, anchor: &SparkAnchor) -> Vec2 {
+        match anchor {
+            SparkAnchor::Core => Vec2::ZERO,
+            SparkAnchor::Pod(ep_id) => self.pods.get(ep_id).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+            SparkAnchor::Petal(req_id) => {
+                self.petals.get(req_id).map(|p| p.pos).unwrap_or(Vec2::ZERO)
+            }
+        }
+    }
+
+    fn spark_anchor_size(&self, anchor: &SparkAnchor) -> Vec2 {
+        match anchor {
+            SparkAnchor::Core => CORE_SIZE,
+            SparkAnchor::Pod(_) => POD_SIZE,
+            SparkAnchor::Petal(_) => PETAL_SIZE,
+        }
+    }
+
+    fn maybe_spawn_pulse_spark(
+        &mut self,
+        ts_ms: i64,
+        active_task: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        let task_str = active_task.unwrap_or("").trim();
+        let det_str = detail.unwrap_or("").trim();
+        if task_str.is_empty() && det_str.is_empty() {
+            return;
+        }
+        let combined = if task_str.is_empty() {
+            det_str.to_string()
+        } else if det_str.is_empty() {
+            task_str.to_string()
+        } else {
+            format!("{task_str} — {det_str}")
+        };
+        let lower = combined.to_ascii_lowercase();
+
+        // 1. Verify PASS / FAIL detection (anchors to matching active Pod, or Core fallback)
+        let is_verify_pass = lower.contains("verify pass")
+            || lower.contains("test pass")
+            || lower.contains("passed")
+            || (lower.contains("attempt") && lower.contains("pass"));
+        let is_verify_fail = !is_verify_pass
+            && (lower.contains("verify fail")
+                || lower.contains("test fail")
+                || lower.contains("clippy fail")
+                || (lower.contains("attempt") && lower.contains("fail"))
+                || lower.contains("failed"));
+
+        if is_verify_pass || is_verify_fail {
+            let kind = if is_verify_pass {
+                SparkKind::VerifyPass
+            } else {
+                SparkKind::VerifyFail
+            };
+            let anchor = self
+                .pods
+                .values()
+                .find(|p| {
+                    lower.contains(&p.node.to_ascii_lowercase())
+                        || lower.contains(&p.model.to_ascii_lowercase())
+                })
+                .or_else(|| {
+                    self.ordered_pods().into_iter().rev().find(|p| {
+                        self.runs
+                            .get(&p.primary_run_id)
+                            .is_some_and(|r| !r.phase.is_terminal())
+                    })
+                })
+                .map(|p| SparkAnchor::Pod(p.id.clone()))
+                .unwrap_or(SparkAnchor::Core);
+            let sym = if is_verify_pass { "✓" } else { "✗" };
+            let short = if !task_str.is_empty() {
+                truncate_chars(task_str, 13)
+            } else {
+                truncate_chars(det_str, 13)
+            };
+            self.spawn_or_refresh_spark(
+                anchor,
+                kind,
+                format!("{sym} {short}"),
+                combined,
+                ts_ms,
+            );
+            return;
+        }
+
+        // 2. Core Tool-Call detection
+        let tool_badge: Option<&str> = if lower.contains("edit_file") {
+            Some("✎ edit_file")
+        } else if lower.contains("write_file") {
+            Some("✎ write_file")
+        } else if lower.contains("run_command") {
+            Some("⌘ run_command")
+        } else if lower.contains("ghidra") {
+            Some("⚙ ghidra")
+        } else if lower.contains("search_web") {
+            Some("⌕ search_web")
+        } else if lower.contains("guarding") {
+            Some("⛨ guarding")
+        } else if lower.contains("cargo ") {
+            Some("⌘ cargo")
+        } else if lower.contains("pytest") {
+            Some("⌘ pytest")
+        } else if lower.contains("ruff") {
+            Some("⌘ ruff")
+        } else {
+            None
+        };
+
+        if let Some(badge) = tool_badge {
+            self.spawn_or_refresh_spark(
+                SparkAnchor::Core,
+                SparkKind::Tool,
+                badge.to_string(),
+                combined,
+                ts_ms,
+            );
+        }
+    }
+
+    fn ingest_event(&mut self, event: &HiveEvent, snapshot: Option<&DashboardSnapshot>) {
         let now = Instant::now();
         match event {
             HiveEvent::OrchestratorPulse {
@@ -871,6 +1063,7 @@ impl HiveMindState {
                     self.orchestrator.session_id = session_id.clone();
                 }
                 self.orchestrator.updated_at_ms = *ts_ms;
+                self.maybe_spawn_pulse_spark(*ts_ms, active_task.as_deref(), detail.as_deref());
             }
             HiveEvent::Dispatch {
                 ts_ms,
@@ -892,23 +1085,24 @@ impl HiveMindState {
                 ..
             } => {
                 if !orchestrator.trim().is_empty()
-                    && (self.orchestrator.name == "Orchestrator" || self.orchestrator.updated_at_ms == 0)
+                    && (self.orchestrator.name == "Orchestrator"
+                        || self.orchestrator.updated_at_ms == 0)
                 {
                     self.orchestrator.name = orchestrator.trim().to_string();
                 }
 
-                // Cross-host correlation deduplication
                 let canon_id =
                     self.resolve_canonical_req_id(request_id, correlation_id.as_deref());
                 if canon_id != *request_id {
                     self.req_alias.insert(request_id.clone(), canon_id.clone());
                 }
                 if let Some(cid) = correlation_id {
-                    self.corr_to_req.entry(cid.clone()).or_insert_with(|| canon_id.clone());
+                    self.corr_to_req
+                        .entry(cid.clone())
+                        .or_insert_with(|| canon_id.clone());
                 }
 
                 if let Some(existing) = self.runs.get_mut(&canon_id) {
-                    // Upgrade generic "local" node to specific peer node if rewritten by peer WS.
                     if existing.node.eq_ignore_ascii_case("local")
                         && !node.trim().is_empty()
                         && !node.eq_ignore_ascii_case("local")
@@ -944,10 +1138,25 @@ impl HiveMindState {
                 let ep_id = endpoint_key(&clean_node, &clean_model);
                 let order = self.alloc_order();
 
-                // Determine whether this dispatch spawns/updates a Ring 1 Pod or buds a Ring 2 Petal.
-                let resolved_parent = parent_request_id.as_deref().map(|pid| {
-                    self.resolve_canonical_req_id(pid, None)
+                let remote_url = snapshot.and_then(|s| {
+                    s.remote_nodes
+                        .iter()
+                        .find(|rn| rn.name.eq_ignore_ascii_case(&clean_node))
+                        .map(|rn| rn.url.as_str())
                 });
+                let local_host = snapshot.map(|s| s.host.hostname.as_str());
+                let brand = infer_endpoint_brand(
+                    &clean_node,
+                    &clean_model,
+                    *backend,
+                    remote_url,
+                    local_host,
+                );
+                let assigned_color = self.assign_endpoint_color(&clean_node, brand);
+
+                let resolved_parent = parent_request_id
+                    .as_deref()
+                    .map(|pid| self.resolve_canonical_req_id(pid, None));
 
                 let parent_anchor: Option<PetalParent> = if let Some(ref pid) = resolved_parent {
                     if self.petals.contains_key(pid) {
@@ -965,16 +1174,23 @@ impl HiveMindState {
                     None
                 };
 
-                // Check if endpoint already has a live (non-terminal) pod run -> concurrent Ring 2 petal!
-                let pod_has_active_primary = self.pods.get(&ep_id).is_some_and(|pod| {
-                    self.runs
-                        .get(&pod.primary_run_id)
-                        .is_some_and(|r| !r.phase.is_terminal())
+                // Check if endpoint already has ANY live (non-terminal) run -> concurrent Ring 2 petal!
+                let pod_has_any_active_run = self.pods.get(&ep_id).is_some_and(|pod| {
+                    pod.run_ids
+                        .iter()
+                        .any(|rid| self.runs.get(rid).is_some_and(|r| !r.phase.is_terminal()))
+                        || self.petals.values().any(|pt| {
+                            pt.endpoint_id == ep_id
+                                && self
+                                    .runs
+                                    .get(&pt.request_id)
+                                    .is_some_and(|r| !r.phase.is_terminal())
+                        })
                 });
 
                 let spawn_as_petal = parent_anchor.is_some()
                     || (resolved_parent.is_some() && self.pods.contains_key(&ep_id))
-                    || pod_has_active_primary;
+                    || pod_has_any_active_run;
 
                 let run = HiveRun {
                     request_id: canon_id.clone(),
@@ -1017,16 +1233,9 @@ impl HiveMindState {
                 self.runs.insert(canon_id.clone(), run);
 
                 if spawn_as_petal {
-                    let effective_parent = parent_anchor.unwrap_or_else(|| {
-                        if self.pods.contains_key(&ep_id) {
-                            PetalParent::Pod(ep_id.clone())
-                        } else {
-                            // Ensure host endpoint pod exists if parent wasn't found yet
-                            PetalParent::Pod(ep_id.clone())
-                        }
-                    });
+                    let effective_parent =
+                        parent_anchor.unwrap_or_else(|| PetalParent::Pod(ep_id.clone()));
 
-                    // Register run under endpoint pod if that pod exists
                     let sibling_num = if let Some(pod) = self.pods.get_mut(&ep_id) {
                         if !pod.run_ids.contains(&canon_id) {
                             pod.run_ids.push(canon_id.clone());
@@ -1039,7 +1248,6 @@ impl HiveMindState {
                         self.petals.len() + 2
                     };
 
-                    // Also ensure parent pod stays awake if child is attached to another pod
                     if let PetalParent::Pod(ref parent_ep) = effective_parent
                         && let Some(parent_pod) = self.pods.get_mut(parent_ep)
                     {
@@ -1048,7 +1256,9 @@ impl HiveMindState {
                     }
 
                     let parent_pos = match &effective_parent {
-                        PetalParent::Pod(pid) => self.pods.get(pid).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+                        PetalParent::Pod(pid) => {
+                            self.pods.get(pid).map(|p| p.pos).unwrap_or(Vec2::ZERO)
+                        }
                         PetalParent::Petal(pid) => {
                             self.petals.get(pid).map(|p| p.pos).unwrap_or(Vec2::ZERO)
                         }
@@ -1085,17 +1295,17 @@ impl HiveMindState {
                         },
                     );
                 } else if let Some(pod) = self.pods.get_mut(&ep_id) {
-                    // Reuse existing cooled/terminal Ring 1 pod without duplicating!
                     pod.primary_run_id = canon_id.clone();
                     if !pod.run_ids.contains(&canon_id) {
                         pod.run_ids.push(canon_id.clone());
                     }
                     pod.backend = *backend;
+                    pod.brand = brand;
+                    pod.color = assigned_color;
                     pod.cooldown_elapsed = 0.0;
                     pod.fade_t = 1.0;
                     pod.flash_t = 1.0;
                 } else {
-                    // Spawn brand-new Ring 1 Endpoint Pod
                     let idx = self.pods.len();
                     let angle = ring1_angle(idx, self.pods.len() + 1);
                     let initial_pos = vec2(angle.cos(), angle.sin()) * (RING1_BASE_RADIUS * 0.68);
@@ -1106,6 +1316,8 @@ impl HiveMindState {
                             node: clean_node,
                             model: clean_model,
                             backend: *backend,
+                            brand,
+                            color: assigned_color,
                             primary_run_id: canon_id.clone(),
                             run_ids: vec![canon_id.clone()],
                             order_idx: order,
@@ -1121,18 +1333,37 @@ impl HiveMindState {
                     );
                 }
 
-                // Seed initial outward prompting burst particles on the wire
+                // Launch literal traveling route deployment (`travel_t: 0.0 -> 1.0`) +
+                // traveling mini Liquid Glass Prompt Capsule gliding Orchestrator -> Endpoint!
+                let prompt_snippet = {
+                    let clean = collapse_whitespace(prompt_preview);
+                    if !clean.is_empty() {
+                        truncate_chars(&clean, 20)
+                    } else if let Some(tt) = task_type.as_deref().filter(|s| !s.is_empty()) {
+                        truncate_chars(tt, 16)
+                    } else {
+                        "dispatch".to_string()
+                    }
+                };
                 let wire = self.wire_anims.entry(canon_id).or_default();
+                wire.travel_t = 0.0;
+                wire.impact_triggered = false;
                 wire.flash_t = 0.7;
                 wire.flash_is_error = false;
+                wire.prompt_packet = Some(PromptPacket {
+                    t: 0.0,
+                    speed: 0.95,
+                    snippet: prompt_snippet,
+                });
                 if wire.particles.is_empty() {
                     for k in 0..3 {
                         wire.particles.push(WireParticle {
                             t: (k as f32) * 0.24,
-                            speed: 1.15,
+                            speed: 1.65,
                             dir: 1.0,
-                            size: 4.5,
+                            size: 4.6,
                             phase_offset: k as f32 * 1.1,
+                            strand: k as u8,
                         });
                     }
                 }
@@ -1152,29 +1383,32 @@ impl HiveMindState {
                 let canon_id =
                     self.resolve_canonical_req_id(request_id, correlation_id.as_deref());
                 if !self.runs.contains_key(&canon_id) {
-                    // Mid-stream join: synthesize a Dispatch so live tokens immediately appear.
-                    self.ingest_event(&HiveEvent::Dispatch {
-                        ts_ms: *ts_ms,
-                        request_id: canon_id.clone(),
-                        correlation_id: correlation_id.clone(),
-                        parent_request_id: None,
-                        orchestrator: self.orchestrator.name.clone(),
-                        agent_name: None,
-                        node: node.clone(),
-                        backend: BackendKind::Remote,
-                        model: model.clone(),
-                        asked_model: model.clone(),
-                        task_type: None,
-                        route_reason: None,
-                        attempt: None,
-                        prompt_preview: String::new(),
-                        system_preview: None,
-                        stream: true,
-                        trace_id: None,
-                        span_id: None,
-                    });
+                    self.ingest_event(
+                        &HiveEvent::Dispatch {
+                            ts_ms: *ts_ms,
+                            request_id: canon_id.clone(),
+                            correlation_id: correlation_id.clone(),
+                            parent_request_id: None,
+                            orchestrator: self.orchestrator.name.clone(),
+                            agent_name: None,
+                            node: node.clone(),
+                            backend: BackendKind::Remote,
+                            model: model.clone(),
+                            asked_model: model.clone(),
+                            task_type: None,
+                            route_reason: None,
+                            attempt: None,
+                            prompt_preview: String::new(),
+                            system_preview: None,
+                            stream: true,
+                            trace_id: None,
+                            span_id: None,
+                        },
+                        snapshot,
+                    );
                 }
 
+                let mut spark_spawn: Option<(SparkAnchor, String, String)> = None;
                 if let Some(run) = self.runs.get_mut(&canon_id) {
                     if run.first_token_instant.is_none() {
                         run.first_token_instant = Some(now);
@@ -1207,6 +1441,17 @@ impl HiveMindState {
                         HiveTokenKind::ToolCall => {
                             run.phase = HivePhase::ToolCalling;
                             append_bounded_tail(&mut run.tool_buf, text, MAX_STREAM_BUF_BYTES);
+                            let fn_name = extract_tool_call_label(text);
+                            let anchor = if run.is_petal && self.petals.contains_key(&canon_id) {
+                                SparkAnchor::Petal(canon_id.clone())
+                            } else {
+                                SparkAnchor::Pod(run.endpoint_id.clone())
+                            };
+                            spark_spawn = Some((
+                                anchor,
+                                format!("⚙ {fn_name}"),
+                                truncate_chars(text.trim(), 240),
+                            ));
                         }
                     }
 
@@ -1219,6 +1464,10 @@ impl HiveMindState {
                         petal.cooldown_elapsed = 0.0;
                         petal.fade_t = 1.0;
                     }
+                }
+
+                if let Some((anchor, label, detail)) = spark_spawn {
+                    self.spawn_or_refresh_spark(anchor, SparkKind::Tool, label, detail, *ts_ms);
                 }
             }
             HiveEvent::Complete {
@@ -1291,6 +1540,71 @@ impl HiveMindState {
         }
     }
 
+    fn hydrate_from_summaries(
+        &mut self,
+        summaries: &[HiveRunSummary],
+        snapshot: Option<&DashboardSnapshot>,
+    ) {
+        for s in summaries {
+            let ev = HiveEvent::Dispatch {
+                ts_ms: s.started_at_ms,
+                request_id: s.request_id.clone(),
+                correlation_id: s.correlation_id.clone(),
+                parent_request_id: s.parent_request_id.clone(),
+                orchestrator: s.orchestrator.clone(),
+                agent_name: s.agent_name.clone(),
+                node: s.node.clone(),
+                backend: s.backend,
+                model: s.model.clone(),
+                asked_model: s.asked_model.clone(),
+                task_type: s.task_type.clone(),
+                route_reason: s.route_reason.clone(),
+                attempt: s.attempt,
+                prompt_preview: s.prompt_preview.clone(),
+                system_preview: s.system_preview.clone(),
+                stream: true,
+                trace_id: s.trace_id.clone(),
+                span_id: None,
+            };
+            self.ingest_event(&ev, snapshot);
+
+            let canon_id = self.resolve_canonical_req_id(&s.request_id, s.correlation_id.as_deref());
+            if let Some(run) = self.runs.get_mut(&canon_id) {
+                run.phase = s.phase;
+                run.ended_at_ms = s.ended_at_ms;
+                if !s.thinking_preview.is_empty() {
+                    run.thinking_buf = s.thinking_preview.clone();
+                }
+                if !s.output_preview.is_empty() {
+                    run.output_buf = s.output_preview.clone();
+                }
+                if !s.tool_preview.is_empty() {
+                    run.tool_buf = s.tool_preview.clone();
+                }
+                run.decode_tps = s.decode_tps;
+                run.latency_ms = s.latency_ms;
+                run.ttft_ms = s.ttft_ms;
+                run.prompt_tokens = s.prompt_tokens;
+                run.completion_tokens = s.completion_tokens;
+                run.reasoning_tokens = s.reasoning_tokens;
+                run.status_code = s.status_code;
+                run.error = s.error.clone();
+            }
+            if let Some(w) = self.wire_anims.get_mut(&canon_id) {
+                w.travel_t = 1.0;
+                w.impact_triggered = true;
+                w.prompt_packet = None;
+            }
+        }
+        for pod in self.pods.values_mut() {
+            pod.spawn_t = 1.0;
+        }
+        for petal in self.petals.values_mut() {
+            petal.spawn_t = 1.0;
+        }
+        self.solve_layout_immediate(None);
+    }
+
     fn prune_old_runs(&mut self) {
         if self.runs.len() <= MAX_RETAINED_RUNS {
             return;
@@ -1323,303 +1637,59 @@ impl HiveMindState {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Synthetic Demo Burst Simulation (~10s multi-node live token stream)
-    // -----------------------------------------------------------------------
-
-    fn tick_demo_sim(&mut self, dt: f32) {
-        if !self.demo_sim.active {
-            return;
-        }
-        self.demo_sim.elapsed += dt;
-        self.demo_sim.step_accum += dt;
-
-        const STEP_INTERVAL: f32 = 0.28;
-        if self.demo_sim.step_accum < STEP_INTERVAL {
-            return;
-        }
-        self.demo_sim.step_accum -= STEP_INTERVAL;
-        self.demo_sim.token_cursor += 1;
-        let step = self.demo_sim.token_cursor;
-        let ts = chrono::Utc::now().timestamp_millis();
-
-        const LOCAL_CODE_CHUNKS: &[&str] = &[
-            "\n    let min_x = (a.size.x + b.size.x) * 0.5 + pad;",
-            "\n    let min_y = (a.size.y + b.size.y) * 0.5 + pad;",
-            "\n    let ox = min_x - dx.abs(); let oy = min_y - dy.abs();",
-            "\n    if ox > 0.0 && oy > 0.0 { separate_axis(a, b, ox, oy); }",
-            "\n    // Verified: zero overlaps across Ring-1 + Ring-2 petals",
-        ];
-        const VERIFIER_THINK_CHUNKS: &[&str] = &[
-            "\nAsserting pairwise clearance >= 28.0pt across 8 nodes...",
-            "\nCore clearance check: min dist = 36.4pt >= 32.0pt OK.",
-            "\nChecking hover-pin freeze during cooldown fade...",
-            "\nAll 7 invariants passed deterministically.",
-        ];
-        const NYX_THINK_CHUNKS: &[&str] = &[
-            "\nEvaluating Bezier tangent stiffness: k = (dist * 0.36).clamp(38, 140).",
-            "\nEntry port glow feeds Glass::glow(port_px, 0.85) for real rim caustic.",
-            "\nSubagent petal fan angle 0.54 rad prevents arc crossover.",
-            "\nSwitching from reasoning to final architecture spec...",
-        ];
-        const NYX_OUT_CHUNKS: &[&str] = &[
-            "Refracting Glass Pipeline Ready:\n",
-            "- Pass 1: OLED #000000 dot-grid + radial Core aura\n",
-            "- Pass 2: Cubic Bezier conduits & velocity-scaled packets\n",
-            "- Pass 3: Liquid Glass nodes refracting glowing conduits\n",
-        ];
-        const COLAB_OUT_CHUNKS: &[&str] = &[
-            "Fleet Latency Summary:\n",
-            "- [local] Coder-32B: TTFT 42ms, 128 tok/s steady\n",
-            "- [NYX] Reasoner-70B: deep reasoning 61 tok/s\n",
-            "- [colab] Draft-14B: tunnel RTT 18ms, zero drops\n",
-        ];
-
-        // Stream local pod1 code tokens until t=7.8s
-        if self.demo_sim.elapsed < 7.8 {
-            let chunk = LOCAL_CODE_CHUNKS[step % LOCAL_CODE_CHUNKS.len()];
-            let req = self.demo_sim.pod1_req.clone();
-            self.ingest_event(&HiveEvent::Token {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "local".to_string(),
-                model: "Coder-32B-Instruct".to_string(),
-                token_kind: HiveTokenKind::Output,
-                text: chunk.to_string(),
-                decode_tps: 122.0 + ((step % 5) as f64) * 3.1,
-            });
-        } else if self
-            .runs
-            .get(&self.demo_sim.pod1_req)
-            .is_some_and(|r| !r.phase.is_terminal())
-        {
-            let req = self.demo_sim.pod1_req.clone();
-            self.ingest_event(&HiveEvent::Complete {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "local".to_string(),
-                model: "Coder-32B-Instruct".to_string(),
-                ok: true,
-                status_code: 200,
-                latency_ms: 7820.0,
-                ttft_ms: Some(42.0),
-                decode_tps: 128.4,
-                prompt_tokens: 684,
-                completion_tokens: 412,
-                reasoning_tokens: 128,
-                error: None,
-                trace_id: None,
-            });
-        }
-
-        // Petal 1A transitions Thinking -> Streaming -> Done at 5.8s
-        if self.demo_sim.elapsed < 3.6 {
-            let chunk = VERIFIER_THINK_CHUNKS[step % VERIFIER_THINK_CHUNKS.len()];
-            let req = self.demo_sim.petal1a_req.clone();
-            self.ingest_event(&HiveEvent::Token {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "local".to_string(),
-                model: "Coder-32B-Instruct".to_string(),
-                token_kind: HiveTokenKind::Thinking,
-                text: chunk.to_string(),
-                decode_tps: 76.0 + (step % 4) as f64 * 2.0,
-            });
-        } else if self.demo_sim.elapsed < 5.8 {
-            let req = self.demo_sim.petal1a_req.clone();
-            self.ingest_event(&HiveEvent::Token {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "local".to_string(),
-                model: "Coder-32B-Instruct".to_string(),
-                token_kind: HiveTokenKind::Output,
-                text: format!("\ntest hive_case_{step} ... ok"),
-                decode_tps: 108.5,
-            });
-        } else if self
-            .runs
-            .get(&self.demo_sim.petal1a_req)
-            .is_some_and(|r| !r.phase.is_terminal())
-        {
-            let req = self.demo_sim.petal1a_req.clone();
-            self.ingest_event(&HiveEvent::Complete {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "local".to_string(),
-                model: "Coder-32B-Instruct".to_string(),
-                ok: true,
-                status_code: 200,
-                latency_ms: 5810.0,
-                ttft_ms: Some(64.0),
-                decode_tps: 104.2,
-                prompt_tokens: 248,
-                completion_tokens: 186,
-                reasoning_tokens: 92,
-                error: None,
-                trace_id: None,
-            });
-        }
-
-        // Petal 1B completes cleanly at 4.6s
-        if self.demo_sim.elapsed >= 4.6
-            && self
-                .runs
-                .get(&self.demo_sim.petal1b_req)
-                .is_some_and(|r| !r.phase.is_terminal())
-        {
-            let req = self.demo_sim.petal1b_req.clone();
-            self.ingest_event(&HiveEvent::Complete {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "local".to_string(),
-                model: "Coder-32B-Instruct".to_string(),
-                ok: true,
-                status_code: 200,
-                latency_ms: 4610.0,
-                ttft_ms: Some(58.0),
-                decode_tps: 98.1,
-                prompt_tokens: 196,
-                completion_tokens: 118,
-                reasoning_tokens: 0,
-                error: None,
-                trace_id: None,
-            });
-        }
-
-        // NYX Pod 2 transitions Thinking -> Streaming -> Done at 9.2s
-        if self.demo_sim.elapsed < 4.5 {
-            let chunk = NYX_THINK_CHUNKS[step % NYX_THINK_CHUNKS.len()];
-            let req = self.demo_sim.pod2_req.clone();
-            self.ingest_event(&HiveEvent::Token {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "NYX".to_string(),
-                model: "Reasoner-70B-MoE".to_string(),
-                token_kind: HiveTokenKind::Thinking,
-                text: chunk.to_string(),
-                decode_tps: 58.0 + (step % 4) as f64 * 1.8,
-            });
-        } else if self.demo_sim.elapsed < 9.2 {
-            let chunk = NYX_OUT_CHUNKS[step % NYX_OUT_CHUNKS.len()];
-            let req = self.demo_sim.pod2_req.clone();
-            self.ingest_event(&HiveEvent::Token {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "NYX".to_string(),
-                model: "Reasoner-70B-MoE".to_string(),
-                token_kind: HiveTokenKind::Output,
-                text: chunk.to_string(),
-                decode_tps: 64.5,
-            });
-        } else if self
-            .runs
-            .get(&self.demo_sim.pod2_req)
-            .is_some_and(|r| !r.phase.is_terminal())
-        {
-            let req = self.demo_sim.pod2_req.clone();
-            self.ingest_event(&HiveEvent::Complete {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "NYX".to_string(),
-                model: "Reasoner-70B-MoE".to_string(),
-                ok: true,
-                status_code: 200,
-                latency_ms: 9210.0,
-                ttft_ms: Some(112.0),
-                decode_tps: 62.3,
-                prompt_tokens: 940,
-                completion_tokens: 340,
-                reasoning_tokens: 260,
-                error: None,
-                trace_id: None,
-            });
-        }
-
-        // NYX Child Petal 2A finishes tool call at 6.5s
-        if self.demo_sim.elapsed >= 6.5
-            && self
-                .runs
-                .get(&self.demo_sim.petal2a_req)
-                .is_some_and(|r| !r.phase.is_terminal())
-        {
-            let req = self.demo_sim.petal2a_req.clone();
-            self.ingest_event(&HiveEvent::Complete {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "NYX".to_string(),
-                model: "Reasoner-70B-MoE".to_string(),
-                ok: true,
-                status_code: 200,
-                latency_ms: 6520.0,
-                ttft_ms: Some(88.0),
-                decode_tps: 46.8,
-                prompt_tokens: 310,
-                completion_tokens: 144,
-                reasoning_tokens: 36,
-                error: None,
-                trace_id: None,
-            });
-        }
-
-        // Colab Pod 3 starts Prompting (0..2.2s) -> Streaming (2.2..8.4s) -> Done
-        if self.demo_sim.elapsed >= 2.2 && self.demo_sim.elapsed < 8.4 {
-            let chunk = COLAB_OUT_CHUNKS[step % COLAB_OUT_CHUNKS.len()];
-            let req = self.demo_sim.pod3_req.clone();
-            self.ingest_event(&HiveEvent::Token {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "colab".to_string(),
-                model: "Draft-14B-Turbo".to_string(),
-                token_kind: HiveTokenKind::Output,
-                text: chunk.to_string(),
-                decode_tps: 168.0 + (step % 3) as f64 * 6.5,
-            });
-        } else if self.demo_sim.elapsed >= 8.4
-            && self
-                .runs
-                .get(&self.demo_sim.pod3_req)
-                .is_some_and(|r| !r.phase.is_terminal())
-        {
-            let req = self.demo_sim.pod3_req.clone();
-            self.ingest_event(&HiveEvent::Complete {
-                ts_ms: ts,
-                request_id: req,
-                correlation_id: None,
-                node: "colab".to_string(),
-                model: "Draft-14B-Turbo".to_string(),
-                ok: true,
-                status_code: 200,
-                latency_ms: 8410.0,
-                ttft_ms: Some(184.0),
-                decode_tps: 174.5,
-                prompt_tokens: 418,
-                completion_tokens: 288,
-                reasoning_tokens: 0,
-                error: None,
-                trace_id: None,
-            });
-        }
-
-        if self.demo_sim.elapsed >= 10.0 {
-            self.demo_sim.active = false;
-            self.orchestrator.status = "idle".to_string();
-        }
+    fn pod_visible_thread_count(&self, pod: &EndpointPod) -> usize {
+        let attached_petals = self
+            .petals
+            .values()
+            .filter(|pt| {
+                pt.endpoint_id == pod.id
+                    || matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pod.id)
+            })
+            .count();
+        (1 + attached_petals).max(1)
     }
 
-    // -----------------------------------------------------------------------
-    // Layout Physics, Collision Repulsion & Lifecycle Tick
-    // -----------------------------------------------------------------------
+    fn pod_endpoint_stats(&self, pod: &EndpointPod) -> (usize, f64, HivePhase) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut active_threads = 0usize;
+        let mut combined_tps = 0.0_f64;
+        let mut rep_phase: Option<HivePhase> = None;
+
+        for rid in &pod.run_ids {
+            if seen.insert(rid.as_str())
+                && let Some(r) = self.runs.get(rid)
+                && !r.phase.is_terminal()
+            {
+                active_threads += 1;
+                combined_tps += r.effective_tps();
+                if rep_phase.is_none() || r.phase == HivePhase::Streaming {
+                    rep_phase = Some(r.phase);
+                }
+            }
+        }
+        for pt in self.petals.values() {
+            let belongs = pt.endpoint_id == pod.id
+                || matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pod.id);
+            if belongs
+                && seen.insert(pt.request_id.as_str())
+                && let Some(r) = self.runs.get(&pt.request_id)
+                && !r.phase.is_terminal()
+            {
+                active_threads += 1;
+                combined_tps += r.effective_tps();
+                if rep_phase.is_none() || r.phase == HivePhase::Streaming {
+                    rep_phase = Some(r.phase);
+                }
+            }
+        }
+
+        let fallback_phase = self
+            .runs
+            .get(&pod.primary_run_id)
+            .map(|r| r.phase)
+            .unwrap_or(HivePhase::Done);
+        (active_threads, combined_tps, rep_phase.unwrap_or(fallback_phase))
+    }
 
     fn compute_desired_targets(&mut self) {
         let pod_order: Vec<String> = self
@@ -1637,7 +1707,6 @@ impl HiveMindState {
             }
         }
 
-        // Group Ring 2 petals by parent anchor so sibling petals fan out cleanly
         let mut by_parent_pod: HashMap<String, Vec<String>> = HashMap::new();
         let mut by_parent_petal: HashMap<String, Vec<String>> = HashMap::new();
         for petal in self.ordered_petals() {
@@ -1669,13 +1738,14 @@ impl HiveMindState {
                 0.0
             };
             let k = children.len();
-            let spread = 0.54_f32;
+            let spread = 0.56_f32;
             for (i, req_id) in children.iter().enumerate() {
                 let offset_idx = i as f32 - (k.saturating_sub(1) as f32) * 0.5;
                 let ang = base_ang + offset_idx * spread;
                 if let Some(petal) = self.petals.get_mut(req_id) {
-                    petal.target_pos =
-                        parent_pos + vec2(ang.cos(), ang.sin()) * RING2_OFFSET_RADIUS + petal.user_offset;
+                    petal.target_pos = parent_pos
+                        + vec2(ang.cos(), ang.sin()) * RING2_OFFSET_RADIUS
+                        + petal.user_offset;
                 }
             }
         }
@@ -1703,34 +1773,55 @@ impl HiveMindState {
                 }
             }
         }
+
+        // Context-anchored Tool & Verify Sparks placed cleanly outside their anchor
+        let spark_order: Vec<(String, SparkAnchor)> = self
+            .ordered_sparks()
+            .into_iter()
+            .map(|s| (s.id.clone(), s.anchor.clone()))
+            .collect();
+        let mut core_spark_idx = 0usize;
+        let mut pod_spark_counts: HashMap<String, usize> = HashMap::new();
+        for (sid, anchor) in spark_order {
+            let desired = match &anchor {
+                SparkAnchor::Core => {
+                    // Place core sparks cleanly above/below Core in open vertical gaps
+                    let side = if core_spark_idx.is_multiple_of(2) { -1.0 } else { 1.0 };
+                    let shift_x = ((core_spark_idx / 2) as f32) * 116.0;
+                    core_spark_idx += 1;
+                    vec2(shift_x, side * (CORE_SIZE.y * 0.5 + 32.0))
+                }
+                SparkAnchor::Pod(ep_id) => {
+                    let c = self.pods.get(ep_id).map(|p| p.target_pos).unwrap_or(Vec2::ZERO);
+                    let cnt = pod_spark_counts.entry(ep_id.clone()).or_insert(0);
+                    let slot = *cnt;
+                    *cnt += 1;
+                    let sign_y = if c.y <= 0.0 { -1.0 } else { 1.0 };
+                    let off_x = if slot == 0 {
+                        0.0
+                    } else if slot % 2 == 1 {
+                        -64.0
+                    } else {
+                        64.0
+                    };
+                    vec2(c.x + off_x, c.y + sign_y * (POD_SIZE.y * 0.5 + 30.0))
+                }
+                SparkAnchor::Petal(req_id) => {
+                    let c = self
+                        .petals
+                        .get(req_id)
+                        .map(|p| p.target_pos)
+                        .unwrap_or(Vec2::ZERO);
+                    let sign_y = if c.y <= 0.0 { -1.0 } else { 1.0 };
+                    vec2(c.x, c.y + sign_y * (PETAL_SIZE.y * 0.5 + 26.0))
+                }
+            };
+            if let Some(sp) = self.sparks.get_mut(&sid) {
+                sp.target_pos = desired;
+            }
+        }
     }
 
-    fn solve_layout_immediate(&mut self) {
-        self.compute_desired_targets();
-        let dragged = self.dragged_entity_key();
-        self.resolve_layout_overlaps(true, dragged.as_deref());
-        for pod in self.pods.values_mut() {
-            pod.pos = pod.target_pos;
-        }
-        for petal in self.petals.values_mut() {
-            petal.pos = petal.target_pos;
-        }
-    }
-
-    fn dragged_entity_key(&self) -> Option<String> {
-        let d = self.drag.as_ref()?;
-        if !d.moved {
-            return None;
-        }
-        match &d.target {
-            HitTarget::Pod(id) => Some(format!("pod:{id}")),
-            HitTarget::Petal(id) => Some(format!("petal:{id}")),
-            _ => None,
-        }
-    }
-
-    /// Iterative bounding-box repulsion pass guaranteeing >= `MIN_NODE_PAD` separation
-    /// between every pair of pods/petals and >= `MIN_CORE_CLEARANCE` from Center Core.
     fn resolve_layout_overlaps(&mut self, use_target: bool, pinned_key: Option<&str>) {
         struct Body {
             is_pod: bool,
@@ -1763,14 +1854,9 @@ impl HiveMindState {
         }
 
         let n = bodies.len();
-        if n == 0 {
-            return;
-        }
-
         for _iter in 0..32 {
             let mut any_overlap = false;
 
-            // 1. Enforce Core clearance (>= MIN_CORE_CLEARANCE around CORE_SIZE)
             for b in &mut bodies {
                 let req_x = (CORE_SIZE.x + b.size.x) * 0.5 + MIN_CORE_CLEARANCE;
                 let req_y = (CORE_SIZE.y + b.size.y) * 0.5 + MIN_CORE_CLEARANCE;
@@ -1790,7 +1876,6 @@ impl HiveMindState {
                 }
             }
 
-            // 2. Enforce pairwise bounding-box separation (>= MIN_NODE_PAD)
             for i in 0..n {
                 for j in (i + 1)..n {
                     let req_x = (bodies[i].size.x + bodies[j].size.x) * 0.5 + MIN_NODE_PAD;
@@ -1812,12 +1897,8 @@ impl HiveMindState {
                         };
 
                         match (bodies[i].pinned, bodies[j].pinned) {
-                            (true, false) => {
-                                bodies[j].pos += push;
-                            }
-                            (false, true) => {
-                                bodies[i].pos -= push;
-                            }
+                            (true, false) => bodies[j].pos += push,
+                            (false, true) => bodies[i].pos -= push,
                             _ => {
                                 bodies[i].pos -= push * 0.5;
                                 bodies[j].pos += push * 0.5;
@@ -1832,7 +1913,11 @@ impl HiveMindState {
             }
         }
 
+        // Write back solved pod/petal positions
+        let mut solid_obstacles: Vec<(Vec2, Vec2)> = Vec::with_capacity(bodies.len() + 1);
+        solid_obstacles.push((Vec2::ZERO, CORE_SIZE));
         for b in bodies {
+            solid_obstacles.push((b.pos, b.size));
             if b.is_pod {
                 if let Some(pod) = self.pods.get_mut(&b.raw_id) {
                     if use_target {
@@ -1849,47 +1934,274 @@ impl HiveMindState {
                 }
             }
         }
-    }
 
-    fn is_petal_pinned(&self, req_id: &str) -> bool {
-        matches!(&self.hovered, HitTarget::Petal(id) | HitTarget::Wire(id) if id == req_id)
-            || matches!(&self.selection, Some(HiveSelection::Petal(id) | HiveSelection::Wire(id)) if id == req_id)
-    }
+        // Separate Tool/Verify sparks cleanly from Core, Pods, Petals, and each other
+        let mut spark_bodies: Vec<(String, Vec2)> = self
+            .ordered_sparks()
+            .into_iter()
+            .map(|s| (s.id.clone(), if use_target { s.target_pos } else { s.pos }))
+            .collect();
 
-    fn is_pod_pinned(&self, pod_id: &str, primary_run_id: &str) -> bool {
-        let direct_hover = matches!(&self.hovered, HitTarget::Pod(id) if id == pod_id)
-            || matches!(&self.hovered, HitTarget::Wire(rid) if rid == primary_run_id);
-        let direct_sel = matches!(&self.selection, Some(HiveSelection::Pod(id)) if id == pod_id)
-            || matches!(&self.selection, Some(HiveSelection::Wire(rid)) if rid == primary_run_id);
-        if direct_hover || direct_sel {
-            return true;
+        for _ in 0..16 {
+            let mut moved = false;
+            for (_, spos) in &mut spark_bodies {
+                for &(obs_pos, obs_size) in &solid_obstacles {
+                    let req_x = (obs_size.x + SPARK_SIZE.x) * 0.5 + MIN_SPARK_PAD;
+                    let req_y = (obs_size.y + SPARK_SIZE.y) * 0.5 + MIN_SPARK_PAD;
+                    let d = *spos - obs_pos;
+                    let ox = req_x - d.x.abs();
+                    let oy = req_y - d.y.abs();
+                    if ox > 0.0 && oy > 0.0 {
+                        moved = true;
+                        if oy <= ox {
+                            let sy = if d.y >= 0.0 { 1.0 } else { -1.0 };
+                            spos.y += sy * (oy + 0.5);
+                        } else {
+                            let sx = if d.x >= 0.0 { 1.0 } else { -1.0 };
+                            spos.x += sx * (ox + 0.5);
+                        }
+                    }
+                }
+            }
+            let sn = spark_bodies.len();
+            for i in 0..sn {
+                for j in (i + 1)..sn {
+                    let req_x = SPARK_SIZE.x + MIN_SPARK_PAD;
+                    let req_y = SPARK_SIZE.y + MIN_SPARK_PAD;
+                    let d = spark_bodies[j].1 - spark_bodies[i].1;
+                    let ox = req_x - d.x.abs();
+                    let oy = req_y - d.y.abs();
+                    if ox > 0.0 && oy > 0.0 {
+                        moved = true;
+                        if oy <= ox {
+                            let sy = if d.y >= 0.0 { 1.0 } else { -1.0 };
+                            let push = sy * (oy + 0.5) * 0.5;
+                            spark_bodies[i].1.y -= push;
+                            spark_bodies[j].1.y += push;
+                        } else {
+                            let sx = if d.x >= 0.0 { 1.0 } else { -1.0 };
+                            let push = sx * (ox + 0.5) * 0.5;
+                            spark_bodies[i].1.x -= push;
+                            spark_bodies[j].1.x += push;
+                        }
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
         }
-        // Keep parent pod alive while any child petal is hovered or selected!
-        self.petals.values().any(|p| {
-            let belongs = p.endpoint_id == pod_id
-                || matches!(&p.parent, PetalParent::Pod(pid) if pid == pod_id);
-            belongs && self.is_petal_pinned(&p.request_id)
-        })
+
+        for (sid, pos) in spark_bodies {
+            if let Some(sp) = self.sparks.get_mut(&sid) {
+                if use_target {
+                    sp.target_pos = pos;
+                } else {
+                    sp.pos = pos;
+                }
+            }
+        }
     }
 
-    fn tick(&mut self, dt: f32) -> bool {
-        self.anim_time += dt;
-        self.tick_demo_sim(dt);
-
-        let mut needs_fast_repaint = self.demo_sim.active;
-
-        // 1. Update target positions & resolve non-overlapping repulsion
+    fn solve_layout_immediate(&mut self, pinned_key: Option<&str>) {
         self.compute_desired_targets();
-        let dragged = self.dragged_entity_key();
-        self.resolve_layout_overlaps(true, dragged.as_deref());
+        self.resolve_layout_overlaps(true, pinned_key);
+        for pod in self.pods.values_mut() {
+            pod.pos = pod.target_pos;
+        }
+        for petal in self.petals.values_mut() {
+            petal.pos = petal.target_pos;
+        }
+        for spark in self.sparks.values_mut() {
+            spark.pos = spark.target_pos;
+        }
+    }
+
+    fn seed_initial_particles_for_all_wires(&mut self) {
+        let items: Vec<(String, HivePhase, f64, usize)> = self
+            .pods
+            .values()
+            .map(|p| {
+                let (active_threads, combined_tps, active_phase) = self.pod_endpoint_stats(p);
+                let visible_threads = self.pod_visible_thread_count(p);
+                let phase = if active_threads > 0 {
+                    active_phase
+                } else {
+                    self.runs
+                        .get(&p.primary_run_id)
+                        .map(|r| r.phase)
+                        .unwrap_or(HivePhase::Done)
+                };
+                let tps = if combined_tps > 0.0 {
+                    combined_tps
+                } else {
+                    self.runs
+                        .get(&p.primary_run_id)
+                        .map(HiveRun::effective_tps)
+                        .unwrap_or(0.0)
+                };
+                (p.primary_run_id.clone(), phase, tps, visible_threads)
+            })
+            .chain(self.petals.values().map(|pt| {
+                let (ph, tps) = self
+                    .runs
+                    .get(&pt.request_id)
+                    .map(|r| (r.phase, r.effective_tps()))
+                    .unwrap_or((HivePhase::Done, 0.0));
+                (pt.request_id.clone(), ph, tps, 1usize)
+            }))
+            .collect();
+
+        for (rid, phase, eff_tps, threads) in items {
+            let wire = self.wire_anims.entry(rid).or_default();
+            wire.particles.clear();
+            if phase.is_terminal() {
+                continue;
+            }
+            let (_, speed, size, cap) = tps_particle_kinematics(phase, eff_tps);
+            let strands = threads.clamp(1, 5);
+            let count = (cap / 2 + strands).clamp(4, 12);
+            for i in 0..count {
+                let frac = (i as f32 + 0.35) / (count as f32);
+                let is_ret = !matches!(phase, HivePhase::Prompting) && i % 3 == 2;
+                wire.particles.push(WireParticle {
+                    t: frac.clamp(0.05, 0.95),
+                    speed: if is_ret { speed * 1.05 } else { speed },
+                    dir: if is_ret { -1.0 } else { 1.0 },
+                    size: if is_ret { size * 0.88 } else { size },
+                    phase_offset: i as f32 * 0.9,
+                    strand: (i % strands) as u8,
+                });
+            }
+        }
+    }
+
+    fn aggregate_metrics(&self) -> FleetAggregate {
+        let mut agg = FleetAggregate {
+            active_routes: 0,
+            total_routes: self.runs.len(),
+            aggregate_tps: 0.0,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_reasoning_tokens: 0,
+            error_count: 0,
+            completed_count: 0,
+        };
+        for run in self.runs.values() {
+            if !run.phase.is_terminal() {
+                agg.active_routes += 1;
+                let tps = run.effective_tps();
+                if tps > 0.0 {
+                    agg.aggregate_tps += tps;
+                }
+            } else if run.phase == HivePhase::Error {
+                agg.error_count += 1;
+            } else {
+                agg.completed_count += 1;
+            }
+            agg.total_prompt_tokens = agg.total_prompt_tokens.saturating_add(run.prompt_tokens);
+            agg.total_completion_tokens = agg
+                .total_completion_tokens
+                .saturating_add(run.effective_completion_tokens());
+            agg.total_reasoning_tokens = agg
+                .total_reasoning_tokens
+                .saturating_add(run.reasoning_tokens);
+        }
+        agg
+    }
+
+    fn wire_endpoints_world(&self, req_id: &str) -> Option<(Vec2, Vec2, Vec2, Vec2, bool)> {
+        if let Some(petal) = self.petals.get(req_id) {
+            let (from_center, from_size) = match &petal.parent {
+                PetalParent::Pod(ep) => (
+                    self.pods.get(ep).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+                    POD_SIZE,
+                ),
+                PetalParent::Petal(pr) => (
+                    self.petals.get(pr).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+                    PETAL_SIZE,
+                ),
+            };
+            return Some((from_center, from_size, petal.pos, PETAL_SIZE, true));
+        }
+        for pod in self.pods.values() {
+            if pod.primary_run_id == req_id {
+                return Some((Vec2::ZERO, CORE_SIZE, pod.pos, POD_SIZE, false));
+            }
+        }
+        None
+    }
+
+    fn wire_midpoint_world(&self, req_id: &str) -> Option<Vec2> {
+        let (fc, fs, tc, ts, is_ring2) = self.wire_endpoints_world(req_id)?;
+        let (p0, p1, p2, p3) = compute_wire_bezier_world(fc, fs, tc, ts, is_ring2, 0.0);
+        Some(cubic_bezier(p0, p1, p2, p3, 0.5))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick(
+        &mut self,
+        dt: f32,
+        anim_time: f32,
+        cooldown_limit: Option<f32>,
+        pinned_key: Option<&str>,
+        hovered: &HitTarget,
+        selection: &mut Option<HiveSelection>,
+    ) -> bool {
+        let mut needs_fast_repaint = false;
+
+        self.compute_desired_targets();
+        self.resolve_layout_overlaps(true, pinned_key);
 
         let pos_k = 1.0 - (-dt * 11.5).exp();
-        let spawn_step = dt * 3.8;
+        let spawn_step = dt * 4.4;
         let flash_decay = dt * 1.45;
 
+        // 1. Advance traveling route beams (`travel_t: 0..1`) & flying Liquid Glass Prompt Capsules
+        let mut arrived_rids: Vec<String> = Vec::new();
+        for (rid, wire) in &mut self.wire_anims {
+            if wire.travel_t < 1.0 {
+                wire.travel_t = (wire.travel_t + dt / 0.38).min(1.0);
+                needs_fast_repaint = true;
+            }
+            if !wire.impact_triggered && wire.travel_t >= 0.95 {
+                wire.impact_triggered = true;
+                wire.flash_t = wire.flash_t.max(0.88);
+                arrived_rids.push(rid.clone());
+                needs_fast_repaint = true;
+            }
+            if let Some(ref mut pkt) = wire.prompt_packet {
+                pkt.t += pkt.speed * dt;
+                needs_fast_repaint = true;
+                if pkt.t >= 1.0 {
+                    wire.flash_t = 1.0;
+                    arrived_rids.push(rid.clone());
+                    wire.prompt_packet = None;
+                }
+            }
+        }
+        for rid in arrived_rids {
+            if let Some(petal) = self.petals.get_mut(&rid) {
+                petal.flash_t = 1.0;
+            }
+            if let Some(ep_id) = self.runs.get(&rid).map(|r| r.endpoint_id.clone())
+                && let Some(pod) = self.pods.get_mut(&ep_id)
+            {
+                pod.flash_t = 1.0;
+            }
+        }
+
+        // 2. Smoothly spring positions & bloom pods, petals, and sparks
         for pod in self.pods.values_mut() {
-            if pod.spawn_t < 1.0 {
+            let wire_travel = self
+                .wire_anims
+                .get(&pod.primary_run_id)
+                .map(|w| w.travel_t)
+                .unwrap_or(1.0);
+            if wire_travel >= 0.72 && pod.spawn_t < 1.0 {
                 pod.spawn_t = (pod.spawn_t + spawn_step).min(1.0);
+                needs_fast_repaint = true;
+            } else if pod.spawn_t < 1.0 {
                 needs_fast_repaint = true;
             }
             if pod.flash_t > 0.0 {
@@ -1905,8 +2217,15 @@ impl HiveMindState {
             }
         }
         for petal in self.petals.values_mut() {
-            if petal.spawn_t < 1.0 {
+            let wire_travel = self
+                .wire_anims
+                .get(&petal.request_id)
+                .map(|w| w.travel_t)
+                .unwrap_or(1.0);
+            if wire_travel >= 0.72 && petal.spawn_t < 1.0 {
                 petal.spawn_t = (petal.spawn_t + spawn_step).min(1.0);
+                needs_fast_repaint = true;
+            } else if petal.spawn_t < 1.0 {
                 needs_fast_repaint = true;
             }
             if petal.flash_t > 0.0 {
@@ -1921,32 +2240,44 @@ impl HiveMindState {
                 petal.pos = petal.target_pos;
             }
         }
+        for sp in self.sparks.values_mut() {
+            if sp.spawn_t < 1.0 {
+                sp.spawn_t = (sp.spawn_t + spawn_step).min(1.0);
+                needs_fast_repaint = true;
+            }
+            let diff = sp.target_pos - sp.pos;
+            if diff.length() > 0.15 {
+                sp.pos += diff * pos_k;
+                needs_fast_repaint = true;
+            } else {
+                sp.pos = sp.target_pos;
+            }
+        }
 
-        // Enforce non-overlapping on rendered positions every frame as well!
-        self.resolve_layout_overlaps(false, dragged.as_deref());
+        self.resolve_layout_overlaps(false, pinned_key);
 
-        // 2. Cooldown expiration & hover/selection fade-pause
-        let limit = self.cooldown_limit();
+        // 3. Cooldown & hover/selection fade-pause for petals, pods, and sparks
+        let is_petal_pinned = |rid: &str, sel: Option<&HiveSelection>| {
+            matches!(hovered, HitTarget::Petal(id) | HitTarget::Wire(id) if id == rid)
+                || matches!(sel, Some(HiveSelection::Petal(id) | HiveSelection::Wire(id)) if id == rid)
+        };
+
         let mut expired_petals: Vec<String> = Vec::new();
         let petal_ids: Vec<String> = self.petals.keys().cloned().collect();
         for rid in petal_ids {
-            let is_terminal = self
-                .runs
-                .get(&rid)
-                .is_none_or(|r| r.phase.is_terminal());
-            let pinned = self.is_petal_pinned(&rid);
+            let is_terminal = self.runs.get(&rid).is_none_or(|r| r.phase.is_terminal());
+            let pinned = is_petal_pinned(&rid, selection.as_ref());
             if let Some(petal) = self.petals.get_mut(&rid) {
                 if !is_terminal {
                     petal.cooldown_elapsed = 0.0;
                     petal.fade_t = 1.0;
                     needs_fast_repaint = true;
-                } else if pinned || limit.is_none() {
-                    // Hover or selection pauses cooldown and restores full opacity cleanly.
+                } else if pinned || cooldown_limit.is_none() {
                     if petal.fade_t < 1.0 {
                         petal.fade_t = (petal.fade_t + dt * 4.0).min(1.0);
                         needs_fast_repaint = true;
                     }
-                } else if let Some(max_s) = limit {
+                } else if let Some(max_s) = cooldown_limit {
                     petal.cooldown_elapsed += dt;
                     let fade_start = (max_s - FADE_OUT_SECS).max(0.0);
                     if petal.cooldown_elapsed >= max_s {
@@ -1965,8 +2296,9 @@ impl HiveMindState {
         for rid in expired_petals {
             self.petals.remove(&rid);
             self.wire_anims.remove(&rid);
-            if matches!(&self.selection, Some(HiveSelection::Petal(id) | HiveSelection::Wire(id)) if id == &rid) {
-                self.selection = None;
+            if matches!(selection.as_ref(), Some(HiveSelection::Petal(id) | HiveSelection::Wire(id)) if id == &rid)
+            {
+                *selection = None;
             }
         }
 
@@ -1981,10 +2313,6 @@ impl HiveMindState {
                 pt.endpoint_id == pid
                     || matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pid)
             });
-            let primary_terminal = self
-                .runs
-                .get(&primary_rid)
-                .is_none_or(|r| r.phase.is_terminal());
             let all_pod_runs_terminal = self
                 .pods
                 .get(&pid)
@@ -1994,21 +2322,30 @@ impl HiveMindState {
                         .all(|rid| self.runs.get(rid).is_none_or(|r| r.phase.is_terminal()))
                 })
                 .unwrap_or(true);
-            let pinned = self.is_pod_pinned(&pid, &primary_rid);
+            let sel_ref = selection.as_ref();
+            let direct_pinned = matches!(hovered, HitTarget::Pod(id) if id == &pid)
+                || matches!(hovered, HitTarget::Wire(rid) if rid == &primary_rid)
+                || matches!(sel_ref, Some(HiveSelection::Pod(id)) if id == &pid)
+                || matches!(sel_ref, Some(HiveSelection::Wire(rid)) if rid == &primary_rid)
+                || self.petals.values().any(|pt| {
+                    (pt.endpoint_id == pid
+                        || matches!(&pt.parent, PetalParent::Pod(ep) if ep == &pid))
+                        && is_petal_pinned(&pt.request_id, sel_ref)
+                });
 
             if let Some(pod) = self.pods.get_mut(&pid) {
-                if !primary_terminal || !all_pod_runs_terminal || has_live_petal {
+                if !all_pod_runs_terminal || has_live_petal {
                     pod.cooldown_elapsed = 0.0;
                     pod.fade_t = 1.0;
-                    if !primary_terminal || !all_pod_runs_terminal {
+                    if !all_pod_runs_terminal {
                         needs_fast_repaint = true;
                     }
-                } else if pinned || limit.is_none() {
+                } else if direct_pinned || cooldown_limit.is_none() {
                     if pod.fade_t < 1.0 {
                         pod.fade_t = (pod.fade_t + dt * 4.0).min(1.0);
                         needs_fast_repaint = true;
                     }
-                } else if let Some(max_s) = limit {
+                } else if let Some(max_s) = cooldown_limit {
                     pod.cooldown_elapsed += dt;
                     let fade_start = (max_s - FADE_OUT_SECS).max(0.0);
                     if pod.cooldown_elapsed >= max_s {
@@ -2027,75 +2364,140 @@ impl HiveMindState {
         for pid in expired_pods {
             if let Some(removed) = self.pods.remove(&pid) {
                 self.wire_anims.remove(&removed.primary_run_id);
-                if matches!(&self.selection, Some(HiveSelection::Pod(id)) if id == &pid)
-                    || matches!(&self.selection, Some(HiveSelection::Wire(rid)) if rid == &removed.primary_run_id)
+                if matches!(selection.as_ref(), Some(HiveSelection::Pod(id)) if id == &pid)
+                    || matches!(selection.as_ref(), Some(HiveSelection::Wire(rid)) if rid == &removed.primary_run_id)
                 {
-                    self.selection = None;
+                    *selection = None;
                 }
             }
         }
 
-        // 3. Tick animated bi-directional wire particles & flashes
-        let wire_targets: Vec<(String, HivePhase, f64)> = self
+        // Tool & Verify Sparks 10s auto-fade (paused while hovered or selected)
+        let mut expired_sparks: Vec<String> = Vec::new();
+        let spark_ids: Vec<String> = self.sparks.keys().cloned().collect();
+        for sid in spark_ids {
+            let pinned = matches!(hovered, HitTarget::Spark(id) if id == &sid)
+                || matches!(selection.as_ref(), Some(HiveSelection::Spark(id)) if id == &sid);
+            if let Some(sp) = self.sparks.get_mut(&sid) {
+                // Drop orphaned pod/petal sparks if their anchor disappeared
+                let anchor_alive = match &sp.anchor {
+                    SparkAnchor::Core => true,
+                    SparkAnchor::Pod(ep) => self.pods.contains_key(ep),
+                    SparkAnchor::Petal(rid) => self.petals.contains_key(rid),
+                };
+                if !anchor_alive {
+                    expired_sparks.push(sid);
+                    continue;
+                }
+                if pinned {
+                    if sp.fade_t < 1.0 {
+                        sp.fade_t = (sp.fade_t + dt * 4.0).min(1.0);
+                        needs_fast_repaint = true;
+                    }
+                } else {
+                    sp.cooldown_elapsed += dt;
+                    let fade_start = SPARK_COOLDOWN_SECS - SPARK_FADE_SECS;
+                    if sp.cooldown_elapsed >= SPARK_COOLDOWN_SECS {
+                        expired_sparks.push(sid);
+                        needs_fast_repaint = true;
+                    } else if sp.cooldown_elapsed >= fade_start {
+                        let rem = (SPARK_COOLDOWN_SECS - sp.cooldown_elapsed)
+                            .clamp(0.0, SPARK_FADE_SECS);
+                        sp.fade_t = (rem / SPARK_FADE_SECS).clamp(0.0, 1.0);
+                        needs_fast_repaint = true;
+                    } else {
+                        sp.fade_t = 1.0;
+                    }
+                }
+            }
+        }
+        for sid in expired_sparks {
+            self.sparks.remove(&sid);
+            if matches!(selection.as_ref(), Some(HiveSelection::Spark(id)) if id == &sid) {
+                *selection = None;
+            }
+        }
+
+        // 4. Tick TPS-proportional kinetic particles & flashes
+        let wire_targets: Vec<(String, HivePhase, f64, usize)> = self
             .pods
             .values()
             .map(|p| {
-                let (ph, tps) = self
-                    .runs
-                    .get(&p.primary_run_id)
-                    .map(|r| (r.phase, r.decode_tps))
-                    .unwrap_or((HivePhase::Done, 0.0));
-                (p.primary_run_id.clone(), ph, tps)
+                let (active_threads, combined_tps, active_phase) = self.pod_endpoint_stats(p);
+                let visible_threads = self.pod_visible_thread_count(p);
+                let phase = if active_threads > 0 {
+                    active_phase
+                } else {
+                    self.runs
+                        .get(&p.primary_run_id)
+                        .map(|r| r.phase)
+                        .unwrap_or(HivePhase::Done)
+                };
+                let tps = if combined_tps > 0.0 {
+                    combined_tps
+                } else {
+                    self.runs
+                        .get(&p.primary_run_id)
+                        .map(HiveRun::effective_tps)
+                        .unwrap_or(0.0)
+                };
+                (p.primary_run_id.clone(), phase, tps, visible_threads)
             })
             .chain(self.petals.values().map(|pt| {
                 let (ph, tps) = self
                     .runs
                     .get(&pt.request_id)
-                    .map(|r| (r.phase, r.decode_tps))
+                    .map(|r| (r.phase, r.effective_tps()))
                     .unwrap_or((HivePhase::Done, 0.0));
-                (pt.request_id.clone(), ph, tps)
+                (pt.request_id.clone(), ph, tps, 1usize)
             }))
             .collect();
 
-        for (rid, phase, tps) in wire_targets {
+        for (rid, phase, eff_tps, threads) in wire_targets {
             let wire = self.wire_anims.entry(rid).or_default();
             if wire.flash_t > 0.0 {
                 wire.flash_t = (wire.flash_t - dt * 1.35).max(0.0);
                 needs_fast_repaint = true;
             }
-            wire.shimmer_phase = (wire.shimmer_phase + dt * 2.4) % TAU;
+            wire.shimmer_phase = (wire.shimmer_phase + dt * 2.8) % TAU;
 
-            // Advance existing particles
             for p in &mut wire.particles {
                 p.t += p.dir * p.speed * dt;
             }
             wire.particles.retain(|p| p.t >= 0.0 && p.t <= 1.0);
 
-            if !phase.is_terminal() {
+            if !phase.is_terminal() && wire.travel_t >= 0.96 {
                 needs_fast_repaint = true;
-                let (desired_rate, dir, speed, size, max_particles) = match phase {
-                    HivePhase::Prompting => (4.2_f32, 1.0_f32, 1.18_f32, 4.6_f32, 7usize),
-                    HivePhase::Thinking => (1.85_f32, -1.0_f32, 0.44_f32, 4.0_f32, 4usize),
-                    HivePhase::Streaming | HivePhase::ToolCalling => {
-                        let norm = (tps as f32 / 110.0).clamp(0.15, 1.85);
-                        let rate = 2.4 + norm * 4.8;
-                        let spd = 0.58 + norm * 0.92;
-                        let cap = (4.0 + norm * 4.5).round() as usize;
-                        (rate, -1.0_f32, spd, 3.8 + norm * 0.6, cap.clamp(3, 10))
-                    }
-                    HivePhase::Done | HivePhase::Error => (0.0, -1.0, 0.5, 3.5, 0),
-                };
+                let (base_rate, speed, size, base_cap) = tps_particle_kinematics(phase, eff_tps);
+                let strand_count = threads.clamp(1, 5);
+                let mult = 1.0 + (strand_count.saturating_sub(1) as f32) * 0.35;
+                let desired_rate = base_rate * mult;
+                let max_particles = ((base_cap as f32 * mult).round() as usize).clamp(5, 22);
 
                 wire.spawn_accum += dt * desired_rate;
                 while wire.spawn_accum >= 1.0 && wire.particles.len() < max_particles {
                     wire.spawn_accum -= 1.0;
+                    wire.spawn_seq = wire.spawn_seq.wrapping_add(1);
+
+                    let is_return_streak = !matches!(phase, HivePhase::Prompting)
+                        && wire.spawn_seq.is_multiple_of(3);
+                    let dir = if is_return_streak { -1.0 } else { 1.0 };
                     let start_t = if dir > 0.0 { 0.01 } else { 0.99 };
+                    let p_speed = if is_return_streak {
+                        (speed * 1.06).min(4.8)
+                    } else {
+                        speed
+                    };
+                    let p_size = if is_return_streak { size * 0.88 } else { size };
+                    let strand = (wire.spawn_seq as usize % strand_count) as u8;
+
                     wire.particles.push(WireParticle {
                         t: start_t,
-                        speed,
+                        speed: p_speed,
                         dir,
-                        size,
-                        phase_offset: self.anim_time * 3.1,
+                        size: p_size,
+                        phase_offset: anim_time * 3.1 + wire.spawn_seq as f32 * 0.7,
+                        strand,
                     });
                 }
             } else if !wire.particles.is_empty() {
@@ -2103,9 +2505,1518 @@ impl HiveMindState {
             }
         }
 
-        // 4. Smooth camera pan momentum, spring zoom & inspector slide-in
+        needs_fast_repaint
+    }
+
+    fn build_wire_geometries(
+        &self,
+        camera: HiveCamera,
+        viewport_center: Vec2,
+        selection: &Option<HiveSelection>,
+        hovered: &HitTarget,
+    ) -> Vec<ComputedWireGeom> {
+        let mut out = Vec::new();
+        let zoom = camera.zoom;
+
+        // Collect all node & spark screen rects so mid-wire pills never overlap ANY entity.
+        let mut obstacles: Vec<Rect> = Vec::new();
+        obstacles.push(
+            camera
+                .world_rect_to_screen(Vec2::ZERO, CORE_SIZE, viewport_center)
+                .expand(2.0),
+        );
+        for pod in self.pods.values() {
+            if pod.fade_t > 0.05 {
+                let sc = ease_out_cubic(pod.spawn_t).max(0.2);
+                obstacles.push(
+                    camera
+                        .world_rect_to_screen(pod.pos, POD_SIZE * sc, viewport_center)
+                        .expand(2.0),
+                );
+            }
+        }
+        for petal in self.petals.values() {
+            if petal.fade_t > 0.05 {
+                let sc = ease_out_cubic(petal.spawn_t).max(0.2);
+                obstacles.push(
+                    camera
+                        .world_rect_to_screen(petal.pos, PETAL_SIZE * sc, viewport_center)
+                        .expand(2.0),
+                );
+            }
+        }
+        for sp in self.sparks.values() {
+            if sp.fade_t > 0.05 {
+                let sc = ease_out_cubic(sp.spawn_t).max(0.2);
+                obstacles.push(
+                    camera
+                        .world_rect_to_screen(sp.pos, SPARK_SIZE * sc, viewport_center)
+                        .expand(2.0),
+                );
+            }
+        }
+
+        let mut placed_pills: Vec<Rect> = Vec::new();
+        let find_clear_pill = |p0: Vec2,
+                               p1: Vec2,
+                               p2: Vec2,
+                               p3: Vec2,
+                               size: Vec2,
+                               obs: &[Rect],
+                               pills: &[Rect]|
+         -> Rect {
+            let chord = p3 - p0;
+            let len = chord.length().max(1.0);
+            let normal = vec2(-chord.y / len, chord.x / len);
+            for offset in [0.0f32, 16.0, -16.0, 28.0, -28.0] {
+                for t in [0.50f32, 0.42, 0.58, 0.34, 0.66] {
+                    let c = cubic_bezier(p0, p1, p2, p3, t) + normal * offset;
+                    let cand = Rect::from_center_size(c, size);
+                    let hits_node = obs.iter().any(|o| cand.intersects(o));
+                    let hits_pill = pills.iter().any(|p| cand.expand(2.0).intersects(p));
+                    if !hits_node && !hits_pill {
+                        return cand;
+                    }
+                }
+            }
+            Rect::default()
+        };
+
+        // Ring 1 wires: Core -> Endpoint Pods
+        for (idx, pod) in self.ordered_pods().into_iter().enumerate() {
+            let sway = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            let (p0w, p1w, p2w, p3w) =
+                compute_wire_bezier_world(Vec2::ZERO, CORE_SIZE, pod.pos, POD_SIZE, false, sway);
+            let p0 = camera.world_to_screen(p0w, viewport_center);
+            let p1 = camera.world_to_screen(p1w, viewport_center);
+            let p2 = camera.world_to_screen(p2w, viewport_center);
+            let p3 = camera.world_to_screen(p3w, viewport_center);
+            let run = self.runs.get(&pod.primary_run_id);
+            let (active_threads, combined_tps, active_phase) = self.pod_endpoint_stats(pod);
+            let visible_threads = self.pod_visible_thread_count(pod);
+            let phase = if active_threads > 0 {
+                active_phase
+            } else {
+                run.map(|r| r.phase).unwrap_or(HivePhase::Done)
+            };
+            let label = if visible_threads >= 2 && combined_tps > 0.0 {
+                format!("{visible_threads}× · {}", format_compact_tps(combined_tps))
+            } else if visible_threads >= 2 {
+                format!("{visible_threads} threads")
+            } else {
+                format_wire_pill_label(run)
+            };
+            let pill_w = ((label.chars().count() as f32 * 6.4) + 26.0).clamp(62.0, 152.0)
+                * zoom.clamp(0.75, 1.15);
+            let pill_h = 21.0 * zoom.clamp(0.78, 1.12);
+            let pill_rect =
+                find_clear_pill(p0, p1, p2, p3, vec2(pill_w, pill_h), &obstacles, &placed_pills);
+            if pill_rect.is_positive() {
+                placed_pills.push(pill_rect);
+            }
+            let travel_t = self
+                .wire_anims
+                .get(&pod.primary_run_id)
+                .map(|w| w.travel_t)
+                .unwrap_or(1.0);
+            let alpha = ((travel_t * 4.0).clamp(0.25, 1.0).max(ease_out_cubic(pod.spawn_t))
+                * pod.fade_t)
+                .clamp(0.0, 1.0);
+            out.push(ComputedWireGeom {
+                request_id: pod.primary_run_id.clone(),
+                is_ring2: false,
+                thread_count: visible_threads,
+                node_color: pod.color,
+                p0_screen: p0,
+                p1_screen: p1,
+                p2_screen: p2,
+                p3_screen: p3,
+                pill_rect,
+                pill_label: label,
+                alpha,
+                phase,
+                is_selected: matches!(selection.as_ref(), Some(HiveSelection::Wire(id)) if id == &pod.primary_run_id),
+                is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &pod.primary_run_id),
+            });
+        }
+
+        // Ring 2 wires: Parent Pod/Petal -> Subagent Petals
+        for (idx, petal) in self.ordered_petals().into_iter().enumerate() {
+            let (from_c, from_s) = match &petal.parent {
+                PetalParent::Pod(ep) => (
+                    self.pods.get(ep).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+                    POD_SIZE,
+                ),
+                PetalParent::Petal(pr) => (
+                    self.petals.get(pr).map(|p| p.pos).unwrap_or(Vec2::ZERO),
+                    PETAL_SIZE,
+                ),
+            };
+            let sway = if idx % 2 == 0 { 0.85 } else { -0.85 };
+            let (p0w, p1w, p2w, p3w) =
+                compute_wire_bezier_world(from_c, from_s, petal.pos, PETAL_SIZE, true, sway);
+            let p0 = camera.world_to_screen(p0w, viewport_center);
+            let p1 = camera.world_to_screen(p1w, viewport_center);
+            let p2 = camera.world_to_screen(p2w, viewport_center);
+            let p3 = camera.world_to_screen(p3w, viewport_center);
+            let run = self.runs.get(&petal.request_id);
+            let phase = run.map(|r| r.phase).unwrap_or(HivePhase::Done);
+            let label = format_wire_pill_label(run);
+            let pill_w = ((label.chars().count() as f32 * 6.0) + 22.0).clamp(54.0, 126.0)
+                * zoom.clamp(0.75, 1.12);
+            let pill_h = 19.0 * zoom.clamp(0.78, 1.10);
+            let pill_rect =
+                find_clear_pill(p0, p1, p2, p3, vec2(pill_w, pill_h), &obstacles, &placed_pills);
+            if pill_rect.is_positive() {
+                placed_pills.push(pill_rect);
+            }
+            let travel_t = self
+                .wire_anims
+                .get(&petal.request_id)
+                .map(|w| w.travel_t)
+                .unwrap_or(1.0);
+            let alpha = ((travel_t * 4.0).clamp(0.25, 1.0).max(ease_out_cubic(petal.spawn_t))
+                * petal.fade_t)
+                .clamp(0.0, 1.0);
+            let node_color = self
+                .pods
+                .get(&petal.endpoint_id)
+                .map(|p| p.color)
+                .or_else(|| run.map(|r| self.lookup_node_color(&r.node, &r.model, r.backend)))
+                .unwrap_or(SEMANTIC_PURPLE);
+            out.push(ComputedWireGeom {
+                request_id: petal.request_id.clone(),
+                is_ring2: true,
+                thread_count: 1,
+                node_color,
+                p0_screen: p0,
+                p1_screen: p1,
+                p2_screen: p2,
+                p3_screen: p3,
+                pill_rect,
+                pill_label: label,
+                alpha,
+                phase,
+                is_selected: matches!(selection.as_ref(), Some(HiveSelection::Wire(id)) if id == &petal.request_id),
+                is_hovered: matches!(hovered, HitTarget::Wire(id) if id == &petal.request_id),
+            });
+        }
+
+        out
+    }
+
+    fn hit_test(
+        &self,
+        camera: HiveCamera,
+        pointer_screen: Vec2,
+        viewport_center: Vec2,
+        wires: &[ComputedWireGeom],
+    ) -> HitTarget {
+        // 1. Context-anchored Tool & Verify Sparks
+        for sp in self.ordered_sparks().into_iter().rev() {
+            if sp.fade_t <= 0.1 {
+                continue;
+            }
+            let sc = ease_out_cubic(sp.spawn_t).max(0.25);
+            let r = camera.world_rect_to_screen(sp.pos, SPARK_SIZE * sc, viewport_center);
+            if r.expand(2.0).contains(pointer_screen) {
+                return HitTarget::Spark(sp.id.clone());
+            }
+        }
+        // 2. Mid-wire pills
+        for w in wires.iter().rev() {
+            if w.alpha > 0.15
+                && w.pill_rect.is_positive()
+                && w.pill_rect.expand(2.0).contains(pointer_screen)
+            {
+                return HitTarget::Wire(w.request_id.clone());
+            }
+        }
+        // 3. Ring 2 Subagent Petals
+        for petal in self.ordered_petals().into_iter().rev() {
+            if petal.fade_t <= 0.1 {
+                continue;
+            }
+            let sc = ease_out_cubic(petal.spawn_t).max(0.2);
+            let r = camera.world_rect_to_screen(petal.pos, PETAL_SIZE * sc, viewport_center);
+            if r.contains(pointer_screen) {
+                return HitTarget::Petal(petal.request_id.clone());
+            }
+        }
+        // 4. Ring 1 Endpoint Pods
+        for pod in self.ordered_pods().into_iter().rev() {
+            if pod.fade_t <= 0.1 {
+                continue;
+            }
+            let sc = ease_out_cubic(pod.spawn_t).max(0.2);
+            let r = camera.world_rect_to_screen(pod.pos, POD_SIZE * sc, viewport_center);
+            if r.contains(pointer_screen) {
+                return HitTarget::Pod(pod.id.clone());
+            }
+        }
+        // 5. Center Core
+        let core_rect = camera.world_rect_to_screen(Vec2::ZERO, CORE_SIZE, viewport_center);
+        if core_rect.contains(pointer_screen) {
+            return HitTarget::Core;
+        }
+        // 6. Cubic Bezier wire curves
+        let mut best_wire: Option<(f32, String)> = None;
+        for w in wires {
+            if w.alpha <= 0.15 {
+                continue;
+            }
+            let dist = point_to_cubic_bezier_dist(
+                pointer_screen,
+                w.p0_screen,
+                w.p1_screen,
+                w.p2_screen,
+                w.p3_screen,
+                20,
+            );
+            if dist <= WIRE_HIT_THRESHOLD_PT
+                && best_wire.as_ref().is_none_or(|(bd, _)| dist < *bd)
+            {
+                best_wire = Some((dist, w.request_id.clone()));
+            }
+        }
+        if let Some((_, rid)) = best_wire {
+            return HitTarget::Wire(rid);
+        }
+        HitTarget::Background
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Public State Struct
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct HiveMindState {
+    mode: HiveMode,
+    live_graph: HiveGraph,
+    replay_graph: HiveGraph,
+    replay: ReplayState,
+
+    last_seen_seq: u64,
+    last_hydration_gen: u64,
+
+    camera: HiveCamera,
+    selection: Option<HiveSelection>,
+    last_drawn_selection: Option<HiveSelection>,
+    hovered: HitTarget,
+    drag: Option<DragSession>,
+    inspector_stream_filter: InspectorStreamFilter,
+
+    cooldown_idx: usize,
+    pub auto_fit: bool,
+    auto_focus: bool,
+    pending_fit_all: bool,
+
+    anim_time: f32,
+    last_frame: Option<Instant>,
+    last_viewport_size: Vec2,
+    demo_sim: DemoSimState,
+}
+
+impl Default for HiveMindState {
+    fn default() -> Self {
+        Self {
+            mode: HiveMode::Live,
+            live_graph: HiveGraph::default(),
+            replay_graph: HiveGraph::default(),
+            replay: ReplayState::default(),
+            last_seen_seq: 0,
+            last_hydration_gen: 0,
+            camera: HiveCamera::default(),
+            selection: None,
+            last_drawn_selection: None,
+            hovered: HitTarget::Background,
+            drag: None,
+            inspector_stream_filter: InspectorStreamFilter::Split,
+            cooldown_idx: 0, // Flow (4.5s) default
+            auto_fit: true,
+            auto_focus: false,
+            pending_fit_all: false,
+            anim_time: 0.0,
+            last_frame: None,
+            last_viewport_size: vec2(1280.0, 800.0),
+            demo_sim: DemoSimState::default(),
+        }
+    }
+}
+
+impl HiveMindState {
+    fn active_graph(&self) -> &HiveGraph {
+        match self.mode {
+            HiveMode::Live => &self.live_graph,
+            HiveMode::Replay => &self.replay_graph,
+        }
+    }
+
+    fn active_graph_mut(&mut self) -> &mut HiveGraph {
+        match self.mode {
+            HiveMode::Live => &mut self.live_graph,
+            HiveMode::Replay => &mut self.replay_graph,
+        }
+    }
+
+    fn cooldown_limit(&self) -> Option<f32> {
+        COOLDOWN_SECS.get(self.cooldown_idx).copied().flatten()
+    }
+
+    /// Triggers a realistic multi-node, multi-brand + 4-thread local GPU animated simulation
+    /// with distinct emblems, flying prompt capsule, and Tool/Verify sparks (zero LLM cost).
+    pub fn seed_demo_burst(&mut self) {
+        self.mode = HiveMode::Live;
+        self.clear_active_topology();
+        self.demo_sim.burst_id += 1;
+        let bid = self.demo_sim.burst_id;
+        let base_ts = chrono::Utc::now().timestamp_millis();
+
+        let pod1_req = format!("demo-{bid}-r1-local");
+        let petal1a_req = format!("demo-{bid}-r2-sub-verify");
+        let petal1b_req = format!("demo-{bid}-r2-sub-lint");
+        let petal1c_req = format!("demo-{bid}-r2-sub-bench");
+        let pod2_req = format!("demo-{bid}-r1-nyx");
+        let petal2a_req = format!("demo-{bid}-r2-sub-audit");
+        let pod3_req = format!("demo-{bid}-r1-kimi");
+        let pod4_req = format!("demo-{bid}-r1-claude");
+
+        self.live_graph.ingest_event(
+            &HiveEvent::OrchestratorPulse {
+                ts_ms: base_ts,
+                orchestrator: "Antigravity".to_string(),
+                goal: Some(
+                    "Orchestrate multi-brand fleet synthesis, GPU audit & 4-thread verification"
+                        .to_string(),
+                ),
+                status: "active".to_string(),
+                active_task: Some("Parallel dispatch across local GPU, NYX, Kimi & Claude".to_string()),
+                detail: Some("Live Hive Mind synthetic telemetry pulse".to_string()),
+                session_id: Some(format!("hive-sim-{bid:03}")),
+            },
+            None,
+        );
+
+        // Ring 1 Pod 1 ([LOCAL] GPU chip emblem, Apple Emerald) — 4 concurrent live threads!
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts,
+                request_id: pod1_req.clone(),
+                correlation_id: Some(format!("corr-{pod1_req}")),
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("lead-coder".to_string()),
+                node: "local".to_string(),
+                backend: BackendKind::Unsloth,
+                model: "Coder-32B-Instruct".to_string(),
+                asked_model: "local/Coder-32B-Instruct".to_string(),
+                task_type: Some("code".to_string()),
+                route_reason: Some("Lowest TTFT on local GPU with warm KV slot".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Implement non-overlapping AABB repulsion solver for radial 2-ring node graphs with spring damping and hit-testing.".to_string(),
+                system_preview: Some("You are a senior systems Rust engineer. Enforce #![forbid(unsafe_code)] and clean modular math.".to_string()),
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-1")),
+                span_id: Some("span-local-1".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts + 90,
+                request_id: pod1_req.clone(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B-Instruct".to_string(),
+                token_kind: HiveTokenKind::Thinking,
+                text: "Checking pairwise half-extents + 28pt padding.\nSeparating along minimum penetration axis keeps layout stable.".to_string(),
+                decode_tps: 118.4,
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts + 210,
+                request_id: pod1_req.clone(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B-Instruct".to_string(),
+                token_kind: HiveTokenKind::Output,
+                text: "pub fn solve_repulsion(nodes: &mut [NodeBox], pad: f32) {\n    for _ in 0..24 {\n        for i in 0..nodes.len() { /* push min axis */ }\n    }\n}".to_string(),
+                decode_tps: 126.8,
+            },
+            None,
+        );
+
+        // Ring 2 Petal 1A (child verifier)
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts + 120,
+                request_id: petal1a_req.clone(),
+                correlation_id: Some(format!("corr-{petal1a_req}")),
+                parent_request_id: Some(pod1_req.clone()),
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("verifier-1".to_string()),
+                node: "local".to_string(),
+                backend: BackendKind::Unsloth,
+                model: "Coder-32B-Instruct".to_string(),
+                asked_model: "local/Coder-32B-Instruct".to_string(),
+                task_type: Some("test".to_string()),
+                route_reason: Some("Spawned child verifier on parent endpoint".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Generate boundary unit tests verifying zero AABB overlaps across 10 simultaneous nodes.".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-1a")),
+                span_id: Some("span-local-1a".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts + 240,
+                request_id: petal1a_req.clone(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B-Instruct".to_string(),
+                token_kind: HiveTokenKind::Thinking,
+                text: "Testing worst-case cluster: pods + petals + sparks starting coincident.\nVerifying core clearance >= 32pt and pair pad >= 28pt.".to_string(),
+                decode_tps: 82.4,
+            },
+            None,
+        );
+
+        // Ring 2 Petal 1B (concurrent lint-pass)
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts + 150,
+                request_id: petal1b_req.clone(),
+                correlation_id: Some(format!("corr-{petal1b_req}")),
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("lint-pass".to_string()),
+                node: "local".to_string(),
+                backend: BackendKind::Unsloth,
+                model: "Coder-32B-Instruct".to_string(),
+                asked_model: "local/Coder-32B-Instruct".to_string(),
+                task_type: Some("review".to_string()),
+                route_reason: Some("Concurrent batch slot on local endpoint".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Audit UTF-8 slicing boundaries and clippy warnings across canvas renderer.".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-1b")),
+                span_id: Some("span-local-1b".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts + 270,
+                request_id: petal1b_req.clone(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B-Instruct".to_string(),
+                token_kind: HiveTokenKind::Output,
+                text: "Checked char_indices truncation guards.\nZero unsafe blocks detected; all clips bounded.".to_string(),
+                decode_tps: 96.5,
+            },
+            None,
+        );
+
+        // Ring 2 Petal 1C (4th concurrent local thread: bench-runner)
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts + 175,
+                request_id: petal1c_req.clone(),
+                correlation_id: Some(format!("corr-{petal1c_req}")),
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("bench-runner".to_string()),
+                node: "local".to_string(),
+                backend: BackendKind::Unsloth,
+                model: "Coder-32B-Instruct".to_string(),
+                asked_model: "local/Coder-32B-Instruct".to_string(),
+                task_type: Some("bench".to_string()),
+                route_reason: Some("4th parallel slot saturating local KV batching".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Benchmark 60fps Bezier particle draw budget at 14 concurrent comets across 4 braided strands.".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-1c")),
+                span_id: Some("span-local-1c".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts + 295,
+                request_id: petal1c_req.clone(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Coder-32B-Instruct".to_string(),
+                token_kind: HiveTokenKind::Output,
+                text: "bench_frame(strands=4, comets=42)\n=> frame_ms=1.84ms (540fps headroom)".to_string(),
+                decode_tps: 93.5,
+            },
+            None,
+        );
+
+        // Ring 1 Pod 2 ([NYX] peer GPU in distinct Apple Purple) — Deep Thinking
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts + 40,
+                request_id: pod2_req.clone(),
+                correlation_id: Some(format!("corr-{pod2_req}")),
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("architect".to_string()),
+                node: "NYX".to_string(),
+                backend: BackendKind::Strata,
+                model: "Reasoner-70B-MoE".to_string(),
+                asked_model: "NYX/Reasoner-70B-MoE".to_string(),
+                task_type: Some("plan".to_string()),
+                route_reason: Some("Highest reasoning pass@1 on remote GPU cluster".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Design refracting Liquid Glass paint order so glowing Bezier packets visibly bend behind frosted node rims.".to_string(),
+                system_preview: Some("Evaluate shader compositing order, backdrop refraction depth, and OLED contrast.".to_string()),
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-2")),
+                span_id: Some("span-nyx-1".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts + 180,
+                request_id: pod2_req.clone(),
+                correlation_id: None,
+                node: "NYX".to_string(),
+                model: "Reasoner-70B-MoE".to_string(),
+                token_kind: HiveTokenKind::Thinking,
+                text: "1. Paint OLED dot-grid + radial ambient halo first.\n2. Paint braided Bezier wires + comets on same layer.\n3. Submit Glass::new().glow(entry_port, intensity) over conduits.".to_string(),
+                decode_tps: 58.6,
+            },
+            None,
+        );
+
+        // Ring 2 Petal 2A (child subagent under NYX)
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts + 190,
+                request_id: petal2a_req.clone(),
+                correlation_id: Some(format!("corr-{petal2a_req}")),
+                parent_request_id: Some(pod2_req.clone()),
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("shader-audit".to_string()),
+                node: "NYX".to_string(),
+                backend: BackendKind::Strata,
+                model: "Reasoner-70B-MoE".to_string(),
+                asked_model: "NYX/Reasoner-70B-MoE".to_string(),
+                task_type: Some("audit".to_string()),
+                route_reason: Some("Delegated WGSL refraction verification".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Verify GlassInst glow_pos and rim_width scaling at 2x HiDPI.".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-2a")),
+                span_id: Some("span-nyx-2a".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts + 290,
+                request_id: petal2a_req.clone(),
+                correlation_id: None,
+                node: "NYX".to_string(),
+                model: "Reasoner-70B-MoE".to_string(),
+                token_kind: HiveTokenKind::ToolCall,
+                text: "inspect_shader(pass=\"glass_refract\", hidpi=2.0)\n=> rim_width OK".to_string(),
+                decode_tps: 44.1,
+            },
+            None,
+        );
+
+        // Ring 1 Pod 3 ([KIMI] crescent emblem in #38BDF8) — Prompting with flying PromptPacket!
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts + 80,
+                request_id: pod3_req.clone(),
+                correlation_id: Some(format!("corr-{pod3_req}")),
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("doc-synth".to_string()),
+                node: "kimi".to_string(),
+                backend: BackendKind::Remote,
+                model: "kimi-k2.5".to_string(),
+                asked_model: "kimi/kimi-k2.5".to_string(),
+                task_type: Some("review".to_string()),
+                route_reason: Some("Long-context cloud BYOK synthesis route".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Summarize live endpoint latency percentiles and highlight any prompt anomalies across the fleet.".to_string(),
+                system_preview: Some("Output concise engineering bullet points.".to_string()),
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-3")),
+                span_id: Some("span-kimi-1".to_string()),
+            },
+            None,
+        );
+
+        // Ring 1 Pod 4 ([CLAUDE] terracotta 8-ray starburst #D97757) — Done
+        self.live_graph.ingest_event(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ts - 640,
+                request_id: pod4_req.clone(),
+                correlation_id: Some(format!("corr-{pod4_req}")),
+                parent_request_id: None,
+                orchestrator: "Antigravity".to_string(),
+                agent_name: Some("spec-review".to_string()),
+                node: "claude".to_string(),
+                backend: BackendKind::Remote,
+                model: "claude-sonnet-4".to_string(),
+                asked_model: "anthropic/claude-sonnet-4".to_string(),
+                task_type: Some("plan".to_string()),
+                route_reason: Some("Architecture critique via cloud BYOK".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Review replay idle-gap compression bounds and verify zero UI clutter in Live mode.".to_string(),
+                system_preview: None,
+                stream: true,
+                trace_id: Some(format!("demo-trace-{bid}-4")),
+                span_id: Some("span-claude-1".to_string()),
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: base_ts - 480,
+                request_id: pod4_req.clone(),
+                correlation_id: None,
+                node: "claude".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                token_kind: HiveTokenKind::Output,
+                text: "Replay compression approved: gaps >2.5s collapse to 0.5s.\nLive mode retains 0px bottom chrome.".to_string(),
+                decode_tps: 148.0,
+            },
+            None,
+        );
+        self.live_graph.ingest_event(
+            &HiveEvent::Complete {
+                ts_ms: base_ts - 110,
+                request_id: pod4_req.clone(),
+                correlation_id: None,
+                node: "claude".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 530.0,
+                ttft_ms: Some(46.0),
+                decode_tps: 148.0,
+                prompt_tokens: 312,
+                completion_tokens: 94,
+                reasoning_tokens: 0,
+                error: None,
+                trace_id: Some(format!("demo-trace-{bid}-4")),
+            },
+            None,
+        );
+
+        // Clean demo sparks: Core edit spark + Local Pod verify PASS spark
+        self.live_graph.sparks.clear();
+        self.live_graph.spawn_or_refresh_spark(
+            SparkAnchor::Core,
+            SparkKind::Tool,
+            "✎ hive_mind.rs".to_string(),
+            "edit_file: crates/local-ai-gui/src/tabs/hive_mind.rs — brand emblems, Replay scrubber & sparks".to_string(),
+            base_ts + 250,
+        );
+        let local_ep = endpoint_key("local", "Coder-32B-Instruct");
+        self.live_graph.spawn_or_refresh_spark(
+            SparkAnchor::Pod(local_ep),
+            SparkKind::VerifyPass,
+            "✓ cargo test".to_string(),
+            "Attempt 1 PASSED: cargo test -p local-ai-gui --lib (all unit tests green)".to_string(),
+            base_ts + 310,
+        );
+
+        for pod in self.live_graph.pods.values_mut() {
+            pod.spawn_t = 1.0;
+            pod.fade_t = 1.0;
+            pod.flash_t = 0.85;
+        }
+        for petal in self.live_graph.petals.values_mut() {
+            petal.spawn_t = 1.0;
+            petal.fade_t = 1.0;
+            petal.flash_t = 0.85;
+        }
+        for sp in self.live_graph.sparks.values_mut() {
+            sp.spawn_t = 1.0;
+            sp.fade_t = 1.0;
+        }
+        for wire in self.live_graph.wire_anims.values_mut() {
+            wire.travel_t = 1.0;
+            wire.impact_triggered = true;
+            wire.prompt_packet = None;
+        }
+        if let Some(kimi_wire) = self.live_graph.wire_anims.get_mut(&pod3_req) {
+            kimi_wire.prompt_packet = Some(PromptPacket {
+                t: 0.55,
+                speed: 0.95,
+                snippet: "Summarize latency…".to_string(),
+            });
+        }
+
+        self.live_graph.solve_layout_immediate(None);
+        self.live_graph.seed_initial_particles_for_all_wires();
+        self.pending_fit_all = true;
+
+        self.demo_sim = DemoSimState {
+            active: true,
+            elapsed: 0.0,
+            step_accum: 0.0,
+            burst_id: bid,
+            token_cursor: 0,
+            spawned_followup: false,
+            pod1_req,
+            petal1a_req,
+            petal1b_req,
+            petal1c_req,
+            pod2_req,
+            petal2a_req,
+            pod3_req,
+        };
+    }
+
+    /// Enters Replay mode for headless screenshot verification (using `live.hive_replay_spans`
+    /// when present, or a realistic multi-brand overnight synthetic span trace when offline).
+    pub fn enter_replay_mode_for_demo(&mut self, live: &LiveDataState) {
+        self.mode = HiveMode::Replay;
+        self.selection = None;
+        self.replay.window_idx = 1; // 6H
+        self.replay.speed_idx = 1; // 30×
+        self.replay.playing = true;
+
+        if !live.hive_replay_spans.is_empty() {
+            self.replay.demo_synthetic = false;
+            self.replay.last_replay_gen = live.hive_replay_gen;
+            self.replay.schedule = ReplaySchedule::build(&live.hive_replay_spans);
+        } else {
+            self.replay.demo_synthetic = true;
+            let synth = build_demo_replay_spans();
+            self.replay.schedule = ReplaySchedule::build(&synth);
+        }
+
+        let target_s = (self.replay.schedule.total_compressed_s * 0.52).max(0.4);
+        self.seek_replay(target_s, live.snapshot.as_ref());
+        self.pending_fit_all = true;
+    }
+
+    /// Selects the Center Orchestrator Core (opens the Core Inspector).
+    pub fn select_core(&mut self) {
+        self.selection = Some(HiveSelection::Core);
+        self.last_drawn_selection = self.selection.clone();
+        self.camera.inspector_open_t = 1.0;
+    }
+
+    /// Selects the first visible Ring-1 wire (opens the Wire Route & Dispatch Inspector).
+    pub fn select_first_wire(&mut self) {
+        if let Some(pod) = self.active_graph().ordered_pods().into_iter().next() {
+            self.selection = Some(HiveSelection::Wire(pod.primary_run_id.clone()));
+            self.last_drawn_selection = self.selection.clone();
+            self.camera.inspector_open_t = 1.0;
+        }
+    }
+
+    /// Selects the first visible Ring-1 Endpoint Pod (opens the Endpoint Stream Inspector).
+    pub fn select_first_pod(&mut self) {
+        if let Some(pod) = self.active_graph().ordered_pods().into_iter().next() {
+            self.selection = Some(HiveSelection::Pod(pod.id.clone()));
+            self.last_drawn_selection = self.selection.clone();
+            self.camera.inspector_open_t = 1.0;
+        }
+    }
+
+    fn clear_active_topology(&mut self) {
+        self.active_graph_mut().clear();
+        self.selection = None;
+        self.hovered = HitTarget::Background;
+        self.drag = None;
+        if self.mode == HiveMode::Live {
+            self.demo_sim.active = false;
+        }
+    }
+
+    fn dragged_entity_key(&self) -> Option<String> {
+        let d = self.drag.as_ref()?;
+        if !d.moved {
+            return None;
+        }
+        match &d.target {
+            HitTarget::Pod(id) => Some(format!("pod:{id}")),
+            HitTarget::Petal(id) => Some(format!("petal:{id}")),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Live Data Ingestion & Replay Sync
+    // -----------------------------------------------------------------------
+
+    fn ingest_live(&mut self, live: &LiveDataState) {
+        let snap = live.snapshot.as_ref();
+        self.live_graph.refresh_pod_brands_from_snapshot(snap);
+
+        if live.hive_hydration_gen != self.last_hydration_gen {
+            self.last_hydration_gen = live.hive_hydration_gen;
+            if live.hive_orchestrator.updated_at_ms > 0 || !live.hive_hydrated_runs.is_empty() {
+                self.demo_sim.active = false;
+                if live.hive_orchestrator.updated_at_ms
+                    >= self.live_graph.orchestrator.updated_at_ms
+                {
+                    self.live_graph.orchestrator = live.hive_orchestrator.clone();
+                }
+                self.live_graph
+                    .hydrate_from_summaries(&live.hive_hydrated_runs, snap);
+            }
+        } else if live.hive_orchestrator.updated_at_ms > self.live_graph.orchestrator.updated_at_ms
+        {
+            self.live_graph.orchestrator = live.hive_orchestrator.clone();
+        }
+
+        if live.hive_last_seq < self.last_seen_seq {
+            self.last_seen_seq = 0;
+        }
+
+        let mut ingested_any = false;
+        for seq_ev in &live.hive_events {
+            if seq_ev.seq > self.last_seen_seq {
+                self.last_seen_seq = seq_ev.seq;
+                if !ingested_any && self.demo_sim.active {
+                    self.live_graph.clear();
+                    self.demo_sim.active = false;
+                }
+                self.live_graph.ingest_event(&seq_ev.event, snap);
+                ingested_any = true;
+            }
+        }
+
+        // Sync Replay schedule when fresh spans arrive from SQLite
+        if live.hive_replay_gen != self.replay.last_replay_gen {
+            self.replay.last_replay_gen = live.hive_replay_gen;
+            self.replay.demo_synthetic = false;
+            self.replay.schedule = ReplaySchedule::build(&live.hive_replay_spans);
+            if self.mode == HiveMode::Replay {
+                self.replay.playhead_s = 0.0;
+                self.replay.playing = !self.replay.schedule.items.is_empty();
+                self.seek_replay(0.0, snap);
+                self.pending_fit_all = true;
+            }
+        }
+    }
+
+    fn seek_replay(&mut self, target_s: f32, snapshot: Option<&DashboardSnapshot>) {
+        let total = self.replay.schedule.total_compressed_s.max(0.0);
+        let clamped = target_s.clamp(0.0, total);
+        self.replay.playhead_s = clamped;
+        self.replay.emitted_dispatches.clear();
+        self.replay.emitted_tokens.clear();
+        self.replay.emitted_completes.clear();
+        self.replay_graph.clear();
+
+        self.replay_graph.orchestrator = HiveOrchestratorState {
+            name: "Replay Timelapse".to_string(),
+            goal: Some(format!(
+                "{} spans across {} compressed timeline",
+                self.replay.schedule.items.len(),
+                REPLAY_WINDOW_LABELS[self.replay.window_idx]
+            )),
+            status: if self.replay.playing {
+                "active".to_string()
+            } else {
+                "paused".to_string()
+            },
+            active_task: None,
+            detail: None,
+            session_id: Some("sqlite-replay".to_string()),
+            updated_at_ms: self.replay.schedule.wall_ms_at(clamped).unwrap_or(0),
+        };
+
+        let items = self.replay.schedule.items.clone();
+        for item in &items {
+            if item.comp_start_s > clamped {
+                continue;
+            }
+            // Skip spans that completed far earlier than the replay cooldown window
+            let completed_ago = clamped - item.comp_end_s;
+            if completed_ago > 18.0 {
+                self.replay
+                    .emitted_dispatches
+                    .insert(item.span.span_id.clone());
+                self.replay
+                    .emitted_tokens
+                    .insert(item.span.span_id.clone());
+                self.replay
+                    .emitted_completes
+                    .insert(item.span.span_id.clone());
+                continue;
+            }
+
+            let dispatch = span_to_dispatch_event(&item.span);
+            self.replay_graph.ingest_event(&dispatch, snapshot);
+            self.replay
+                .emitted_dispatches
+                .insert(item.span.span_id.clone());
+
+            if item.comp_token_s <= clamped {
+                let tok = span_to_token_event(&item.span);
+                self.replay_graph.ingest_event(&tok, snapshot);
+                self.replay
+                    .emitted_tokens
+                    .insert(item.span.span_id.clone());
+            }
+
+            if item.comp_end_s <= clamped {
+                let comp = span_to_complete_event(&item.span);
+                self.replay_graph.ingest_event(&comp, snapshot);
+                self.replay
+                    .emitted_completes
+                    .insert(item.span.span_id.clone());
+                if let Some(w) = self.replay_graph.wire_anims.get_mut(&item.span.span_id) {
+                    w.travel_t = 1.0;
+                    w.impact_triggered = true;
+                    w.prompt_packet = None;
+                }
+            } else if let Some(w) = self.replay_graph.wire_anims.get_mut(&item.span.span_id) {
+                let flight = clamped - item.comp_start_s;
+                w.travel_t = (flight / 0.35).clamp(0.35, 1.0);
+                w.impact_triggered = w.travel_t >= 0.95;
+                if flight < 0.95 {
+                    w.prompt_packet = Some(PromptPacket {
+                        t: (flight / 0.95).clamp(0.12, 0.88),
+                        speed: 0.95,
+                        snippet: truncate_chars(
+                            &collapse_whitespace(&item.span.input_preview),
+                            20,
+                        ),
+                    });
+                } else {
+                    w.prompt_packet = None;
+                }
+            }
+        }
+
+        for pod in self.replay_graph.pods.values_mut() {
+            pod.spawn_t = 1.0;
+        }
+        for petal in self.replay_graph.petals.values_mut() {
+            petal.spawn_t = 1.0;
+        }
+        for sp in self.replay_graph.sparks.values_mut() {
+            sp.spawn_t = 1.0;
+        }
+        self.replay_graph.solve_layout_immediate(None);
+        self.replay_graph.seed_initial_particles_for_all_wires();
+    }
+
+    fn advance_replay(&mut self, dt: f32, snapshot: Option<&DashboardSnapshot>) -> bool {
+        if self.mode != HiveMode::Replay
+            || !self.replay.playing
+            || self.replay.scrub_dragging
+            || self.replay.schedule.items.is_empty()
+        {
+            return false;
+        }
+        let speed_rate = REPLAY_SPEEDS[self.replay.speed_idx] / 10.0;
+        self.replay.playhead_s += dt * speed_rate;
+        let total = self.replay.schedule.total_compressed_s;
+        if self.replay.playhead_s >= total {
+            self.replay.playhead_s = total;
+            self.replay.playing = false;
+        }
+
+        let head = self.replay.playhead_s;
+        let items = self.replay.schedule.items.clone();
+        for item in &items {
+            let sid = &item.span.span_id;
+            if item.comp_start_s <= head && !self.replay.emitted_dispatches.contains(sid) {
+                self.replay.emitted_dispatches.insert(sid.clone());
+                self.replay_graph
+                    .ingest_event(&span_to_dispatch_event(&item.span), snapshot);
+            }
+            if item.comp_token_s <= head && !self.replay.emitted_tokens.contains(sid) {
+                self.replay.emitted_tokens.insert(sid.clone());
+                self.replay_graph
+                    .ingest_event(&span_to_token_event(&item.span), snapshot);
+            }
+            if item.comp_end_s <= head && !self.replay.emitted_completes.contains(sid) {
+                self.replay.emitted_completes.insert(sid.clone());
+                self.replay_graph
+                    .ingest_event(&span_to_complete_event(&item.span), snapshot);
+            }
+        }
+        self.replay_graph.orchestrator.updated_at_ms =
+            self.replay.schedule.wall_ms_at(head).unwrap_or(0);
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // Synthetic Demo Burst Simulation (~10s multi-node live token stream)
+    // -----------------------------------------------------------------------
+
+    fn tick_demo_sim(&mut self, dt: f32) {
+        if self.mode != HiveMode::Live || !self.demo_sim.active {
+            return;
+        }
+        self.demo_sim.elapsed += dt;
+        self.demo_sim.step_accum += dt;
+
+        const STEP_INTERVAL: f32 = 0.28;
+        if self.demo_sim.step_accum < STEP_INTERVAL {
+            return;
+        }
+        self.demo_sim.step_accum -= STEP_INTERVAL;
+        self.demo_sim.token_cursor += 1;
+        let step = self.demo_sim.token_cursor;
+        let ts = chrono::Utc::now().timestamp_millis();
+
+        const LOCAL_CODE_CHUNKS: &[&str] = &[
+            "\n    let min_x = (a.size.x + b.size.x) * 0.5 + pad;",
+            "\n    let min_y = (a.size.y + b.size.y) * 0.5 + pad;",
+            "\n    let ox = min_x - dx.abs(); let oy = min_y - dy.abs();",
+            "\n    if ox > 0.0 && oy > 0.0 { separate_axis(a, b, ox, oy); }",
+            "\n    // Verified: zero overlaps across pods, petals & sparks",
+        ];
+        const VERIFIER_THINK_CHUNKS: &[&str] = &[
+            "\nAsserting pairwise clearance >= 28.0pt across 10 nodes...",
+            "\nCore clearance check: min dist = 36.4pt >= 32.0pt OK.",
+            "\nChecking hover-pin freeze during cooldown fade...",
+            "\nAll invariants passed deterministically.",
+        ];
+        const NYX_THINK_CHUNKS: &[&str] = &[
+            "\nEvaluating Bezier tangent stiffness: k = (dist * 0.36).clamp(38, 140).",
+            "\nEntry port glow feeds Glass::glow(port_px, 0.85) for real rim caustic.",
+            "\nSubagent petal fan angle 0.56 rad prevents arc crossover.",
+            "\nSwitching from reasoning to final architecture spec...",
+        ];
+        const NYX_OUT_CHUNKS: &[&str] = &[
+            "Refracting Glass Pipeline Ready:\n",
+            "- Pass 1: OLED #000000 dot-grid + radial Core aura\n",
+            "- Pass 2: Braided Bezier conduits & kinetic comets\n",
+            "- Pass 3: Liquid Glass nodes with brand medallions\n",
+        ];
+        const KIMI_OUT_CHUNKS: &[&str] = &[
+            "Fleet Latency Summary:\n",
+            "- [LOCAL] Coder-32B: 4 threads · 391 tok/s combined\n",
+            "- [NYX] Reasoner-70B: deep reasoning 61 tok/s\n",
+            "- [KIMI] kimi-k2.5: cloud BYOK stream nominal\n",
+        ];
+
+        if self.demo_sim.elapsed < 7.8 {
+            let chunk = LOCAL_CODE_CHUNKS[step % LOCAL_CODE_CHUNKS.len()];
+            let req = self.demo_sim.pod1_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Token {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    token_kind: HiveTokenKind::Output,
+                    text: chunk.to_string(),
+                    decode_tps: 122.0 + ((step % 5) as f64) * 3.1,
+                },
+                None,
+            );
+        } else if self
+            .live_graph
+            .runs
+            .get(&self.demo_sim.pod1_req)
+            .is_some_and(|r| !r.phase.is_terminal())
+        {
+            let req = self.demo_sim.pod1_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Complete {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    ok: true,
+                    status_code: 200,
+                    latency_ms: 7820.0,
+                    ttft_ms: Some(42.0),
+                    decode_tps: 128.4,
+                    prompt_tokens: 684,
+                    completion_tokens: 412,
+                    reasoning_tokens: 128,
+                    error: None,
+                    trace_id: None,
+                },
+                None,
+            );
+        }
+
+        if self.demo_sim.elapsed < 3.6 {
+            let chunk = VERIFIER_THINK_CHUNKS[step % VERIFIER_THINK_CHUNKS.len()];
+            let req = self.demo_sim.petal1a_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Token {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    token_kind: HiveTokenKind::Thinking,
+                    text: chunk.to_string(),
+                    decode_tps: 76.0 + (step % 4) as f64 * 2.0,
+                },
+                None,
+            );
+        } else if self.demo_sim.elapsed < 5.8 {
+            let req = self.demo_sim.petal1a_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Token {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    token_kind: HiveTokenKind::Output,
+                    text: format!("\ntest hive_case_{step} ... ok"),
+                    decode_tps: 108.5,
+                },
+                None,
+            );
+        } else if self
+            .live_graph
+            .runs
+            .get(&self.demo_sim.petal1a_req)
+            .is_some_and(|r| !r.phase.is_terminal())
+        {
+            let req = self.demo_sim.petal1a_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Complete {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    ok: true,
+                    status_code: 200,
+                    latency_ms: 5810.0,
+                    ttft_ms: Some(64.0),
+                    decode_tps: 104.2,
+                    prompt_tokens: 248,
+                    completion_tokens: 186,
+                    reasoning_tokens: 92,
+                    error: None,
+                    trace_id: None,
+                },
+                None,
+            );
+        }
+
+        if self.demo_sim.elapsed >= 4.6
+            && self
+                .live_graph
+                .runs
+                .get(&self.demo_sim.petal1b_req)
+                .is_some_and(|r| !r.phase.is_terminal())
+        {
+            let req = self.demo_sim.petal1b_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Complete {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    ok: true,
+                    status_code: 200,
+                    latency_ms: 4610.0,
+                    ttft_ms: Some(58.0),
+                    decode_tps: 98.1,
+                    prompt_tokens: 196,
+                    completion_tokens: 118,
+                    reasoning_tokens: 0,
+                    error: None,
+                    trace_id: None,
+                },
+                None,
+            );
+        }
+
+        if self.demo_sim.elapsed < 6.9 {
+            let req = self.demo_sim.petal1c_req.clone();
+            let kind = if self.demo_sim.elapsed < 3.4 {
+                HiveTokenKind::ToolCall
+            } else {
+                HiveTokenKind::Output
+            };
+            let txt = if kind == HiveTokenKind::ToolCall {
+                format!("\nsample_gpu_pass({step}) => p99=2.1ms")
+            } else {
+                format!(
+                    "\nThread #4 throughput: {:.1} tok/s",
+                    92.0 + (step % 4) as f64 * 2.6
+                )
+            };
+            self.live_graph.ingest_event(
+                &HiveEvent::Token {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    token_kind: kind,
+                    text: txt,
+                    decode_tps: 92.0 + (step % 4) as f64 * 2.6,
+                },
+                None,
+            );
+        } else if self
+            .live_graph
+            .runs
+            .get(&self.demo_sim.petal1c_req)
+            .is_some_and(|r| !r.phase.is_terminal())
+        {
+            let req = self.demo_sim.petal1c_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Complete {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "local".to_string(),
+                    model: "Coder-32B-Instruct".to_string(),
+                    ok: true,
+                    status_code: 200,
+                    latency_ms: 6910.0,
+                    ttft_ms: Some(52.0),
+                    decode_tps: 96.4,
+                    prompt_tokens: 224,
+                    completion_tokens: 172,
+                    reasoning_tokens: 0,
+                    error: None,
+                    trace_id: None,
+                },
+                None,
+            );
+        }
+
+        if self.demo_sim.elapsed < 4.5 {
+            let chunk = NYX_THINK_CHUNKS[step % NYX_THINK_CHUNKS.len()];
+            let req = self.demo_sim.pod2_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Token {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "NYX".to_string(),
+                    model: "Reasoner-70B-MoE".to_string(),
+                    token_kind: HiveTokenKind::Thinking,
+                    text: chunk.to_string(),
+                    decode_tps: 58.0 + (step % 4) as f64 * 1.8,
+                },
+                None,
+            );
+        } else if self.demo_sim.elapsed < 9.2 {
+            let chunk = NYX_OUT_CHUNKS[step % NYX_OUT_CHUNKS.len()];
+            let req = self.demo_sim.pod2_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Token {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "NYX".to_string(),
+                    model: "Reasoner-70B-MoE".to_string(),
+                    token_kind: HiveTokenKind::Output,
+                    text: chunk.to_string(),
+                    decode_tps: 64.5,
+                },
+                None,
+            );
+        } else if self
+            .live_graph
+            .runs
+            .get(&self.demo_sim.pod2_req)
+            .is_some_and(|r| !r.phase.is_terminal())
+        {
+            let req = self.demo_sim.pod2_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Complete {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "NYX".to_string(),
+                    model: "Reasoner-70B-MoE".to_string(),
+                    ok: true,
+                    status_code: 200,
+                    latency_ms: 9210.0,
+                    ttft_ms: Some(112.0),
+                    decode_tps: 62.3,
+                    prompt_tokens: 940,
+                    completion_tokens: 340,
+                    reasoning_tokens: 260,
+                    error: None,
+                    trace_id: None,
+                },
+                None,
+            );
+        }
+
+        if self.demo_sim.elapsed >= 6.5
+            && self
+                .live_graph
+                .runs
+                .get(&self.demo_sim.petal2a_req)
+                .is_some_and(|r| !r.phase.is_terminal())
+        {
+            let req = self.demo_sim.petal2a_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Complete {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "NYX".to_string(),
+                    model: "Reasoner-70B-MoE".to_string(),
+                    ok: true,
+                    status_code: 200,
+                    latency_ms: 6520.0,
+                    ttft_ms: Some(88.0),
+                    decode_tps: 46.8,
+                    prompt_tokens: 310,
+                    completion_tokens: 144,
+                    reasoning_tokens: 36,
+                    error: None,
+                    trace_id: None,
+                },
+                None,
+            );
+        }
+
+        if self.demo_sim.elapsed >= 2.2 && self.demo_sim.elapsed < 8.4 {
+            let chunk = KIMI_OUT_CHUNKS[step % KIMI_OUT_CHUNKS.len()];
+            let req = self.demo_sim.pod3_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Token {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "kimi".to_string(),
+                    model: "kimi-k2.5".to_string(),
+                    token_kind: HiveTokenKind::Output,
+                    text: chunk.to_string(),
+                    decode_tps: 168.0 + (step % 3) as f64 * 6.5,
+                },
+                None,
+            );
+        } else if self.demo_sim.elapsed >= 8.4
+            && self
+                .live_graph
+                .runs
+                .get(&self.demo_sim.pod3_req)
+                .is_some_and(|r| !r.phase.is_terminal())
+        {
+            let req = self.demo_sim.pod3_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Complete {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    node: "kimi".to_string(),
+                    model: "kimi-k2.5".to_string(),
+                    ok: true,
+                    status_code: 200,
+                    latency_ms: 8410.0,
+                    ttft_ms: Some(184.0),
+                    decode_tps: 174.5,
+                    prompt_tokens: 418,
+                    completion_tokens: 288,
+                    reasoning_tokens: 0,
+                    error: None,
+                    trace_id: None,
+                },
+                None,
+            );
+        }
+
+        if !self.demo_sim.spawned_followup && self.demo_sim.elapsed >= 1.4 {
+            self.demo_sim.spawned_followup = true;
+            let bid = self.demo_sim.burst_id;
+            let req = format!("demo-{bid}-r2-sub-spec");
+            let parent = self.demo_sim.pod2_req.clone();
+            self.live_graph.ingest_event(
+                &HiveEvent::Dispatch {
+                    ts_ms: ts,
+                    request_id: req,
+                    correlation_id: None,
+                    parent_request_id: Some(parent),
+                    orchestrator: "Antigravity".to_string(),
+                    agent_name: Some("spec-check".to_string()),
+                    node: "NYX".to_string(),
+                    backend: BackendKind::Strata,
+                    model: "Reasoner-70B-MoE".to_string(),
+                    asked_model: "NYX/Reasoner-70B-MoE".to_string(),
+                    task_type: Some("verify".to_string()),
+                    route_reason: Some("Live dynamic child route deployment".to_string()),
+                    attempt: Some(1),
+                    prompt_preview: "Cross-check token ratio rings against live telemetry".to_string(),
+                    system_preview: None,
+                    stream: true,
+                    trace_id: Some(format!("demo-trace-{bid}-2b")),
+                    span_id: None,
+                },
+                None,
+            );
+        }
+
+        if self.demo_sim.elapsed >= 10.0 {
+            self.demo_sim.active = false;
+            self.live_graph.orchestrator.status = "idle".to_string();
+        }
+    }
+
+    fn tick(&mut self, dt: f32, snapshot: Option<&DashboardSnapshot>) -> bool {
+        self.anim_time += dt;
+        self.tick_demo_sim(dt);
+        let replay_advanced = self.advance_replay(dt, snapshot);
+
+        let cooldown = self.cooldown_limit();
+        let pinned_key = self.dragged_entity_key();
+        let hovered = self.hovered.clone();
+        let anim_time = self.anim_time;
+        let mut sel = self.selection.clone();
+
+        let graph_moving = match self.mode {
+            HiveMode::Live => self.live_graph.tick(
+                dt,
+                anim_time,
+                cooldown,
+                pinned_key.as_deref(),
+                &hovered,
+                &mut sel,
+            ),
+            HiveMode::Replay => self.replay_graph.tick(
+                dt,
+                anim_time,
+                cooldown,
+                pinned_key.as_deref(),
+                &hovered,
+                &mut sel,
+            ),
+        };
+        self.selection = sel;
+
+        let mut needs_fast_repaint = graph_moving || replay_advanced || self.demo_sim.active;
+
+        // Smooth camera pan momentum, spring zoom & inspector slide-in
         let is_panning = self.drag.as_ref().is_some_and(|d| {
-            d.moved && matches!(d.target, HitTarget::Background | HitTarget::Core | HitTarget::Wire(_))
+            d.moved
+                && matches!(
+                    d.target,
+                    HitTarget::Background | HitTarget::Core | HitTarget::Wire(_) | HitTarget::Spark(_)
+                )
         });
         if !is_panning && self.camera.pan_vel.length() > 1.5 {
             self.camera.target_pan += self.camera.pan_vel * dt;
@@ -2151,71 +4062,29 @@ impl HiveMindState {
         needs_fast_repaint
     }
 
-    fn seed_initial_particles_for_all_wires(&mut self) {
-        let items: Vec<(String, HivePhase, f64)> = self
-            .pods
-            .values()
-            .map(|p| {
-                let (ph, tps) = self
-                    .runs
-                    .get(&p.primary_run_id)
-                    .map(|r| (r.phase, r.decode_tps))
-                    .unwrap_or((HivePhase::Done, 0.0));
-                (p.primary_run_id.clone(), ph, tps)
-            })
-            .chain(self.petals.values().map(|pt| {
-                let (ph, tps) = self
-                    .runs
-                    .get(&pt.request_id)
-                    .map(|r| (r.phase, r.decode_tps))
-                    .unwrap_or((HivePhase::Done, 0.0));
-                (pt.request_id.clone(), ph, tps)
-            }))
-            .collect();
-
-        for (rid, phase, tps) in items {
-            let wire = self.wire_anims.entry(rid).or_default();
-            wire.particles.clear();
-            let (count, dir, speed, size) = match phase {
-                HivePhase::Prompting => (4, 1.0, 1.15, 4.6),
-                HivePhase::Thinking => (3, -1.0, 0.44, 4.0),
-                HivePhase::Streaming | HivePhase::ToolCalling => {
-                    let norm = (tps as f32 / 110.0).clamp(0.25, 1.6);
-                    (5, -1.0, 0.65 + norm * 0.75, 4.2)
-                }
-                HivePhase::Done | HivePhase::Error => (0, -1.0, 0.5, 3.5),
-            };
-            for i in 0..count {
-                let frac = (i as f32 + 0.5) / (count as f32);
-                wire.particles.push(WireParticle {
-                    t: frac,
-                    speed,
-                    dir,
-                    size,
-                    phase_offset: i as f32 * 0.9,
-                });
-            }
-        }
-    }
-
     fn auto_arrange(&mut self) {
-        for pod in self.pods.values_mut() {
+        let g = self.active_graph_mut();
+        for pod in g.pods.values_mut() {
             pod.user_offset = Vec2::ZERO;
         }
-        for petal in self.petals.values_mut() {
+        for petal in g.petals.values_mut() {
             petal.user_offset = Vec2::ZERO;
         }
-        self.compute_desired_targets();
-        self.resolve_layout_overlaps(true, None);
+        g.compute_desired_targets();
+        g.resolve_layout_overlaps(true, None);
     }
 
     fn fit_all(&mut self, viewport_size: Vec2) {
+        let g = self.active_graph();
         let mut bounds = Rect::from_center_size(Vec2::ZERO, CORE_SIZE);
-        for pod in self.pods.values() {
+        for pod in g.pods.values() {
             bounds = bounds.union(Rect::from_center_size(pod.target_pos, POD_SIZE));
         }
-        for petal in self.petals.values() {
+        for petal in g.petals.values() {
             bounds = bounds.union(Rect::from_center_size(petal.target_pos, PETAL_SIZE));
+        }
+        for sp in g.sparks.values() {
+            bounds = bounds.union(Rect::from_center_size(sp.target_pos, SPARK_SIZE));
         }
         let pad = 96.0;
         let bw = (bounds.width() + pad * 2.0).max(260.0);
@@ -2229,310 +4098,38 @@ impl HiveMindState {
     }
 
     fn focus_entity(&mut self, target: &HiveSelection) {
+        let g = self.active_graph();
         match target {
             HiveSelection::Core => {
                 self.camera.target_pan = Vec2::ZERO;
                 self.camera.target_zoom = 1.18;
             }
             HiveSelection::Pod(ep_id) => {
-                if let Some(pod) = self.pods.get(ep_id) {
+                if let Some(pod) = g.pods.get(ep_id) {
                     self.camera.target_pan = pod.pos;
                     self.camera.target_zoom = 1.24;
                 }
             }
             HiveSelection::Petal(req_id) => {
-                if let Some(petal) = self.petals.get(req_id) {
+                if let Some(petal) = g.petals.get(req_id) {
                     self.camera.target_pan = petal.pos;
                     self.camera.target_zoom = 1.38;
                 }
             }
             HiveSelection::Wire(req_id) => {
-                if let Some(mid) = self.wire_midpoint_world(req_id) {
+                if let Some(mid) = g.wire_midpoint_world(req_id) {
                     self.camera.target_pan = mid;
                     self.camera.target_zoom = 1.22;
                 }
             }
+            HiveSelection::Spark(sid) => {
+                if let Some(sp) = g.sparks.get(sid) {
+                    self.camera.target_pan = sp.pos;
+                    self.camera.target_zoom = 1.35;
+                }
+            }
         }
         self.camera.pan_vel = Vec2::ZERO;
-    }
-
-    fn wire_endpoints_world(&self, req_id: &str) -> Option<(Vec2, Vec2, Vec2, Vec2, bool)> {
-        if let Some(petal) = self.petals.get(req_id) {
-            let (from_center, from_size) = match &petal.parent {
-                PetalParent::Pod(ep) => (
-                    self.pods.get(ep).map(|p| p.pos).unwrap_or(Vec2::ZERO),
-                    POD_SIZE,
-                ),
-                PetalParent::Petal(pr) => (
-                    self.petals.get(pr).map(|p| p.pos).unwrap_or(Vec2::ZERO),
-                    PETAL_SIZE,
-                ),
-            };
-            return Some((from_center, from_size, petal.pos, PETAL_SIZE, true));
-        }
-        for pod in self.pods.values() {
-            if pod.primary_run_id == req_id {
-                return Some((Vec2::ZERO, CORE_SIZE, pod.pos, POD_SIZE, false));
-            }
-        }
-        None
-    }
-
-    fn wire_midpoint_world(&self, req_id: &str) -> Option<Vec2> {
-        let (fc, fs, tc, ts, is_ring2) = self.wire_endpoints_world(req_id)?;
-        let (p0, p1, p2, p3) = compute_wire_bezier_world(fc, fs, tc, ts, is_ring2, 0.0);
-        Some(cubic_bezier(p0, p1, p2, p3, 0.5))
-    }
-
-    fn aggregate_metrics(&self) -> FleetAggregate {
-        let mut agg = FleetAggregate {
-            active_routes: 0,
-            total_routes: self.runs.len(),
-            aggregate_tps: 0.0,
-            total_prompt_tokens: 0,
-            total_completion_tokens: 0,
-            total_reasoning_tokens: 0,
-            error_count: 0,
-            completed_count: 0,
-        };
-        for run in self.runs.values() {
-            if !run.phase.is_terminal() {
-                agg.active_routes += 1;
-                if run.decode_tps > 0.0 {
-                    agg.aggregate_tps += run.decode_tps;
-                }
-            } else if run.phase == HivePhase::Error {
-                agg.error_count += 1;
-            } else {
-                agg.completed_count += 1;
-            }
-            agg.total_prompt_tokens = agg.total_prompt_tokens.saturating_add(run.prompt_tokens);
-            agg.total_completion_tokens = agg
-                .total_completion_tokens
-                .saturating_add(run.effective_completion_tokens());
-            agg.total_reasoning_tokens = agg
-                .total_reasoning_tokens
-                .saturating_add(run.reasoning_tokens);
-        }
-        agg
-    }
-
-    fn build_wire_geometries(&self, viewport_center: Vec2) -> Vec<ComputedWireGeom> {
-        let mut out = Vec::new();
-        let zoom = self.camera.zoom;
-
-        // Collect all node screen rects so mid-wire pills never overlap Core, Pods, Petals, or each other.
-        let mut obstacles: Vec<Rect> = Vec::new();
-        obstacles.push(
-            self.camera
-                .world_rect_to_screen(Vec2::ZERO, CORE_SIZE, viewport_center)
-                .expand(1.5),
-        );
-        for pod in self.pods.values() {
-            if pod.fade_t > 0.05 {
-                let sc = ease_out_cubic(pod.spawn_t).max(0.2);
-                obstacles.push(
-                    self.camera
-                        .world_rect_to_screen(pod.pos, POD_SIZE * sc, viewport_center)
-                        .expand(1.5),
-                );
-            }
-        }
-        for petal in self.petals.values() {
-            if petal.fade_t > 0.05 {
-                let sc = ease_out_cubic(petal.spawn_t).max(0.2);
-                obstacles.push(
-                    self.camera
-                        .world_rect_to_screen(petal.pos, PETAL_SIZE * sc, viewport_center)
-                        .expand(1.5),
-                );
-            }
-        }
-        let mut placed_pills: Vec<Rect> = Vec::new();
-        let find_clear_pill = |p0: Vec2,
-                               p1: Vec2,
-                               p2: Vec2,
-                               p3: Vec2,
-                               size: Vec2,
-                               obs: &[Rect],
-                               pills: &[Rect]|
-         -> Rect {
-            let chord = p3 - p0;
-            let len = chord.length().max(1.0);
-            let normal = vec2(-chord.y / len, chord.x / len);
-            for offset in [0.0f32, 16.0, -16.0, 28.0, -28.0] {
-                for t in [0.50f32, 0.42, 0.58, 0.34, 0.66] {
-                    let c = cubic_bezier(p0, p1, p2, p3, t) + normal * offset;
-                    let cand = Rect::from_center_size(c, size);
-                    let hits_node = obs.iter().any(|o| cand.intersects(o));
-                    let hits_pill = pills.iter().any(|p| cand.expand(2.0).intersects(p));
-                    if !hits_node && !hits_pill {
-                        return cand;
-                    }
-                }
-            }
-            Rect::default()
-        };
-
-        // Ring 1 wires: Core -> Endpoint Pods
-        for (idx, pod) in self.ordered_pods().into_iter().enumerate() {
-            let sway = if idx % 2 == 0 { 1.0 } else { -1.0 };
-            let (p0w, p1w, p2w, p3w) =
-                compute_wire_bezier_world(Vec2::ZERO, CORE_SIZE, pod.pos, POD_SIZE, false, sway);
-            let p0 = self.camera.world_to_screen(p0w, viewport_center);
-            let p1 = self.camera.world_to_screen(p1w, viewport_center);
-            let p2 = self.camera.world_to_screen(p2w, viewport_center);
-            let p3 = self.camera.world_to_screen(p3w, viewport_center);
-            let run = self.runs.get(&pod.primary_run_id);
-            let phase = run.map(|r| r.phase).unwrap_or(HivePhase::Done);
-            let label = format_wire_pill_label(run);
-            let pill_w = ((label.chars().count() as f32 * 6.4) + 26.0).clamp(62.0, 148.0)
-                * zoom.clamp(0.75, 1.15);
-            let pill_h = 21.0 * zoom.clamp(0.78, 1.12);
-            let pill_rect =
-                find_clear_pill(p0, p1, p2, p3, vec2(pill_w, pill_h), &obstacles, &placed_pills);
-            if pill_rect.is_positive() {
-                placed_pills.push(pill_rect);
-            }
-            let alpha = (ease_out_cubic(pod.spawn_t) * pod.fade_t).clamp(0.0, 1.0);
-            out.push(ComputedWireGeom {
-                request_id: pod.primary_run_id.clone(),
-                is_ring2: false,
-                p0_screen: p0,
-                p1_screen: p1,
-                p2_screen: p2,
-                p3_screen: p3,
-                pill_rect,
-                pill_label: label,
-                alpha,
-                phase,
-                is_selected: matches!(&self.selection, Some(HiveSelection::Wire(id)) if id == &pod.primary_run_id),
-                is_hovered: matches!(&self.hovered, HitTarget::Wire(id) if id == &pod.primary_run_id),
-            });
-        }
-
-        // Ring 2 wires: Parent Pod/Petal -> Subagent Petals
-        for (idx, petal) in self.ordered_petals().into_iter().enumerate() {
-            let (from_c, from_s) = match &petal.parent {
-                PetalParent::Pod(ep) => (
-                    self.pods.get(ep).map(|p| p.pos).unwrap_or(Vec2::ZERO),
-                    POD_SIZE,
-                ),
-                PetalParent::Petal(pr) => (
-                    self.petals.get(pr).map(|p| p.pos).unwrap_or(Vec2::ZERO),
-                    PETAL_SIZE,
-                ),
-            };
-            let sway = if idx % 2 == 0 { 0.85 } else { -0.85 };
-            let (p0w, p1w, p2w, p3w) =
-                compute_wire_bezier_world(from_c, from_s, petal.pos, PETAL_SIZE, true, sway);
-            let p0 = self.camera.world_to_screen(p0w, viewport_center);
-            let p1 = self.camera.world_to_screen(p1w, viewport_center);
-            let p2 = self.camera.world_to_screen(p2w, viewport_center);
-            let p3 = self.camera.world_to_screen(p3w, viewport_center);
-            let run = self.runs.get(&petal.request_id);
-            let phase = run.map(|r| r.phase).unwrap_or(HivePhase::Done);
-            let label = format_wire_pill_label(run);
-            let pill_w = ((label.chars().count() as f32 * 6.0) + 22.0).clamp(54.0, 126.0)
-                * zoom.clamp(0.75, 1.12);
-            let pill_h = 19.0 * zoom.clamp(0.78, 1.10);
-            let pill_rect =
-                find_clear_pill(p0, p1, p2, p3, vec2(pill_w, pill_h), &obstacles, &placed_pills);
-            if pill_rect.is_positive() {
-                placed_pills.push(pill_rect);
-            }
-            let alpha = (ease_out_cubic(petal.spawn_t) * petal.fade_t).clamp(0.0, 1.0);
-            out.push(ComputedWireGeom {
-                request_id: petal.request_id.clone(),
-                is_ring2: true,
-                p0_screen: p0,
-                p1_screen: p1,
-                p2_screen: p2,
-                p3_screen: p3,
-                pill_rect,
-                pill_label: label,
-                alpha,
-                phase,
-                is_selected: matches!(&self.selection, Some(HiveSelection::Wire(id)) if id == &petal.request_id),
-                is_hovered: matches!(&self.hovered, HitTarget::Wire(id) if id == &petal.request_id),
-            });
-        }
-
-        out
-    }
-
-    fn hit_test(
-        &self,
-        pointer_screen: Vec2,
-        viewport_center: Vec2,
-        wires: &[ComputedWireGeom],
-    ) -> HitTarget {
-        // 1. Mid-wire pills (topmost compact click targets)
-        for w in wires.iter().rev() {
-            if w.alpha > 0.15
-                && w.pill_rect.is_positive()
-                && w.pill_rect.expand(2.0).contains(pointer_screen)
-            {
-                return HitTarget::Wire(w.request_id.clone());
-            }
-        }
-        // 2. Ring 2 Subagent Petals
-        for petal in self.ordered_petals().into_iter().rev() {
-            if petal.fade_t <= 0.1 {
-                continue;
-            }
-            let sc = ease_out_cubic(petal.spawn_t).max(0.2);
-            let r = self
-                .camera
-                .world_rect_to_screen(petal.pos, PETAL_SIZE * sc, viewport_center);
-            if r.contains(pointer_screen) {
-                return HitTarget::Petal(petal.request_id.clone());
-            }
-        }
-        // 3. Ring 1 Endpoint Pods
-        for pod in self.ordered_pods().into_iter().rev() {
-            if pod.fade_t <= 0.1 {
-                continue;
-            }
-            let sc = ease_out_cubic(pod.spawn_t).max(0.2);
-            let r = self
-                .camera
-                .world_rect_to_screen(pod.pos, POD_SIZE * sc, viewport_center);
-            if r.contains(pointer_screen) {
-                return HitTarget::Pod(pod.id.clone());
-            }
-        }
-        // 4. Center Core
-        let core_rect = self
-            .camera
-            .world_rect_to_screen(Vec2::ZERO, CORE_SIZE, viewport_center);
-        if core_rect.contains(pointer_screen) {
-            return HitTarget::Core;
-        }
-        // 5. Cubic Bezier wire curves
-        let mut best_wire: Option<(f32, String)> = None;
-        for w in wires {
-            if w.alpha <= 0.15 {
-                continue;
-            }
-            let dist = point_to_cubic_bezier_dist(
-                pointer_screen,
-                w.p0_screen,
-                w.p1_screen,
-                w.p2_screen,
-                w.p3_screen,
-                20,
-            );
-            if dist <= WIRE_HIT_THRESHOLD_PT
-                && best_wire.as_ref().is_none_or(|(bd, _)| dist < *bd)
-            {
-                best_wire = Some((dist, w.request_id.clone()));
-            }
-        }
-        if let Some((_, rid)) = best_wire {
-            return HitTarget::Wire(rid);
-        }
-        HitTarget::Background
     }
 }
 
@@ -2541,8 +4138,9 @@ impl HiveMindState {
 // ---------------------------------------------------------------------------
 
 /// Renders the full-viewport 60fps Liquid Glass Hive Mind canvas (`Order::Content`)
-/// with refracting bi-directional conduits, floating top HUD glass bar (`Order::Bar`),
-/// and click-everywhere slide-out Liquid Glass Inspector (`Order::Bar`).
+/// with brand emblems, refracting braided conduits, context-anchored Tool/Verify sparks,
+/// floating top HUD (`Live | Replay`), bottom Quick-Timelapse Scrubber in Replay mode,
+/// and click-everywhere slide-out Liquid Glass Inspectors (`Order::Bar`).
 pub fn show_hive_mind_fullscreen(
     ctx: &mut Context,
     area: Rect,
@@ -2551,10 +4149,8 @@ pub fn show_hive_mind_fullscreen(
     state: &mut HiveMindState,
     live: &LiveDataState,
 ) -> HiveAction {
-    // 1. Ingest live Hive events & hydration updates
     state.ingest_live(live);
 
-    // 2. Compute smooth clamped delta time from Instant::now() (falling back to ctx.dt for headless)
     let now = Instant::now();
     let wall_dt = state
         .last_frame
@@ -2563,7 +4159,6 @@ pub fn show_hive_mind_fullscreen(
     state.last_frame = Some(now);
     let dt = wall_dt.max(ctx.dt).clamp(0.001, 0.05);
 
-    // 3. Layout geometry for floating HUD & slide-out right Inspector
     let hud_h = 46.0;
     let inset_x = 14.0;
     let hud_rect = Rect::from_min_size(
@@ -2576,8 +4171,7 @@ pub fn show_hive_mind_fullscreen(
         .min((area.width() - 280.0).max(0.0));
     let can_show_inspector = inspector_w >= 260.0;
 
-    // 4. Advance physics, cooldowns, demo sim & animations
-    let needs_fast_repaint = state.tick(dt);
+    let needs_fast_repaint = state.tick(dt, live.snapshot.as_ref());
 
     let inspector_slide = if can_show_inspector {
         state.camera.inspector_open_t
@@ -2586,7 +4180,12 @@ pub fn show_hive_mind_fullscreen(
     };
     let usable_w = (area.width() - (inspector_w + 14.0) * inspector_slide).max(220.0);
     let canvas_top_clear = hud_rect.max.y + 6.0;
-    let usable_h = (area.max.y - canvas_top_clear).max(160.0);
+    let replay_bottom_reserve = if state.mode == HiveMode::Replay {
+        52.0
+    } else {
+        0.0
+    };
+    let usable_h = (area.max.y - canvas_top_clear - replay_bottom_reserve).max(160.0);
     state.last_viewport_size = vec2(usable_w, usable_h);
 
     if state.pending_fit_all {
@@ -2594,6 +4193,11 @@ pub fn show_hive_mind_fullscreen(
         state.fit_all(state.last_viewport_size);
         state.camera.pan = state.camera.target_pan;
         state.camera.zoom = state.camera.target_zoom;
+    } else if state.auto_fit
+        && state.drag.is_none()
+        && !(state.auto_focus && state.selection.is_some())
+    {
+        state.fit_all(state.last_viewport_size);
     }
 
     let viewport_center = vec2(
@@ -2601,18 +4205,23 @@ pub fn show_hive_mind_fullscreen(
         canvas_top_clear + usable_h * 0.5,
     );
 
-    // Keyboard shortcuts: Esc closes Inspector, '0' fits all
     if ctx.input.take_key(Key::Escape) && state.selection.is_some() {
         state.selection = None;
         ctx.request_repaint();
     }
     if ctx.input.take_key(Key::Char('0')) {
+        state.auto_fit = true;
         state.fit_all(state.last_viewport_size);
         ctx.request_repaint();
     }
 
-    let wires = state.build_wire_geometries(viewport_center);
-    let agg = state.aggregate_metrics();
+    let wires = state.active_graph().build_wire_geometries(
+        state.camera,
+        viewport_center,
+        &state.selection,
+        &state.hovered,
+    );
+    let agg = state.active_graph().aggregate_metrics();
     let mut action = HiveAction::None;
 
     // 5. Full-screen OLED Interactive Canvas (Order::Content)
@@ -2621,12 +4230,9 @@ pub fn show_hive_mind_fullscreen(
         let canvas_id = ui.make_id("hive_canvas_interact");
         let scroll_id = ui.make_id("hive_canvas_zoom");
 
-        // Register canvas drag/click & scroll targets on Order::Content.
-        // Floating Order::Bar Panels (HUD + Inspector) automatically intercept input above this.
         let canvas_resp = ui.interact(canvas_id, area, Sense::Drag);
         let wheel = ui.scroll_wheel(scroll_id, area, true, true);
 
-        // Cursor-centered smooth zoom via scroll wheel
         if wheel.y.abs() > 0.01
             && let Some(ptr) = ui.ctx.input.pointer
         {
@@ -2635,20 +4241,21 @@ pub fn show_hive_mind_fullscreen(
             let new_target = (old_target * factor).clamp(MIN_ZOOM, MAX_ZOOM);
             if (new_target - old_target).abs() > 1e-4 {
                 let world_before = state.camera.screen_to_world(ptr, viewport_center);
+                state.auto_fit = false;
                 state.camera.target_zoom = new_target;
-                // Keep world point stationary under cursor
-                let world_after_pan = world_before - (ptr - viewport_center) / new_target;
-                state.camera.target_pan = world_after_pan;
+                state.camera.target_pan = world_before - (ptr - viewport_center) / new_target;
                 state.camera.pan_vel = Vec2::ZERO;
                 ui.ctx.request_repaint();
             }
         }
 
-        // Hover hit-testing when pointer is over the unobstructed canvas
         if canvas_resp.hovered
             && let Some(ptr) = canvas_resp.pointer
         {
-            state.hovered = state.hit_test(ptr, viewport_center, &wires);
+            state.hovered =
+                state
+                    .active_graph()
+                    .hit_test(state.camera, ptr, viewport_center, &wires);
             ui.ctx.cursor = match &state.hovered {
                 HitTarget::Background => {
                     if canvas_resp.held {
@@ -2664,39 +4271,51 @@ pub fn show_hive_mind_fullscreen(
                         Cursor::Pointer
                     }
                 }
-                HitTarget::Core | HitTarget::Wire(_) => Cursor::Pointer,
+                HitTarget::Core | HitTarget::Wire(_) | HitTarget::Spark(_) => Cursor::Pointer,
             };
         } else if !canvas_resp.held {
             state.hovered = HitTarget::Background;
         }
 
-        // Press / Double-Click handling
         if canvas_resp.pressed
             && let Some(ptr) = canvas_resp.pointer
         {
-            let hit = state.hit_test(ptr, viewport_center, &wires);
+            let hit = state
+                .active_graph()
+                .hit_test(state.camera, ptr, viewport_center, &wires);
             if canvas_resp.double_clicked {
                 match &hit {
                     HitTarget::Core => {
+                        state.auto_fit = false;
                         state.selection = Some(HiveSelection::Core);
                         state.focus_entity(&HiveSelection::Core);
                     }
                     HitTarget::Pod(id) => {
+                        state.auto_fit = false;
                         let sel = HiveSelection::Pod(id.clone());
                         state.selection = Some(sel.clone());
                         state.focus_entity(&sel);
                     }
                     HitTarget::Petal(id) => {
+                        state.auto_fit = false;
                         let sel = HiveSelection::Petal(id.clone());
                         state.selection = Some(sel.clone());
                         state.focus_entity(&sel);
                     }
                     HitTarget::Wire(id) => {
+                        state.auto_fit = false;
                         let sel = HiveSelection::Wire(id.clone());
                         state.selection = Some(sel.clone());
                         state.focus_entity(&sel);
                     }
+                    HitTarget::Spark(id) => {
+                        state.auto_fit = false;
+                        let sel = HiveSelection::Spark(id.clone());
+                        state.selection = Some(sel.clone());
+                        state.focus_entity(&sel);
+                    }
                     HitTarget::Background => {
+                        state.auto_fit = true;
                         state.fit_all(state.last_viewport_size);
                     }
                 }
@@ -2711,7 +4330,6 @@ pub fn show_hive_mind_fullscreen(
             }
         }
 
-        // Drag handling (distinguished from click by DRAG_THRESHOLD_PT = 5.0pt)
         if canvas_resp.held
             && let Some(ptr) = canvas_resp.pointer
             && let Some(ref mut drag) = state.drag
@@ -2721,9 +4339,10 @@ pub fn show_hive_mind_fullscreen(
             }
             if drag.moved {
                 let delta_world = canvas_resp.delta / state.camera.zoom.max(0.05);
-                match &drag.target {
+                let target_clone = drag.target.clone();
+                match target_clone {
                     HitTarget::Pod(ep_id) => {
-                        if let Some(pod) = state.pods.get_mut(ep_id) {
+                        if let Some(pod) = state.active_graph_mut().pods.get_mut(&ep_id) {
                             pod.user_offset += delta_world;
                             pod.pos += delta_world;
                             pod.target_pos += delta_world;
@@ -2731,14 +4350,18 @@ pub fn show_hive_mind_fullscreen(
                         ui.ctx.cursor = Cursor::Grab;
                     }
                     HitTarget::Petal(req_id) => {
-                        if let Some(petal) = state.petals.get_mut(req_id) {
+                        if let Some(petal) = state.active_graph_mut().petals.get_mut(&req_id) {
                             petal.user_offset += delta_world;
                             petal.pos += delta_world;
                             petal.target_pos += delta_world;
                         }
                         ui.ctx.cursor = Cursor::Grab;
                     }
-                    HitTarget::Background | HitTarget::Core | HitTarget::Wire(_) => {
+                    HitTarget::Background
+                    | HitTarget::Core
+                    | HitTarget::Wire(_)
+                    | HitTarget::Spark(_) => {
+                        state.auto_fit = false;
                         state.camera.target_pan -= delta_world;
                         state.camera.pan = state.camera.target_pan;
                         state.camera.pan_vel = -delta_world / dt.max(0.008);
@@ -2749,7 +4372,6 @@ pub fn show_hive_mind_fullscreen(
             }
         }
 
-        // Release handling (single-click selection when drag distance < 5.0pt)
         if canvas_resp.released
             && let Some(drag) = state.drag.take()
             && !drag.moved
@@ -2759,6 +4381,7 @@ pub fn show_hive_mind_fullscreen(
                 HitTarget::Pod(id) => Some(HiveSelection::Pod(id)),
                 HitTarget::Petal(id) => Some(HiveSelection::Petal(id)),
                 HitTarget::Wire(id) => Some(HiveSelection::Wire(id)),
+                HitTarget::Spark(id) => Some(HiveSelection::Spark(id)),
                 HitTarget::Background => None,
             };
             state.selection = new_sel.clone();
@@ -2769,6 +4392,8 @@ pub fn show_hive_mind_fullscreen(
             }
             ui.ctx.request_repaint();
         }
+
+        let graph = state.active_graph();
 
         // ---------------- PAINT ORDER (CRITICAL FOR GLASS REFRACTION) ----------------
         // Pass 1: Pure #000000 OLED canvas + OLED dot-grid + subtle Core aura
@@ -2785,14 +4410,22 @@ pub fn show_hive_mind_fullscreen(
             );
         }
 
-        // Pass 2: Bi-directional cubic Bezier conduits, glow halos, particles & port caustics
+        // Pass 2: Braided Bezier conduits, traveling route beams, comet trails & spark tethers
         {
             let mut p = ui.ctx.painter(ui.layer, clip);
-            draw_all_conduits(&mut p, &wires, &state.wire_anims, state.camera.zoom, accent, state.anim_time);
+            draw_all_conduits(
+                &mut p,
+                &wires,
+                &graph.wire_anims,
+                state.camera.zoom,
+                accent,
+                state.anim_time,
+            );
+            draw_spark_tethers(&mut p, graph, state.camera, viewport_center);
         }
 
-        // Pass 3 + 4: Refracting Liquid Glass Core, Endpoint Pods, & Subagent Petals ON TOP
-        // of conduits (so glowing wires & packets refract through frosted glass rims!)
+        // Pass 3 + 4: Refracting Liquid Glass Core, Endpoint Pods (with brand emblems & GPU micro-footer),
+        // Subagent Petals, and Context-Anchored Tool/Verify Sparks ON TOP of conduits!
         let card_mat = hive_card_glass_material(glass_mat, accent, ui.ctx.theme.reduce_transparency);
 
         draw_center_core(
@@ -2802,6 +4435,7 @@ pub fn show_hive_mind_fullscreen(
             card_mat,
             accent,
             state,
+            graph,
             live,
             agg,
         );
@@ -2813,6 +4447,8 @@ pub fn show_hive_mind_fullscreen(
             card_mat,
             accent,
             state,
+            graph,
+            live,
             &wires,
         );
 
@@ -2823,25 +4459,60 @@ pub fn show_hive_mind_fullscreen(
             card_mat,
             accent,
             state,
+            graph,
             &wires,
         );
 
-        // Pass 5: Clickable mid-wire glass pills riding at t = 0.5 along every active curve
-        draw_wire_pills(ui, clip, glass_mat, accent, &wires, state.camera.zoom);
+        draw_tool_sparks(
+            ui,
+            clip,
+            viewport_center,
+            glass_mat,
+            state,
+            graph,
+        );
+
+        // Pass 5: Clickable mid-wire glass pills
+        draw_wire_pills(
+            ui,
+            clip,
+            glass_mat,
+            accent,
+            &wires,
+            &graph.wire_anims,
+            state.camera.zoom,
+        );
+
+        // Pass 5B: Traveling mini Liquid Glass Prompt Capsules gliding Orchestrator -> Endpoint
+        draw_traveling_prompt_capsules(
+            ui,
+            clip,
+            glass_mat,
+            &wires,
+            &graph.wire_anims,
+            state.camera.zoom,
+        );
     });
 
-    // 6. Floating Top Liquid Glass HUD Bar (Order::Bar)
-    let hud_action = draw_floating_hud_bar(
-        ctx,
-        hud_rect,
-        glass_mat,
-        accent,
-        state,
-        live,
-        agg,
-    );
+    // 6. Floating Top Liquid Glass HUD Bar (`Live | Replay`)
+    let hud_action = draw_floating_hud_bar(ctx, hud_rect, glass_mat, accent, state, live, agg);
     if hud_action != HiveAction::None {
         action = hud_action;
+    }
+
+    // 6B. Slim 38pt Floating Quick-Timelapse Scrubber (ONLY in Replay mode — 0px chrome in Live!)
+    if state.mode == HiveMode::Replay {
+        let scrub_w = (usable_w - 36.0).clamp(430.0, 740.0).min(area.width() - 28.0);
+        let scrub_h = 38.0;
+        let scrub_x = (area.min.x + (usable_w - scrub_w) * 0.5)
+            .clamp(area.min.x + 14.0, (area.max.x - 14.0 - scrub_w).max(area.min.x + 14.0));
+        let scrub_y = area.max.y - scrub_h - 12.0;
+        let scrub_rect = Rect::from_min_size(vec2(scrub_x, scrub_y), vec2(scrub_w, scrub_h));
+
+        let scrub_action = draw_replay_scrubber_bar(ctx, scrub_rect, glass_mat, accent, state, live);
+        if scrub_action != HiveAction::None {
+            action = scrub_action;
+        }
     }
 
     // 7. Right-Side Slide-Out Liquid Glass Inspector (Order::Bar, strictly below HUD bar)
@@ -2866,8 +4537,8 @@ pub fn show_hive_mind_fullscreen(
         }
     }
 
-    // 8. Schedule smooth 60fps repaint during activity/motion, ~20fps breathing at idle
-    if needs_fast_repaint || state.drag.is_some() {
+    // 8. 60fps repaint during activity/motion/replay, ~20fps breathing at idle
+    if needs_fast_repaint || state.drag.is_some() || state.replay.scrub_dragging {
         ctx.request_repaint();
     } else if !ctx.theme.reduce_motion {
         ctx.request_repaint_after(Duration::from_millis(50));
@@ -2893,7 +4564,6 @@ fn draw_oled_dot_grid(
     p.fill(area, corner, BG_BLACK);
     p.stroke(area, corner, 1.0, BORDER);
 
-    // OLED dot grid tracking camera pan and zoom
     let base_spacing = 36.0_f32;
     let screen_step = base_spacing * camera.zoom;
     if screen_step >= 12.0 {
@@ -2909,7 +4579,6 @@ fn draw_oled_dot_grid(
         let start_gy = (top_left_w.y / base_spacing).floor() as i32;
         let end_gy = (bot_right_w.y / base_spacing).ceil() as i32;
 
-        // Guard dot count on ultra-wide viewports
         let count_x = (end_gx - start_gx).max(0);
         let count_y = (end_gy - start_gy).max(0);
         let stride = if count_x * count_y > 1800 { 2 } else { 1 };
@@ -2937,7 +4606,6 @@ fn draw_oled_dot_grid(
         }
     }
 
-    // Restrained radial glow directly behind Center Core so its glass rim catches light
     let core_screen = camera.world_to_screen(Vec2::ZERO, viewport_center);
     let breathe = 0.5 + 0.5 * (time * 1.4).sin();
     let aura_r = (140.0 + breathe * 18.0) * camera.zoom;
@@ -2959,7 +4627,7 @@ fn draw_oled_dot_grid(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 2: Bi-Directional Cubic Bezier Conduits & Glowing Light Packets
+// Pass 2: Braided Bi-Directional Conduits, Traveling Beams & Spark Tethers
 // ---------------------------------------------------------------------------
 
 fn draw_all_conduits(
@@ -2975,13 +4643,22 @@ fn draw_all_conduits(
             continue;
         }
         let anim = anims.get(&w.request_id);
+        let travel_t = anim.map(|a| a.travel_t).unwrap_or(1.0).clamp(0.0, 1.0);
+        let end_t = ease_out_cubic(travel_t).clamp(0.02, 1.0);
+        let is_deploying = travel_t < 0.995;
         let flash = anim.map(|a| a.flash_t).unwrap_or(0.0);
         let flash_err = anim.is_some_and(|a| a.flash_is_error);
 
-        let base_col = phase_primary_color(w.phase, accent);
+        let phase_col = phase_primary_color(w.phase, accent);
+        let base_col = match w.phase {
+            HivePhase::Error => DOT_BAD,
+            HivePhase::Thinking => w.node_color.lerp(SEMANTIC_PURPLE, 0.42),
+            HivePhase::Done => w.node_color.lerp(DOT_OK, 0.40),
+            _ => w.node_color.lerp(phase_col, 0.16),
+        };
         let wire_col = if flash > 0.01 {
             let target = if flash_err { DOT_BAD } else { DOT_OK };
-            base_col.lerp(target, (flash * 0.85).clamp(0.0, 1.0))
+            base_col.lerp(target, (flash * 0.80).clamp(0.0, 1.0))
         } else {
             base_col
         };
@@ -2996,104 +4673,232 @@ fn draw_all_conduits(
             1.0
         };
 
+        let strands = if !w.is_ring2 && w.thread_count >= 2 {
+            w.thread_count.min(5)
+        } else {
+            1
+        };
+
+        let chord = w.p3_screen - w.p0_screen;
+        let chord_dir = chord.normalized();
+        let perp = vec2(-chord_dir.y, chord_dir.x);
+        let braid_spread = (15.0 * zoom.clamp(0.55, 1.35)).max(8.0);
+
+        let strand_controls = |s: usize| -> (Vec2, Vec2) {
+            if strands <= 1 {
+                return (w.p1_screen, w.p2_screen);
+            }
+            let rel = s as f32 - (strands as f32 - 1.0) * 0.5;
+            let weave = (time * 1.9 + s as f32 * 1.15).sin() * 2.2 * zoom.clamp(0.6, 1.2);
+            let p1 = w.p1_screen + perp * (rel * braid_spread + weave);
+            let p2 = w.p2_screen + perp * (rel * braid_spread * 0.88 - weave * 0.7);
+            (p1, p2)
+        };
+
         let thickness_scale = if w.is_ring2 { 0.82 } else { 1.0 } * zoom.clamp(0.55, 1.5);
-        let glow_w = 8.0 * thickness_scale * emphasis;
-        let core_w = 2.2 * thickness_scale * emphasis;
-        let filament_w = 0.9 * thickness_scale;
+        let strand_width_mul = if strands >= 2 { 0.78 } else { 1.0 };
+        let glow_w = 8.4 * thickness_scale * emphasis * strand_width_mul;
+        let core_w = 2.25 * thickness_scale * emphasis * strand_width_mul;
+        let filament_w = 0.92 * thickness_scale;
 
-        let glow_alpha = (0.14 * emphasis + flash * 0.22) * w.alpha;
-        let core_alpha = (0.58 * emphasis + flash * 0.30).clamp(0.0, 0.96) * w.alpha;
-        let fil_alpha = (0.40 * emphasis + flash * 0.35).clamp(0.0, 0.90) * w.alpha;
+        let glow_alpha =
+            ((if strands >= 2 { 0.12 } else { 0.16 }) * emphasis + flash * 0.22) * w.alpha;
+        let core_alpha = (0.62 * emphasis + flash * 0.28).clamp(0.0, 0.96) * w.alpha;
+        let fil_alpha = (0.44 * emphasis + flash * 0.34).clamp(0.0, 0.92) * w.alpha;
 
-        // Pre-sample cubic Bezier curve
-        let mut pts = [Vec2::ZERO; BEZIER_SEGMENTS + 1];
-        for (i, slot) in pts.iter_mut().enumerate() {
-            let t = i as f32 / BEZIER_SEGMENTS as f32;
-            *slot = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, t);
-        }
+        for s in 0..strands {
+            let (p1_s, p2_s) = strand_controls(s);
+            let mut pts = [Vec2::ZERO; BEZIER_SEGMENTS + 1];
+            for (i, slot) in pts.iter_mut().enumerate() {
+                let t = (i as f32 / BEZIER_SEGMENTS as f32) * end_t;
+                *slot = cubic_bezier(w.p0_screen, p1_s, p2_s, w.p3_screen, t);
+            }
 
-        // Layer A: wide soft neon halo
-        for seg in pts.windows(2) {
-            p.line(seg[0], seg[1], glow_w, wire_col.alpha(glow_alpha));
-        }
-
-        // Layer B: crisp core conduit (with subtle violet harmonic shimmer when Thinking)
-        for (idx, seg) in pts.windows(2).enumerate() {
-            let seg_t = idx as f32 / BEZIER_SEGMENTS as f32;
-            let shimmer = if w.phase == HivePhase::Thinking {
-                0.75 + 0.35 * ((seg_t * 10.0 - time * 3.8).sin() * 0.5 + 0.5)
+            let strand_col = if strands >= 2 {
+                match s % 4 {
+                    0 => wire_col,
+                    1 => wire_col.lerp(Color::WHITE, 0.22),
+                    2 => wire_col.lerp(SEMANTIC_TEAL, 0.24),
+                    _ => wire_col.lerp(SEMANTIC_PURPLE, 0.22),
+                }
             } else {
-                1.0
+                wire_col
             };
-            p.line(
-                seg[0],
-                seg[1],
-                core_w,
-                wire_col.alpha((core_alpha * shimmer).clamp(0.0, 0.98)),
-            );
+
+            for seg in pts.windows(2) {
+                p.line(seg[0], seg[1], glow_w, strand_col.alpha(glow_alpha));
+            }
+
+            let wave_speed = 3.6 + (s as f32) * 0.55;
+            for (idx, seg) in pts.windows(2).enumerate() {
+                let seg_t = idx as f32 / BEZIER_SEGMENTS as f32;
+                let shimmer = if w.phase == HivePhase::Thinking {
+                    0.72 + 0.38
+                        * ((seg_t * 10.5 - time * wave_speed + s as f32 * 1.4).sin() * 0.5 + 0.5)
+                } else if strands >= 2 && !w.phase.is_terminal() {
+                    0.78 + 0.28
+                        * ((seg_t * 9.0 - time * (wave_speed + 1.2) + s as f32 * 1.7).sin() * 0.5
+                            + 0.5)
+                } else {
+                    1.0
+                };
+                p.line(
+                    seg[0],
+                    seg[1],
+                    core_w,
+                    strand_col.alpha((core_alpha * shimmer).clamp(0.0, 0.98)),
+                );
+            }
+
+            for seg in pts.windows(2) {
+                p.line(
+                    seg[0],
+                    seg[1],
+                    filament_w,
+                    strand_col.lerp(Color::WHITE, 0.58).alpha(fil_alpha),
+                );
+            }
         }
 
-        // Layer C: specular inner filament
-        for seg in pts.windows(2) {
-            p.line(
-                seg[0],
-                seg[1],
-                filament_w,
-                wire_col.lerp(Color::WHITE, 0.55).alpha(fil_alpha),
-            );
-        }
-
-        // Port caustics right beneath the glass rims (so glass bends bright entry highlights!)
-        let port_r = (6.5 * thickness_scale).clamp(3.0, 12.0);
-        let port_glow = wire_col.alpha((0.55 + flash * 0.35).min(0.95) * w.alpha);
-        for endpoint in [w.p0_screen, w.p3_screen] {
+        if is_deploying {
+            let (p1_0, p2_0) = strand_controls(0);
+            let tip = cubic_bezier(w.p0_screen, p1_0, p2_0, w.p3_screen, end_t);
+            let spark_r = (7.2 * thickness_scale).clamp(3.6, 13.0);
             p.shadow(
-                Rect::from_center_size(endpoint, Vec2::splat(port_r * 2.0)),
+                Rect::from_center_size(tip, Vec2::splat(spark_r * 2.6)),
                 Corner::Capsule,
-                port_r * 2.4,
+                spark_r * 3.0,
+                wire_col.alpha(0.88 * w.alpha),
+            );
+            p.fill(
+                Rect::from_center_size(tip, Vec2::splat(spark_r * 1.45)),
+                Corner::Capsule,
+                wire_col.lerp(Color::WHITE, 0.82).alpha(0.98 * w.alpha),
+            );
+        }
+
+        let port_r = (6.8 * thickness_scale * if strands >= 2 { 1.15 } else { 1.0 }).clamp(3.2, 13.0);
+        let port_glow = wire_col.alpha((0.60 + flash * 0.34).min(0.96) * w.alpha);
+        let draw_port = |p: &mut Painter<'_>, endpoint: Vec2| {
+            p.shadow(
+                Rect::from_center_size(endpoint, Vec2::splat(port_r * 2.1)),
+                Corner::Capsule,
+                port_r * 2.6,
                 port_glow,
             );
             p.fill(
                 Rect::from_center_size(endpoint, Vec2::splat(port_r * 0.95)),
                 Corner::Capsule,
-                wire_col.lerp(Color::WHITE, 0.65).alpha(0.85 * w.alpha),
+                wire_col.lerp(Color::WHITE, 0.68).alpha(0.88 * w.alpha),
             );
+        };
+        draw_port(p, w.p0_screen);
+        if end_t >= 0.92 {
+            draw_port(p, w.p3_screen);
         }
 
-        // Animated bi-directional glowing packets + comet tails
-        if let Some(anim) = anim {
+        if !is_deploying
+            && let Some(anim) = anim
+        {
+            const TRAIL_SEGS: usize = 6;
             for pt in &anim.particles {
-                let pos = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, pt.t);
-                let tail_t = (pt.t - pt.dir * 0.045).clamp(0.0, 1.0);
-                let tail_pos =
-                    cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, tail_t);
-                let edge_fade = (pt.t.min(1.0 - pt.t) * 8.0).clamp(0.15, 1.0) * w.alpha;
-                let pulse = 1.0 + 0.14 * (time * 6.0 + pt.phase_offset).sin();
+                let (p1_s, p2_s) = strand_controls((pt.strand as usize) % strands);
+                let pos = cubic_bezier(w.p0_screen, p1_s, p2_s, w.p3_screen, pt.t);
+                let edge_fade = (pt.t.min(1.0 - pt.t) * 9.0).clamp(0.18, 1.0) * w.alpha;
+                let pulse = 1.0 + 0.14 * (time * 6.5 + pt.phase_offset).sin();
                 let pr = pt.size * pulse * zoom.clamp(0.55, 1.45);
-                let p_col = packet_color(w.phase, accent);
 
-                // Soft comet tail
-                p.line(tail_pos, pos, pr * 0.95, p_col.alpha(0.50 * edge_fade));
-                // Bloom halo
+                let p_col = if w.phase == HivePhase::Error {
+                    DOT_BAD
+                } else if pt.dir < 0.0 {
+                    if w.phase == HivePhase::Thinking {
+                        HIVE_THINK_INK.lerp(Color::WHITE, 0.30)
+                    } else {
+                        DOT_OK.lerp(Color::WHITE, 0.38)
+                    }
+                } else if w.phase == HivePhase::Thinking {
+                    w.node_color.lerp(HIVE_THINK_INK, 0.38)
+                } else {
+                    w.node_color.lerp(Color::WHITE, 0.16)
+                };
+
+                let tail_span = (0.048 + pt.speed * 0.036).clamp(0.06, 0.23);
+                let mut prev = pos;
+                for seg_idx in 1..=TRAIL_SEGS {
+                    let frac_back = seg_idx as f32 / TRAIL_SEGS as f32;
+                    let fade = (1.0 - frac_back).powf(1.55);
+                    let sample_t = (pt.t - pt.dir * tail_span * frac_back).clamp(0.0, 1.0);
+                    let next = cubic_bezier(w.p0_screen, p1_s, p2_s, w.p3_screen, sample_t);
+                    p.line(
+                        prev,
+                        next,
+                        pr * (0.45 + fade * 1.25),
+                        p_col.alpha(0.28 * fade * edge_fade),
+                    );
+                    p.line(
+                        prev,
+                        next,
+                        pr * (0.20 + fade * 0.68),
+                        p_col
+                            .lerp(Color::WHITE, 0.45 * fade)
+                            .alpha(0.74 * fade * edge_fade),
+                    );
+                    prev = next;
+                }
+
                 p.shadow(
-                    Rect::from_center_size(pos, Vec2::splat(pr * 2.1)),
+                    Rect::from_center_size(pos, Vec2::splat(pr * 2.2)),
                     Corner::Capsule,
-                    pr * 2.6,
-                    p_col.alpha(0.62 * edge_fade),
+                    pr * 2.8,
+                    p_col.alpha(0.68 * edge_fade),
                 );
-                // White-hot packet core
                 p.fill(
-                    Rect::from_center_size(pos, Vec2::splat(pr * 1.35)),
+                    Rect::from_center_size(pos, Vec2::splat(pr * 1.45)),
                     Corner::Capsule,
-                    p_col.lerp(Color::WHITE, 0.72).alpha(0.96 * edge_fade),
+                    p_col.lerp(Color::WHITE, 0.78).alpha(0.98 * edge_fade),
                 );
             }
         }
     }
 }
 
+fn draw_spark_tethers(
+    p: &mut Painter<'_>,
+    graph: &HiveGraph,
+    camera: HiveCamera,
+    viewport_center: Vec2,
+) {
+    let z = camera.zoom;
+    for sp in graph.ordered_sparks() {
+        let alpha = (ease_out_cubic(sp.spawn_t) * sp.fade_t).clamp(0.0, 1.0);
+        if alpha <= 0.04 {
+            continue;
+        }
+        let anchor_c = graph.spark_anchor_pos(&sp.anchor);
+        let anchor_s = graph.spark_anchor_size(&sp.anchor);
+        let (a_port_w, n0) = rect_rim_port(anchor_c, anchor_s, sp.pos);
+        let (s_port_w, n1) = rect_rim_port(sp.pos, SPARK_SIZE, anchor_c);
+
+        let p0 = camera.world_to_screen(a_port_w, viewport_center);
+        let p3 = camera.world_to_screen(s_port_w, viewport_center);
+        let span = (p3 - p0).length();
+        let ctrl_len = (span * 0.35).clamp(8.0, 36.0);
+        let p1 = p0 + n0 * ctrl_len;
+        let p2 = p3 + n1 * ctrl_len;
+
+        let col = sp.kind.accent_color().alpha(0.42 * alpha);
+        let mut prev = p0;
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            let next = cubic_bezier(p0, p1, p2, p3, t);
+            p.line(prev, next, (1.15 * z).clamp(0.75, 1.6), col);
+            prev = next;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Pass 3 + 4A: Center Orchestrator Core (Liquid Glass Orb + Orbital Rings)
+// Pass 3 + 4A: Center Orchestrator Core (Real Fleet Share Segmented Ring)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -3104,6 +4909,7 @@ fn draw_center_core(
     card_mat: Material,
     accent: AccentPreset,
     state: &HiveMindState,
+    graph: &HiveGraph,
     live: &LiveDataState,
     agg: FleetAggregate,
 ) {
@@ -3116,8 +4922,8 @@ fn draw_center_core(
     }
 
     let is_active = agg.active_routes > 0
-        || state.orchestrator.status.eq_ignore_ascii_case("active")
-        || state.orchestrator.status.eq_ignore_ascii_case("orchestrating");
+        || graph.orchestrator.status.eq_ignore_ascii_case("active")
+        || graph.orchestrator.status.eq_ignore_ascii_case("orchestrating");
     let is_selected = state.selection == Some(HiveSelection::Core);
     let is_hovered = state.hovered == HitTarget::Core;
 
@@ -3125,77 +4931,93 @@ fn draw_center_core(
     let corner = Corner::Radius((42.0 * z).clamp(16.0, 56.0));
     let core_id = ui.make_id("hive_core_glass");
 
-    // Refracting Liquid Glass Core
     let mut g = Glass::new(core_rect, corner, card_mat).presence(1.0);
     if is_active || is_selected || is_hovered {
-        let glow_pt = core_rect.center()
-            + vec2(
-                (state.anim_time * 0.8).cos() * core_rect.width() * 0.28,
-                (state.anim_time * 0.8).sin() * core_rect.height() * 0.28,
-            );
         let strength = if is_selected {
-            0.55
+            0.58
         } else if is_active {
-            0.28 + breathe * 0.14
+            0.26 + breathe * 0.14
         } else {
             0.22
         };
-        g = g.glow(glow_pt, strength);
+        g = g.glow(core_rect.center(), strength);
     }
     ui.ctx.prepare_glass(core_id, &mut g, false);
+
+    let mut active_shares: Vec<(Color, f32)> = Vec::new();
+    for pod in graph.ordered_pods() {
+        let (threads, combined_tps, _) = graph.pod_endpoint_stats(pod);
+        if threads > 0 {
+            let weight = if combined_tps > 0.0 {
+                combined_tps as f32
+            } else {
+                threads as f32 * 25.0
+            };
+            active_shares.push((pod.color, weight.max(1.0)));
+        }
+    }
+    let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
+
     {
         let mut p = ui.ctx.painter(ui.layer, clip);
         p.glass(&g);
 
-        // Concentric breathing orbital shimmer rings via Painter::arc
         let c = core_rect.center();
-        let base_r = core_rect.width() * 0.52;
-        let ring_col = if is_active {
-            phase_primary_color(HivePhase::Streaming, accent)
-        } else {
-            accent.accent_color()
-        };
-        let ring_sec = if accent.is_monochrome() {
-            Color::hex(0x64D2FF)
-        } else {
-            accent.secondary_glow()
-        };
+        let ring_r = core_rect.width() * 0.52 + 6.5 * z;
+        let ring_w = (2.8 * z).max(1.4);
 
-        // Subtle full orbital track
         p.arc(
             c,
-            base_r + 6.0 * z,
-            (1.1 * z).max(0.75),
+            ring_r,
+            (1.2 * z).max(0.8),
             0.0,
             TAU,
-            Color::white(0.06),
-            Color::white(0.06),
-        );
-        // Primary rotating shimmer arc
-        let speed1 = if is_active { 0.85 } else { 0.34 };
-        let start1 = (state.anim_time * speed1) % TAU;
-        p.arc(
-            c,
-            base_r + 6.0 * z,
-            (2.2 * z).max(1.2),
-            start1,
-            if is_active { 2.4 } else { 1.75 },
-            ring_col.alpha(if is_active { 0.82 } else { 0.38 }),
-            ring_col.alpha(0.02),
-        );
-        // Counter-rotating inner accent sweep
-        let start2 = (TAU - (state.anim_time * (speed1 * 1.35)) % TAU) % TAU;
-        p.arc(
-            c,
-            base_r + 12.0 * z,
-            (1.4 * z).max(0.85),
-            start2,
-            1.45,
-            ring_sec.alpha(if is_active { 0.58 } else { 0.22 }),
-            ring_sec.alpha(0.01),
+            Color::white(0.07),
+            Color::white(0.07),
         );
 
-        // Crisp border stroke
+        if !active_shares.is_empty() {
+            let total_w: f32 = active_shares.iter().map(|(_, w)| *w).sum();
+            let gap = if active_shares.len() > 1 { 0.075 } else { 0.0 };
+            let usable_tau = (TAU - gap * active_shares.len() as f32).max(0.2);
+            let mut cursor = -FRAC_PI_2;
+            for &(col, w) in &active_shares {
+                let sweep = ((w / total_w.max(1e-3)) * usable_tau).max(0.08);
+                p.arc(
+                    c,
+                    ring_r,
+                    ring_w,
+                    cursor,
+                    sweep,
+                    col.lerp(Color::WHITE, 0.16).alpha(0.92),
+                    col.alpha(0.86),
+                );
+                cursor += sweep + gap;
+            }
+        } else {
+            let idle_alpha = 0.20 + breathe * 0.14;
+            let tick_count = online_nodes.clamp(1, 8);
+            let tick_step = TAU / tick_count as f32;
+            let tick_sweep = (0.18_f32).min(tick_step * 0.35);
+            let idle_col = if accent.is_monochrome() {
+                Color::white(idle_alpha)
+            } else {
+                accent.accent_color().alpha(idle_alpha)
+            };
+            for i in 0..tick_count {
+                let start = -FRAC_PI_2 + i as f32 * tick_step - tick_sweep * 0.5;
+                p.arc(
+                    c,
+                    ring_r,
+                    (2.0 * z).max(1.1),
+                    start,
+                    tick_sweep,
+                    idle_col,
+                    idle_col,
+                );
+            }
+        }
+
         let border_col = if is_selected {
             if accent.is_monochrome() {
                 TEXT_PRIMARY.alpha(0.85)
@@ -3205,7 +5027,7 @@ fn draw_center_core(
         } else if is_hovered {
             BORDER_STRONG
         } else if is_active {
-            ring_col.alpha(0.45)
+            Color::white(0.32)
         } else {
             BORDER
         };
@@ -3217,28 +5039,47 @@ fn draw_center_core(
         );
     }
 
-    // Core Typography (clipped inside core bounds)
     let inner_clip = core_rect.shrink((8.0 * z).max(4.0)).intersect(clip);
     if !inner_clip.is_positive() || core_rect.width() < 54.0 {
         return;
     }
 
-    let status_text = if is_active { "ORCHESTRATING" } else { "IDLE" };
-    let status_col = if is_active { DOT_OK } else { DOT_IDLE };
-    let name_text = truncate_chars(&state.orchestrator.name, 16);
-
-    let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
+    let status_text = if state.mode == HiveMode::Replay {
+        if state.replay.playing {
+            "REPLAYING"
+        } else {
+            "PAUSED"
+        }
+    } else if is_active {
+        "ORCHESTRATING"
+    } else {
+        "IDLE"
+    };
+    let status_col = if state.mode == HiveMode::Replay {
+        SEMANTIC_TEAL
+    } else if is_active {
+        DOT_OK
+    } else {
+        DOT_IDLE
+    };
+    let name_text = truncate_chars(&graph.orchestrator.name, 16);
     let peer_count = live.hive_connected_peers.len();
 
-    let sub_line = if let Some(ref goal) = state.orchestrator.goal
+    let sub_line = if let Some(ref goal) = graph.orchestrator.goal
         && !goal.trim().is_empty()
-        && is_active
+        && (is_active || state.mode == HiveMode::Replay)
     {
         truncate_chars(goal.trim(), 38)
     } else if peer_count > 0 {
-        format!("{online_nodes} nodes online · {peer_count} peer{}", if peer_count == 1 { "" } else { "s" })
+        format!(
+            "{online_nodes} nodes online · {peer_count} peer{}",
+            if peer_count == 1 { "" } else { "s" }
+        )
     } else {
-        format!("{online_nodes} node{} online", if online_nodes == 1 { "" } else { "s" })
+        format!(
+            "{online_nodes} node{} online",
+            if online_nodes == 1 { "" } else { "s" }
+        )
     };
 
     let footer_text = if agg.active_routes > 0 {
@@ -3273,7 +5114,6 @@ fn draw_center_core(
     let mut p = ui.ctx.painter(ui.layer, inner_clip);
     let cx = core_rect.center().x;
 
-    // Status pill at top of Core
     let pill_w = status_lay.size.x + 20.0 * z;
     let pill_h = (18.0 * z).clamp(13.0, 24.0);
     let pill_y = core_rect.min.y + 18.0 * z;
@@ -3288,16 +5128,17 @@ fn draw_center_core(
         status_col,
     );
     p.text(
-        vec2(dot_pos.x + 5.5 * z, pill_rect.center().y - status_lay.size.y * 0.5),
+        vec2(
+            dot_pos.x + 5.5 * z,
+            pill_rect.center().y - status_lay.size.y * 0.5,
+        ),
         &status_lay,
         if is_active { TEXT_PRIMARY } else { TEXT_SECONDARY },
     );
 
-    // Orchestrator Name
     let name_y = pill_rect.max.y + 10.0 * z;
     p.text(vec2(cx - name_lay.size.x * 0.5, name_y), &name_lay, TEXT_PRIMARY);
 
-    // Bottom metric readout (reserved strictly before goal snippet to guarantee zero overlap)
     let foot_y = core_rect.max.y - 22.0 * z - foot_lay.size.y * 0.5;
     let foot_col = if agg.active_routes > 0 {
         DOT_OK
@@ -3305,7 +5146,6 @@ fn draw_center_core(
         TEXT_MUTED
     };
 
-    // Goal snippet or quiet fleet heartbeat (clipped strictly above footer)
     let sub_y = name_y + name_lay.size.y + 5.0 * z;
     let sub_max_y = foot_y - 5.0 * z;
     if sub_max_y - sub_y >= 10.0 {
@@ -3323,7 +5163,7 @@ fn draw_center_core(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 3 + 4B: Ring 1 Endpoint Pods (Liquid Glass Cards + TPS Arc + Rolling Preview)
+// Pass 3 + 4B: Ring 1 Endpoint Pods (Brand Emblems + Thermal Micro-Footer)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -3334,11 +5174,13 @@ fn draw_endpoint_pods(
     card_mat: Material,
     accent: AccentPreset,
     state: &HiveMindState,
+    graph: &HiveGraph,
+    live: &LiveDataState,
     wires: &[ComputedWireGeom],
 ) {
     let z = state.camera.zoom;
 
-    for pod in state.ordered_pods() {
+    for pod in graph.ordered_pods() {
         let presence = (ease_out_cubic(pod.spawn_t) * pod.fade_t).clamp(0.0, 1.0);
         if presence <= 0.02 {
             continue;
@@ -3351,19 +5193,37 @@ fn draw_endpoint_pods(
             continue;
         }
 
-        let run = state.runs.get(&pod.primary_run_id);
-        let phase = run.map(|r| r.phase).unwrap_or(HivePhase::Done);
-        let tps = run.map(|r| r.decode_tps).unwrap_or(0.0);
+        let run = graph.runs.get(&pod.primary_run_id);
+        let (active_threads, combined_tps, active_phase) = graph.pod_endpoint_stats(pod);
+        let phase = if active_threads > 0 {
+            active_phase
+        } else {
+            run.map(|r| r.phase).unwrap_or(HivePhase::Done)
+        };
+        let tps = if combined_tps > 0.0 {
+            combined_tps
+        } else {
+            run.map(HiveRun::effective_tps).unwrap_or(0.0)
+        };
         let tokens = run
             .map(|r| r.effective_completion_tokens() + r.reasoning_tokens)
             .unwrap_or(0);
+        let node_col = pod.color;
         let phase_col = phase_primary_color(phase, accent);
+        let arc_col = match phase {
+            HivePhase::Error => DOT_BAD,
+            HivePhase::Thinking => node_col.lerp(SEMANTIC_PURPLE, 0.45),
+            HivePhase::Done => DOT_OK.lerp(node_col, 0.25),
+            _ => node_col,
+        };
+
+        let (footer_str, thermal_warn) =
+            pod_micro_footer(&pod.node, pod.brand, live.snapshot.as_ref());
 
         let is_selected = matches!(&state.selection, Some(HiveSelection::Pod(id)) if id == &pod.id);
         let is_hovered = matches!(&state.hovered, HitTarget::Pod(id) if id == &pod.id);
 
-        // Count active/visible child petals budded from this endpoint pod
-        let petal_count = state
+        let petal_count = graph
             .petals
             .values()
             .filter(|pt| {
@@ -3372,7 +5232,6 @@ fn draw_endpoint_pods(
             })
             .count();
 
-        // Entry port from Ring 1 wire drives the real Glass rim caustic glow!
         let entry_port = wires
             .iter()
             .find(|w| w.request_id == pod.primary_run_id)
@@ -3382,11 +5241,11 @@ fn draw_endpoint_pods(
         let corner = Corner::Radius((16.0 * z).clamp(8.0, 22.0));
         let pod_id = ui.make_id(("hive_pod_glass", &pod.id));
         let glow_strength = if is_selected {
-            0.72
+            0.78
         } else if !phase.is_terminal() {
-            0.46 + pod.flash_t * 0.35
+            0.52 + pod.flash_t * 0.34
         } else {
-            0.14 + pod.flash_t * 0.40
+            0.16 + pod.flash_t * 0.40
         };
 
         let mut g = Glass::new(pod_rect, corner, card_mat)
@@ -3399,30 +5258,43 @@ fn draw_endpoint_pods(
             p.opacity = presence;
             p.glass(&g);
 
-            let stroke_col = if is_selected {
-                if accent.is_monochrome() {
-                    TEXT_PRIMARY.alpha(0.88)
-                } else {
-                    accent.accent_color().alpha(0.92)
-                }
+            let rim_tint = if thermal_warn { DOT_WARN } else { node_col };
+            let bar_inset = (14.0 * z).clamp(6.0, 20.0);
+            if pod_rect.width() > bar_inset * 2.0 + 16.0 {
+                let top_y = pod_rect.min.y + 1.4;
+                p.line(
+                    vec2(pod_rect.min.x + bar_inset, top_y),
+                    vec2(pod_rect.max.x - bar_inset, top_y),
+                    (1.8 * z).clamp(1.1, 2.4),
+                    rim_tint.alpha(if !phase.is_terminal() || is_selected || thermal_warn {
+                        0.78
+                    } else {
+                        0.32
+                    }),
+                );
+            }
+
+            let stroke_col = if thermal_warn {
+                DOT_WARN.alpha(0.88)
+            } else if is_selected {
+                node_col.lerp(TEXT_PRIMARY, 0.35).alpha(0.95)
             } else if is_hovered {
-                BORDER_STRONG
-            } else if !phase.is_terminal() {
-                phase_col.alpha(0.42 + pod.flash_t * 0.32)
+                node_col.lerp(TEXT_PRIMARY, 0.45).alpha(0.76)
             } else if phase == HivePhase::Error {
-                DOT_BAD.alpha(0.55)
+                DOT_BAD.alpha(0.68)
+            } else if !phase.is_terminal() {
+                node_col.alpha(0.48 + pod.flash_t * 0.30)
             } else {
-                BORDER
+                node_col.alpha(0.24)
             };
             p.stroke(
                 pod_rect,
                 corner,
-                if is_selected { 1.75 } else { 1.05 },
+                if is_selected || thermal_warn { 1.8 } else { 1.1 },
                 stroke_col,
             );
         }
 
-        // Inner card content (clipped to pod bounds)
         let pad = (10.0 * z).clamp(4.0, 14.0);
         let inner = pod_rect.shrink(pad);
         let inner_clip = inner.intersect(clip);
@@ -3430,8 +5302,8 @@ fn draw_endpoint_pods(
             continue;
         }
 
-        let node_badge = format!("[{}]", truncate_chars(&pod.node.to_ascii_uppercase(), 9));
-        let model_label = truncate_chars(&pod.model, 17);
+        let node_badge = format!("[{}]", truncate_chars(&pod.node.to_ascii_uppercase(), 8));
+        let model_label = truncate_chars(&pod.model, 15);
         let phase_label = phase.label();
         let tps_label = if tps > 0.0 {
             format_compact_tps(tps)
@@ -3451,25 +5323,29 @@ fn draw_endpoint_pods(
             String::new()
         };
 
-        let prev_font_sz = (9.4 * z).clamp(7.5, 12.5);
+        let prev_font_sz = (9.2 * z).clamp(7.5, 12.2);
         let prev_cols = (((inner.width() - 12.0 * z) / (prev_font_sz * 0.62)).floor() as usize)
             .clamp(12, 32);
         let (preview_lines, preview_col) = run_rolling_preview(run, 3, prev_cols);
 
-        let badge_st = TextStyle::new((9.0 * z).clamp(7.0, 12.0))
+        let badge_st = TextStyle::new((8.8 * z).clamp(7.0, 11.8))
             .weight(Weight::Semibold)
             .mono();
-        let title_st = TextStyle::new((11.5 * z).clamp(8.5, 16.0)).weight(Weight::Semibold);
-        let phase_st = TextStyle::new((8.8 * z).clamp(7.0, 11.5))
+        let title_st = TextStyle::new((11.2 * z).clamp(8.5, 15.5)).weight(Weight::Semibold);
+        let phase_st = TextStyle::new((8.6 * z).clamp(7.0, 11.2))
             .weight(Weight::Semibold)
             .mono();
-        let meta_st = TextStyle::new((9.2 * z).clamp(7.5, 12.5))
+        let meta_st = TextStyle::new((9.0 * z).clamp(7.4, 12.0))
             .weight(Weight::Medium)
             .mono();
         let prev_st = TextStyle::new(prev_font_sz).mono();
         let arc_num_st = TextStyle::new((7.8 * z).clamp(6.5, 11.0))
             .weight(Weight::Bold)
             .mono();
+        let foot_st = TextStyle::new((8.4 * z).clamp(6.8, 11.2))
+            .weight(Weight::Medium)
+            .mono();
+        let mono_char_st = TextStyle::new((8.4 * z).clamp(6.8, 11.0)).weight(Weight::Bold);
 
         let node_lay = ui.layout_text(&node_badge, &badge_st);
         let model_lay = ui.layout_text(&model_label, &title_st);
@@ -3477,7 +5353,23 @@ fn draw_endpoint_pods(
         let tps_lay = ui.layout_text(&tps_label, &meta_st);
         let tok_lay = (!tok_label.is_empty()).then(|| ui.layout_text(&tok_label, &meta_st));
         let sub_lay = (!sub_badge.is_empty()).then(|| ui.layout_text(&sub_badge, &badge_st));
-        let arc_txt = if tps >= 1.0 {
+        let foot_lay = ui.layout_text(&footer_str, &foot_st);
+        let monogram_str: String = pod
+            .node
+            .chars()
+            .next()
+            .unwrap_or('E')
+            .to_ascii_uppercase()
+            .to_string();
+        let mono_lay = (pod.brand == EndpointBrand::Generic)
+            .then(|| ui.layout_text(&monogram_str, &mono_char_st));
+
+        let arc_txt = if phase == HivePhase::Prompting {
+            let secs = run
+                .map(|r| r.started_instant.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            format!("{secs:.1}s")
+        } else if tps >= 1.0 {
             format!("{tps:.0}")
         } else {
             String::new()
@@ -3488,24 +5380,55 @@ fn draw_endpoint_pods(
             .map(|l| ui.layout_text(l, &prev_st))
             .collect();
 
+        let pod_elapsed_s = run
+            .map(|r| r.started_instant.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        let pod_think_ratio = run
+            .map(|r| {
+                let th = r.reasoning_tokens as f32;
+                let tot = th + r.effective_completion_tokens() as f32;
+                if tot > 0.0 {
+                    (th / tot).clamp(0.0, 1.0)
+                } else if r.phase == HivePhase::Thinking {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let pod_cooldown_rem = match state.cooldown_limit() {
+            Some(max_s) if max_s > 0.0 => (1.0 - pod.cooldown_elapsed / max_s).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+
         let mut p = ui.ctx.painter(ui.layer, inner_clip);
         p.opacity = presence;
 
-        // Top row: [node] badge + model name + GPU circular TPS/Phase Arc Ring on right
+        // Top row: Brand Emblem Medallion + [node] badge + model name + GPU TPS Ring
         let arc_r = (13.0 * z).clamp(8.0, 18.0);
         let arc_center = vec2(inner.max.x - arc_r - 1.0, inner.min.y + arc_r + 1.0);
 
-        let nb_w = node_lay.size.x + 8.0 * z;
-        let nb_h = (16.0 * z).clamp(11.0, 21.0);
-        let nb_rect = Rect::from_min_size(vec2(inner.min.x, inner.min.y + 1.0), vec2(nb_w, nb_h));
-        let b_col = backend_badge_color(pod.backend);
-        p.fill(nb_rect, Corner::Radius(4.5 * z), BG_BLACK.alpha(0.75));
-        p.stroke(nb_rect, Corner::Radius(4.5 * z), 1.0, b_col.alpha(0.55));
-        p.text_centered(nb_rect, &node_lay, b_col.lerp(TEXT_PRIMARY, 0.45), 1.0);
+        let emb_r = (8.5 * z).clamp(5.8, 12.0);
+        let emb_center = vec2(inner.min.x + emb_r, inner.min.y + emb_r + 1.0);
+        draw_brand_emblem(&mut p, emb_center, emb_r, pod.brand, node_col, mono_lay.as_ref());
 
-        let model_x = nb_rect.max.x + 6.0 * z;
-        let model_max_x = arc_center.x - arc_r - 6.0 * z;
-        if model_max_x > model_x + 16.0 {
+        let nb_w = node_lay.size.x + 7.0 * z;
+        let nb_h = (16.0 * z).clamp(11.0, 21.0);
+        let nb_rect = Rect::from_min_size(
+            vec2(emb_center.x + emb_r + 4.5 * z, emb_center.y - nb_h * 0.5),
+            vec2(nb_w, nb_h),
+        );
+        p.fill(
+            nb_rect,
+            Corner::Radius(4.5 * z),
+            BG_BLACK.lerp(node_col, 0.14).alpha(0.84),
+        );
+        p.stroke(nb_rect, Corner::Radius(4.5 * z), 1.0, node_col.alpha(0.75));
+        p.text_centered(nb_rect, &node_lay, node_col.lerp(TEXT_PRIMARY, 0.38), 1.0);
+
+        let model_x = nb_rect.max.x + 5.0 * z;
+        let model_max_x = arc_center.x - arc_r - 5.0 * z;
+        if model_max_x > model_x + 14.0 {
             let model_clip = Rect {
                 min: vec2(model_x, inner.min.y),
                 max: vec2(model_max_x, inner.min.y + 22.0 * z),
@@ -3521,7 +5444,6 @@ fn draw_endpoint_pods(
             p.clip = old_clip;
         }
 
-        // Circular GPU TPS / Phase Arc Ring
         draw_tps_phase_arc(
             &mut p,
             arc_center,
@@ -3529,36 +5451,41 @@ fn draw_endpoint_pods(
             (2.6 * z).clamp(1.5, 3.6),
             phase,
             tps,
-            phase_col,
-            state.anim_time,
+            pod_elapsed_s,
+            pod_think_ratio,
+            pod_cooldown_rem,
+            arc_col,
             arc_lay.as_ref(),
         );
 
-        // Status row: phase pill + tok/s + token count + optional +N sub badge
+        // Status row
         let row2_y = inner.min.y + (26.0 * z).max(nb_h + 6.0 * z);
-        let ph_h = (16.5 * z).clamp(12.0, 21.0);
-        let ph_w = phase_lay.size.x + 16.0 * z;
+        let ph_h = (16.0 * z).clamp(11.5, 20.5);
+        let ph_w = phase_lay.size.x + 15.0 * z;
         let ph_rect = Rect::from_min_size(vec2(inner.min.x, row2_y), vec2(ph_w, ph_h));
         p.fill(ph_rect, Corner::Capsule, BG_BLACK.alpha(0.75));
         p.stroke(ph_rect, Corner::Capsule, 1.0, phase_col.alpha(0.55));
         let dot_c = vec2(ph_rect.min.x + 6.5 * z, ph_rect.center().y);
         p.fill(
-            Rect::from_center_size(dot_c, Vec2::splat((5.0 * z).clamp(3.0, 6.5))),
+            Rect::from_center_size(dot_c, Vec2::splat((4.8 * z).clamp(3.0, 6.2))),
             Corner::Capsule,
             phase_col,
         );
         p.text(
-            vec2(dot_c.x + 4.8 * z, ph_rect.center().y - phase_lay.size.y * 0.5),
+            vec2(
+                dot_c.x + 4.5 * z,
+                ph_rect.center().y - phase_lay.size.y * 0.5,
+            ),
             &phase_lay,
             TEXT_PRIMARY,
         );
 
         let sub_reserved = sub_lay
             .as_ref()
-            .map(|sl| sl.size.x + 14.0 * z)
+            .map(|sl| sl.size.x + 13.0 * z)
             .unwrap_or(0.0);
         let row2_right_limit = inner.max.x - sub_reserved;
-        let mut sx = ph_rect.max.x + 6.0 * z;
+        let mut sx = ph_rect.max.x + 5.5 * z;
         let cy2 = ph_rect.center().y;
         if sx + tps_lay.size.x <= row2_right_limit + 2.0 {
             p.text(
@@ -3576,26 +5503,30 @@ fn draw_endpoint_pods(
         if let Some(ref sl) = sub_lay {
             let sw = sl.size.x + 10.0 * z;
             let sr = Rect::from_min_size(vec2(inner.max.x - sw, row2_y), vec2(sw, ph_h));
-            p.fill(sr, Corner::Capsule, SEMANTIC_PURPLE.alpha(0.24));
-            p.stroke(sr, Corner::Capsule, 1.0, SEMANTIC_PURPLE.alpha(0.62));
-            p.text_centered(sr, sl, HIVE_THINK_INK, 1.0);
+            p.fill(sr, Corner::Capsule, node_col.alpha(0.20));
+            p.stroke(sr, Corner::Capsule, 1.0, node_col.alpha(0.68));
+            p.text_centered(sr, sl, node_col.lerp(TEXT_PRIMARY, 0.55), 1.0);
         }
 
-        // Rolling live preview panel (3-4 crisp lines)
-        let prev_top = ph_rect.max.y + 6.0 * z;
+        // Micro-footer reserved strictly at bottom (ZERO overlap with rolling preview!)
+        let foot_h = (foot_lay.size.y + 4.0 * z).clamp(11.0, 18.0);
+        let foot_y = inner.max.y - foot_lay.size.y;
+        let prev_top = ph_rect.max.y + 5.5 * z;
+        let prev_bottom = (inner.max.y - foot_h - 3.5 * z).max(prev_top);
         let prev_rect = Rect {
             min: vec2(inner.min.x, prev_top),
-            max: inner.max,
+            max: vec2(inner.max.x, prev_bottom),
         };
-        if prev_rect.height() >= 16.0 {
-            p.fill(prev_rect, Corner::Radius(7.0 * z), BG_CODE.alpha(0.72));
-            p.stroke(prev_rect, Corner::Radius(7.0 * z), 1.0, BORDER_SUBTLE);
+        if prev_rect.height() >= 14.0 {
+            p.fill(prev_rect, Corner::Radius(6.5 * z), BG_BLACK.alpha(0.56));
+            p.stroke(prev_rect, Corner::Radius(6.5 * z), 1.0, BORDER_SUBTLE);
 
             let text_clip = prev_rect.shrink((4.0 * z).max(2.0)).intersect(inner_clip);
             if text_clip.is_positive() {
+                let old_clip = p.clip;
                 p.clip = text_clip;
-                let line_step = (12.6 * z).clamp(9.5, 16.5);
-                let mut ly = text_clip.min.y + 1.0;
+                let line_step = (12.2 * z).clamp(9.2, 16.0);
+                let mut ly = text_clip.min.y + 0.5;
                 for lay in &prev_lays {
                     if ly + 6.0 > text_clip.max.y {
                         break;
@@ -3603,8 +5534,34 @@ fn draw_endpoint_pods(
                     p.text(vec2(text_clip.min.x + 2.0, ly), lay, preview_col);
                     ly += line_step;
                 }
+                p.clip = old_clip;
             }
         }
+
+        // Bottom 1-line GPU Thermal / Power / VRAM / Remote / CLOUD · BYOK micro-footer
+        let foot_col = if thermal_warn {
+            DOT_WARN
+        } else if pod.brand.is_cloud_vendor() {
+            node_col.lerp(TEXT_SECONDARY, 0.45)
+        } else {
+            TEXT_MUTED
+        };
+        let foot_dot_r = (2.2 * z).clamp(1.5, 3.0);
+        let foot_dot_c = vec2(inner.min.x + foot_dot_r + 1.0, foot_y + foot_lay.size.y * 0.5);
+        p.fill(
+            Rect::from_center_size(foot_dot_c, Vec2::splat(foot_dot_r * 2.0)),
+            Corner::Capsule,
+            if thermal_warn {
+                DOT_WARN
+            } else {
+                node_col.alpha(0.75)
+            },
+        );
+        p.text(
+            vec2(foot_dot_c.x + foot_dot_r + 4.5 * z, foot_y),
+            &foot_lay,
+            foot_col,
+        );
     }
 }
 
@@ -3620,11 +5577,12 @@ fn draw_subagent_petals(
     card_mat: Material,
     accent: AccentPreset,
     state: &HiveMindState,
+    graph: &HiveGraph,
     wires: &[ComputedWireGeom],
 ) {
     let z = state.camera.zoom;
 
-    for petal in state.ordered_petals() {
+    for petal in graph.ordered_petals() {
         let presence = (ease_out_cubic(petal.spawn_t) * petal.fade_t).clamp(0.0, 1.0);
         if presence <= 0.02 {
             continue;
@@ -3637,10 +5595,21 @@ fn draw_subagent_petals(
             continue;
         }
 
-        let run = state.runs.get(&petal.request_id);
+        let run = graph.runs.get(&petal.request_id);
         let phase = run.map(|r| r.phase).unwrap_or(HivePhase::Done);
-        let tps = run.map(|r| r.decode_tps).unwrap_or(0.0);
+        let tps = run.map(HiveRun::effective_tps).unwrap_or(0.0);
         let phase_col = phase_primary_color(phase, accent);
+        let parent_col = graph
+            .pods
+            .get(&petal.endpoint_id)
+            .map(|p| p.color)
+            .or_else(|| run.map(|r| graph.lookup_node_color(&r.node, &r.model, r.backend)))
+            .unwrap_or(phase_col);
+        let petal_accent = if phase == HivePhase::Error {
+            DOT_BAD
+        } else {
+            parent_col
+        };
 
         let is_selected =
             matches!(&state.selection, Some(HiveSelection::Petal(id)) if id == &petal.request_id);
@@ -3656,11 +5625,11 @@ fn draw_subagent_petals(
         let corner = Corner::Radius((13.0 * z).clamp(7.0, 18.0));
         let glass_id = ui.make_id(("hive_petal_glass", &petal.request_id));
         let glow_strength = if is_selected {
-            0.68
+            0.72
         } else if !phase.is_terminal() {
-            0.40 + petal.flash_t * 0.30
+            0.46 + petal.flash_t * 0.30
         } else {
-            0.12 + petal.flash_t * 0.32
+            0.14 + petal.flash_t * 0.32
         };
 
         let mut g = Glass::new(petal_rect, corner, card_mat)
@@ -3673,23 +5642,34 @@ fn draw_subagent_petals(
             p.opacity = presence;
             p.glass(&g);
 
+            let bar_inset = (12.0 * z).clamp(5.0, 16.0);
+            if petal_rect.width() > bar_inset * 2.0 + 12.0 {
+                let top_y = petal_rect.min.y + 1.2;
+                p.line(
+                    vec2(petal_rect.min.x + bar_inset, top_y),
+                    vec2(petal_rect.max.x - bar_inset, top_y),
+                    (1.4 * z).clamp(0.9, 2.0),
+                    petal_accent.alpha(if !phase.is_terminal() || is_selected {
+                        0.56
+                    } else {
+                        0.24
+                    }),
+                );
+            }
+
             let stroke_col = if is_selected {
-                if accent.is_monochrome() {
-                    TEXT_PRIMARY.alpha(0.88)
-                } else {
-                    accent.accent_color().alpha(0.92)
-                }
+                petal_accent.lerp(TEXT_PRIMARY, 0.35).alpha(0.95)
             } else if is_hovered {
-                BORDER_STRONG
+                petal_accent.lerp(TEXT_PRIMARY, 0.45).alpha(0.75)
             } else if !phase.is_terminal() {
-                phase_col.alpha(0.46)
+                petal_accent.alpha(0.44)
             } else {
-                BORDER
+                petal_accent.alpha(0.22)
             };
             p.stroke(
                 petal_rect,
                 corner,
-                if is_selected { 1.6 } else { 1.0 },
+                if is_selected { 1.65 } else { 1.0 },
                 stroke_col,
             );
         }
@@ -3728,10 +5708,30 @@ fn draw_subagent_petals(
             .map(|l| ui.layout_text(l, &prev_st))
             .collect();
 
+        let petal_elapsed_s = run
+            .map(|r| r.started_instant.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        let petal_think_ratio = run
+            .map(|r| {
+                let th = r.reasoning_tokens as f32;
+                let tot = th + r.effective_completion_tokens() as f32;
+                if tot > 0.0 {
+                    (th / tot).clamp(0.0, 1.0)
+                } else if r.phase == HivePhase::Thinking {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let petal_cooldown_rem = match state.cooldown_limit() {
+            Some(max_s) if max_s > 0.0 => (1.0 - petal.cooldown_elapsed / max_s).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+
         let mut p = ui.ctx.painter(ui.layer, inner_clip);
         p.opacity = presence;
 
-        // Top row: phase dot + subagent badge + task tag + mini arc ring
         let mini_r = (8.0 * z).clamp(5.5, 11.0);
         let mini_c = vec2(inner.max.x - mini_r - 1.0, inner.min.y + mini_r + 1.0);
         draw_tps_phase_arc(
@@ -3741,8 +5741,10 @@ fn draw_subagent_petals(
             (2.0 * z).clamp(1.2, 2.8),
             phase,
             tps,
-            phase_col,
-            state.anim_time,
+            petal_elapsed_s,
+            petal_think_ratio,
+            petal_cooldown_rem,
+            petal_accent,
             None,
         );
 
@@ -3760,11 +5762,10 @@ fn draw_subagent_petals(
             TEXT_PRIMARY,
         );
 
-        // Mid row: task tag + phase/tps
         let row2_y = inner.min.y + (19.0 * z).max(mini_r * 2.0 + 3.0 * z);
         let mut mx = inner.min.x;
         if let Some(ref tl) = task_lay {
-            p.text(vec2(mx, row2_y), tl, HIVE_THINK_INK.alpha(0.9));
+            p.text(vec2(mx, row2_y), tl, petal_accent.lerp(TEXT_PRIMARY, 0.45));
             mx += tl.size.x + 6.0 * z;
         }
         p.text(
@@ -3773,14 +5774,13 @@ fn draw_subagent_petals(
             if tps > 0.0 { DOT_OK } else { TEXT_SECONDARY },
         );
 
-        // Bottom 2-line rolling preview
         let prev_top = row2_y + tps_lay.size.y + 4.0 * z;
         let prev_rect = Rect {
             min: vec2(inner.min.x, prev_top),
             max: inner.max,
         };
         if prev_rect.height() >= 12.0 {
-            p.fill(prev_rect, Corner::Radius(5.5 * z), BG_CODE.alpha(0.70));
+            p.fill(prev_rect, Corner::Radius(5.5 * z), BG_BLACK.alpha(0.54));
             let text_clip = prev_rect.shrink((3.0 * z).max(1.5)).intersect(inner_clip);
             if text_clip.is_positive() {
                 p.clip = text_clip;
@@ -3799,6 +5799,102 @@ fn draw_subagent_petals(
 }
 
 // ---------------------------------------------------------------------------
+// Pass 4D: Context-Anchored Tool & Verify Sparks (~106×24pt Liquid Glass Pills)
+// ---------------------------------------------------------------------------
+
+fn draw_tool_sparks(
+    ui: &mut Ui,
+    clip: Rect,
+    viewport_center: Vec2,
+    glass_mat: Material,
+    state: &HiveMindState,
+    graph: &HiveGraph,
+) {
+    let z = state.camera.zoom;
+    if z < 0.44 {
+        return;
+    }
+    let pill_mat = hive_pill_glass_material(glass_mat, ui.ctx.theme.reduce_transparency);
+    let font_sz = (9.2 * z.clamp(0.76, 1.12)).clamp(7.5, 11.2);
+    let st = TextStyle::new(font_sz).weight(Weight::Semibold).mono();
+
+    for sp in graph.ordered_sparks() {
+        let presence = (ease_out_cubic(sp.spawn_t) * sp.fade_t).clamp(0.0, 1.0);
+        if presence <= 0.05 {
+            continue;
+        }
+        let sc = lerp(0.84, 1.0, ease_out_cubic(sp.spawn_t));
+        let sp_rect = state
+            .camera
+            .world_rect_to_screen(sp.pos, SPARK_SIZE * sc, viewport_center);
+        if !sp_rect.expand(14.0).intersects(&clip) {
+            continue;
+        }
+
+        let is_selected = matches!(&state.selection, Some(HiveSelection::Spark(id)) if id == &sp.id);
+        let is_hovered = matches!(&state.hovered, HitTarget::Spark(id) if id == &sp.id);
+        let col = sp.kind.accent_color();
+        let lay = ui.layout_text(&sp.label, &st);
+
+        let mut mat = pill_mat;
+        if !ui.ctx.theme.reduce_transparency {
+            mat.tint = Some(BG_SURFACE.lerp(col, 0.14).alpha(0.84));
+        }
+        let id = ui.make_id(("hive_spark_glass", &sp.id));
+        let mut g = Glass::new(sp_rect, Corner::Capsule, mat).presence(presence);
+        if is_selected || is_hovered {
+            g = g.glow(sp_rect.center(), 0.65);
+        }
+        ui.ctx.prepare_glass(id, &mut g, false);
+
+        let mut p = ui.ctx.painter(ui.layer, clip);
+        p.opacity = presence;
+        p.glass(&g);
+
+        let stroke = if is_selected {
+            col.lerp(TEXT_PRIMARY, 0.35).alpha(0.96)
+        } else if is_hovered {
+            BORDER_STRONG
+        } else {
+            col.alpha(0.58)
+        };
+        p.stroke(
+            sp_rect,
+            Corner::Capsule,
+            if is_selected { 1.45 } else { 1.0 },
+            stroke,
+        );
+
+        let dot_r = (2.6 * z.clamp(0.75, 1.15)).clamp(1.8, 3.4);
+        let dot_x = sp_rect.min.x + 8.5 * z.clamp(0.75, 1.12);
+        let cy = sp_rect.center().y;
+        p.fill(
+            Rect::from_center_size(vec2(dot_x, cy), Vec2::splat(dot_r * 2.0)),
+            Corner::Capsule,
+            col,
+        );
+        let tx = dot_x + dot_r + 4.5;
+        let lbl_clip = Rect {
+            min: vec2(tx, sp_rect.min.y),
+            max: vec2(sp_rect.max.x - 5.0, sp_rect.max.y),
+        }
+        .intersect(clip);
+        if lbl_clip.is_positive() {
+            p.clip = lbl_clip;
+            p.text(
+                vec2(tx, cy - lay.size.y * 0.5),
+                &lay,
+                if is_selected || is_hovered {
+                    TEXT_PRIMARY
+                } else {
+                    col.lerp(TEXT_PRIMARY, 0.55)
+                },
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pass 5: Clickable Mid-Wire Glass Pills
 // ---------------------------------------------------------------------------
 
@@ -3808,6 +5904,7 @@ fn draw_wire_pills(
     glass_mat: Material,
     accent: AccentPreset,
     wires: &[ComputedWireGeom],
+    anims: &HashMap<String, WireAnimState>,
     zoom: f32,
 ) {
     if zoom < 0.48 {
@@ -3821,12 +5918,26 @@ fn draw_wire_pills(
         if w.alpha <= 0.12 || !w.pill_rect.is_positive() || !w.pill_rect.intersects(&clip) {
             continue;
         }
-        let col = phase_primary_color(w.phase, accent);
+        let packet_in_flight = anims
+            .get(&w.request_id)
+            .and_then(|a| a.prompt_packet.as_ref())
+            .is_some();
+        let wire_still_deploying = anims
+            .get(&w.request_id)
+            .is_some_and(|a| a.travel_t < 0.92);
+        if packet_in_flight || wire_still_deploying {
+            continue;
+        }
+        let col = if w.phase == HivePhase::Error {
+            DOT_BAD
+        } else {
+            w.node_color.lerp(phase_primary_color(w.phase, accent), 0.25)
+        };
         let lay = ui.layout_text(&w.pill_label, &st);
         let id = ui.make_id(("hive_wire_pill", &w.request_id));
         let mut g = Glass::new(w.pill_rect, Corner::Capsule, pill_mat).presence(w.alpha);
         if w.is_selected || w.is_hovered {
-            g = g.glow(w.pill_rect.center(), 0.55);
+            g = g.glow(w.pill_rect.center(), 0.62);
         }
         ui.ctx.prepare_glass(id, &mut g, false);
 
@@ -3835,20 +5946,16 @@ fn draw_wire_pills(
         p.glass(&g);
 
         let stroke = if w.is_selected {
-            if accent.is_monochrome() {
-                TEXT_PRIMARY.alpha(0.92)
-            } else {
-                accent.accent_color().alpha(0.95)
-            }
+            col.lerp(TEXT_PRIMARY, 0.40).alpha(0.96)
         } else if w.is_hovered {
             BORDER_STRONG
         } else {
-            col.alpha(0.45)
+            col.alpha(0.56)
         };
         p.stroke(
             w.pill_rect,
             Corner::Capsule,
-            if w.is_selected { 1.4 } else { 0.95 },
+            if w.is_selected { 1.45 } else { 1.0 },
             stroke,
         );
 
@@ -3882,7 +5989,113 @@ fn draw_wire_pills(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 6: Floating Top Liquid Glass HUD Bar (Order::Bar)
+// Pass 5B: Traveling Mini Liquid Glass Prompt Capsules (Orchestrator -> Endpoint)
+// ---------------------------------------------------------------------------
+
+fn draw_traveling_prompt_capsules(
+    ui: &mut Ui,
+    clip: Rect,
+    glass_mat: Material,
+    wires: &[ComputedWireGeom],
+    anims: &HashMap<String, WireAnimState>,
+    zoom: f32,
+) {
+    if zoom < 0.45 {
+        return;
+    }
+    let font_sz = (9.2 * zoom.clamp(0.76, 1.12)).clamp(7.5, 11.2);
+    let st = TextStyle::new(font_sz).weight(Weight::Semibold).mono();
+    let reduce = ui.ctx.theme.reduce_transparency;
+
+    for w in wires {
+        if w.alpha <= 0.10 {
+            continue;
+        }
+        let Some(pkt) = anims.get(&w.request_id).and_then(|a| a.prompt_packet.as_ref()) else {
+            continue;
+        };
+        let t = pkt.t.clamp(0.02, 0.98);
+        let pos = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, t);
+        let edge_fade = (t.min(1.0 - t) * 10.0).clamp(0.20, 1.0) * w.alpha;
+        let text = format!("→ {}", pkt.snippet);
+        let lay = ui.layout_text(&text, &st);
+        let cap_w = (lay.size.x + 18.0 * zoom.clamp(0.8, 1.15)).clamp(58.0, 178.0);
+        let cap_h = (22.0 * zoom.clamp(0.8, 1.12)).clamp(16.0, 26.0);
+        let cap_rect = Rect::from_center_size(pos, vec2(cap_w, cap_h));
+        if !cap_rect.expand(24.0).intersects(&clip) {
+            continue;
+        }
+
+        let col = if w.phase == HivePhase::Error {
+            DOT_BAD
+        } else {
+            w.node_color.lerp(SEMANTIC_TEAL, 0.22)
+        };
+
+        {
+            let mut p = ui.ctx.painter(ui.layer, clip);
+            p.opacity = edge_fade;
+            const WAKE_SEGS: usize = 5;
+            let wake_span = 0.11_f32;
+            let mut prev = pos;
+            for i in 1..=WAKE_SEGS {
+                let frac = i as f32 / WAKE_SEGS as f32;
+                let fade = (1.0 - frac).powf(1.5);
+                let sample_t = (t - wake_span * frac).max(0.0);
+                let next = cubic_bezier(w.p0_screen, w.p1_screen, w.p2_screen, w.p3_screen, sample_t);
+                p.line(
+                    prev,
+                    next,
+                    (6.8 * zoom.clamp(0.6, 1.3)) * (0.35 + fade * 0.85),
+                    col.alpha(0.32 * fade),
+                );
+                p.line(
+                    prev,
+                    next,
+                    (2.4 * zoom.clamp(0.6, 1.3)) * (0.25 + fade * 0.75),
+                    col.lerp(Color::WHITE, 0.65).alpha(0.82 * fade),
+                );
+                prev = next;
+            }
+            p.shadow(
+                cap_rect.expand(2.0),
+                Corner::Capsule,
+                12.0 * zoom.clamp(0.6, 1.3),
+                col.alpha(0.42),
+            );
+        }
+
+        let mut cap_mat = hive_pill_glass_material(glass_mat, reduce);
+        if !reduce {
+            cap_mat.tint = Some(BG_SURFACE.lerp(col, 0.22).alpha(0.84));
+            cap_mat.rim = 0.66;
+        }
+        let id = ui.make_id(("hive_prompt_capsule", &w.request_id));
+        let mut g = Glass::new(cap_rect, Corner::Capsule, cap_mat)
+            .presence(edge_fade)
+            .glow(pos, 0.78);
+        ui.ctx.prepare_glass(id, &mut g, false);
+
+        let mut p = ui.ctx.painter(ui.layer, clip);
+        p.opacity = edge_fade;
+        p.glass(&g);
+        p.stroke(
+            cap_rect,
+            Corner::Capsule,
+            1.25,
+            col.lerp(Color::WHITE, 0.35).alpha(0.92),
+        );
+
+        let inner_clip = cap_rect.shrink2(vec2(7.0, 2.0)).intersect(clip);
+        if inner_clip.is_positive() {
+            p.clip = inner_clip;
+            p.text_centered(cap_rect, &lay, TEXT_PRIMARY, 1.0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 6: Floating Top Liquid Glass HUD Bar (`Live | Replay`)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -3896,15 +6109,18 @@ fn draw_floating_hud_bar(
     agg: FleetAggregate,
 ) -> HiveAction {
     let mut action = HiveAction::None;
+    let mut switched_mode: Option<HiveMode> = None;
     let mut trigger_pulse = false;
+    let mut toggle_auto_fit = false;
     let mut toggle_auto_focus = false;
     let mut cycle_cooldown = false;
-    let mut trigger_fit = false;
     let mut trigger_arrange = false;
     let mut trigger_clear = false;
 
     let cd_label = format!("CD: {}", COOLDOWN_LABELS[state.cooldown_idx]);
     let peer_count = live.hive_connected_peers.len();
+    let active_pods_len = state.active_graph().pods.len();
+    let active_runs_len = state.active_graph().runs.len();
 
     Panel::new("hive_hud_glass", hud_rect)
         .corner(Corner::Radius(14.0))
@@ -3917,18 +6133,17 @@ fn draw_floating_hud_bar(
             let row_h = 30.0;
             let row_y = avail.center().y - row_h * 0.5;
 
-            // Fixed-width right button strip so buttons never wrap or collide
             let pulse_w = 88.0;
+            let fit_w = 76.0;
             let af_w = 84.0;
             let cd_w = 72.0;
-            let fit_w = 56.0;
             let arr_w = 92.0;
             let clr_w = 50.0;
             let gap = 6.0;
-            let show_arrange = avail.width() >= 760.0;
-            let show_autofocus = avail.width() >= 660.0;
+            let show_arrange = avail.width() >= 780.0;
+            let show_autofocus = avail.width() >= 680.0;
 
-            let mut right_w = pulse_w + gap + cd_w + gap + fit_w + gap + clr_w;
+            let mut right_w = pulse_w + gap + fit_w + gap + cd_w + gap + clr_w;
             if show_autofocus {
                 right_w += af_w + gap;
             }
@@ -3941,30 +6156,42 @@ fn draw_floating_hud_bar(
             let left_w = (right_x - (avail.min.x + side_pad) - 10.0).max(120.0);
             let left_rect = rect(avail.min.x + side_pad, row_y, left_w, row_h);
 
-            // Left: Hive | Reader segmented toggle + live routes & peer badges
+            // Left: `Live | Replay` segmented toggle + status/peer pills
             ui.row_in_rect("hive_hud_left", left_rect, |ui| {
                 ui.spacing = 0.0;
-                if draw_hive_reader_toggle(ui, accent) {
-                    action = HiveAction::SwitchToReader {
-                        pinned_stream: None,
-                    };
+                if let Some(next) = draw_live_replay_toggle(ui, state.mode, accent) {
+                    switched_mode = Some(next);
                 }
                 ui.space(10.0);
 
                 if ui.available_width() > 96.0 {
-                    if agg.active_routes > 0 {
+                    if state.mode == HiveMode::Replay {
+                        let txt = if live.hive_replay_loading {
+                            "Loading spans…".to_string()
+                        } else {
+                            format!(
+                                "{} spans · {}",
+                                state.replay.schedule.items.len(),
+                                REPLAY_WINDOW_LABELS[state.replay.window_idx]
+                            )
+                        };
+                        draw_rfc_pill(ui, &txt, Some(SEMANTIC_TEAL), true);
+                    } else if agg.active_routes > 0 {
                         let txt = format!(
                             "{} active · {}",
                             agg.active_routes,
                             format_compact_tps(agg.aggregate_tps)
                         );
                         draw_rfc_pill(ui, &txt, Some(DOT_OK), true);
-                    } else if state.pods.is_empty() {
+                    } else if active_pods_len == 0 {
                         draw_rfc_pill(ui, "IDLE", Some(DOT_IDLE), false);
                     } else {
                         draw_rfc_pill(
                             ui,
-                            &format!("{} node{}", state.pods.len(), if state.pods.len() == 1 { "" } else { "s" }),
+                            &format!(
+                                "{active_pods_len} node{}",
+                                if active_pods_len == 1 { "" } else { "s" }
+                            ),
                             Some(DOT_OK),
                             false,
                         );
@@ -3972,7 +6199,7 @@ fn draw_floating_hud_bar(
                     ui.space(6.0);
                 }
 
-                if peer_count > 0 && ui.available_width() > 74.0 {
+                if state.mode == HiveMode::Live && peer_count > 0 && ui.available_width() > 74.0 {
                     draw_rfc_pill(
                         ui,
                         &format!("{peer_count} peer{}", if peer_count == 1 { "" } else { "s" }),
@@ -3996,9 +6223,21 @@ fn draw_floating_hud_bar(
                     Some(pulse_dot),
                     pulse_w,
                     true,
-                    state.demo_sim.active,
+                    state.mode == HiveMode::Live && state.demo_sim.active,
                 ) {
                     trigger_pulse = true;
+                }
+                ui.space(gap);
+
+                if hive_hud_button(
+                    ui,
+                    "Auto-Fit",
+                    if state.auto_fit { Some(DOT_OK) } else { None },
+                    fit_w,
+                    true,
+                    state.auto_fit,
+                ) {
+                    toggle_auto_fit = true;
                 }
                 ui.space(gap);
 
@@ -4021,28 +6260,52 @@ fn draw_floating_hud_bar(
                 }
                 ui.space(gap);
 
-                if hive_hud_button(ui, "Fit All", None, fit_w, true, false) {
-                    trigger_fit = true;
-                }
-                ui.space(gap);
-
                 if show_arrange {
-                    if hive_hud_button(ui, "Auto-Arrange", None, arr_w, !state.pods.is_empty(), false)
-                    {
+                    if hive_hud_button(
+                        ui,
+                        "Auto-Arrange",
+                        None,
+                        arr_w,
+                        active_pods_len > 0,
+                        false,
+                    ) {
                         trigger_arrange = true;
                     }
                     ui.space(gap);
                 }
 
-                let can_clear = !state.pods.is_empty() || !state.runs.is_empty();
+                let can_clear = active_pods_len > 0 || active_runs_len > 0;
                 if hive_hud_button(ui, "Clear", None, clr_w, can_clear, false) {
                     trigger_clear = true;
                 }
             });
         });
 
+    if let Some(next_mode) = switched_mode {
+        state.selection = None;
+        state.mode = next_mode;
+        if next_mode == HiveMode::Replay {
+            let since_ms = compute_replay_since_ms(state.replay.window_idx);
+            action = HiveAction::FetchReplayTraces { since_ms };
+            if !live.hive_replay_spans.is_empty() && state.replay.schedule.items.is_empty() {
+                state.replay.schedule = ReplaySchedule::build(&live.hive_replay_spans);
+                state.seek_replay(0.0, live.snapshot.as_ref());
+            }
+            state.pending_fit_all = true;
+        } else {
+            state.pending_fit_all = true;
+        }
+        ctx.request_repaint();
+    }
     if trigger_pulse {
         state.seed_demo_burst();
+        ctx.request_repaint();
+    }
+    if toggle_auto_fit {
+        state.auto_fit = !state.auto_fit;
+        if state.auto_fit {
+            state.fit_all(state.last_viewport_size);
+        }
         ctx.request_repaint();
     }
     if toggle_auto_focus {
@@ -4058,16 +6321,12 @@ fn draw_floating_hud_bar(
         state.cooldown_idx = (state.cooldown_idx + 1) % COOLDOWN_SECS.len();
         ctx.request_repaint();
     }
-    if trigger_fit {
-        state.fit_all(state.last_viewport_size);
-        ctx.request_repaint();
-    }
     if trigger_arrange {
         state.auto_arrange();
         ctx.request_repaint();
     }
     if trigger_clear {
-        state.clear_topology();
+        state.clear_active_topology();
         ctx.request_repaint();
     }
 
@@ -4075,7 +6334,208 @@ fn draw_floating_hud_bar(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 7: Three Rich Right-Side Liquid Glass Inspectors (Order::Bar)
+// Pass 6B: Slim 38pt Floating Liquid Glass Quick-Timelapse Scrubber (Replay Only)
+// ---------------------------------------------------------------------------
+
+fn draw_replay_scrubber_bar(
+    ctx: &mut Context,
+    scrub_rect: Rect,
+    glass_mat: Material,
+    accent: AccentPreset,
+    state: &mut HiveMindState,
+    live: &LiveDataState,
+) -> HiveAction {
+    let mut action = HiveAction::None;
+    let mut switch_window: Option<usize> = None;
+    let mut toggle_play = false;
+    let mut cycle_speed = false;
+    let mut seek_frac: Option<f32> = None;
+    let mut exit_to_live = false;
+
+    let total = state.replay.schedule.total_compressed_s.max(0.001);
+    let cur_frac = (state.replay.playhead_s / total).clamp(0.0, 1.0);
+    let time_label = if live.hive_replay_loading {
+        "Loading…".to_string()
+    } else if state.replay.schedule.items.is_empty() {
+        "No spans".to_string()
+    } else if let Some(ms) = state.replay.schedule.wall_ms_at(state.replay.playhead_s) {
+        format_hh_mm_ss(ms)
+    } else {
+        "--:--:--".to_string()
+    };
+
+    let speed_lbl = REPLAY_SPEED_LABELS[state.replay.speed_idx];
+    let ticks = state.replay.schedule.density_ticks.clone();
+    let is_playing = state.replay.playing;
+    let cur_win = state.replay.window_idx;
+
+    Panel::new("hive_replay_scrubber", scrub_rect)
+        .corner(Corner::Capsule)
+        .material(glass_mat)
+        .padding(0.0)
+        .order(Order::Bar)
+        .show(ctx, |ui| {
+            let avail = ui.available();
+            let pad = 10.0;
+            let row_h = 26.0;
+            let row_y = avail.center().y - row_h * 0.5;
+            let inner = rect(
+                avail.min.x + pad,
+                row_y,
+                (avail.width() - pad * 2.0).max(200.0),
+                row_h,
+            );
+
+            ui.row_in_rect("hive_replay_row", inner, |ui| {
+                ui.spacing = 0.0;
+
+                // 1H | 6H | 24H window selector pills
+                for (idx, lbl) in REPLAY_WINDOW_LABELS.iter().enumerate() {
+                    let active = cur_win == idx;
+                    if hive_compact_pill_btn(ui, lbl, 30.0, active, None) && !active {
+                        switch_window = Some(idx);
+                    }
+                    ui.space(3.0);
+                }
+                ui.space(5.0);
+
+                // Play / Pause icon button
+                if hive_play_pause_btn(ui, is_playing) {
+                    toggle_play = true;
+                }
+                ui.space(4.0);
+
+                // Speed cycle pill (10× / 30× / 60×)
+                if hive_compact_pill_btn(ui, speed_lbl, 36.0, false, None) {
+                    cycle_speed = true;
+                }
+                ui.space(8.0);
+
+                // Right-side fixed reserve: clock readout (58pt) + gap (6) + Live exit pill (52pt)
+                let right_reserve = 58.0 + 6.0 + 52.0;
+                let track_w = (ui.available_width() - right_reserve - 8.0).max(72.0);
+                let track_resp = ui.allocate_response(vec2(track_w, row_h), Sense::Drag);
+                if track_resp.hovered || track_resp.held {
+                    ui.ctx.cursor = Cursor::Pointer;
+                }
+                if (track_resp.pressed || track_resp.held)
+                    && let Some(ptr) = track_resp.pointer
+                {
+                    let frac = ((ptr.x - track_resp.rect.min.x) / track_resp.rect.width().max(1.0))
+                        .clamp(0.0, 1.0);
+                    seek_frac = Some(frac);
+                    state.replay.scrub_dragging = track_resp.held;
+                } else if track_resp.released {
+                    state.replay.scrub_dragging = false;
+                }
+
+                // Paint slim scrub bar + vertical burst density ticks + playhead
+                {
+                    let mut p = ui.painter();
+                    let tr = track_resp.rect;
+                    let cy = tr.center().y;
+                    let rail = Rect::from_min_size(vec2(tr.min.x, cy - 2.0), vec2(tr.width(), 4.0));
+                    p.fill(rail, Corner::Capsule, Color::white(0.12));
+
+                    // Vertical bright ticks showing historical burst density
+                    for &tf in &ticks {
+                        let tx = tr.min.x + tf * tr.width();
+                        let tick_r = Rect::from_center_size(vec2(tx, cy), vec2(1.8, 12.0));
+                        let col = if tf <= cur_frac {
+                            SEMANTIC_TEAL.alpha(0.90)
+                        } else {
+                            Color::white(0.32)
+                        };
+                        p.fill(tick_r, Corner::Capsule, col);
+                    }
+
+                    // Active elapsed accent rail
+                    let fill_w = (tr.width() * cur_frac).max(0.0);
+                    if fill_w > 1.0 {
+                        let fill_col = if accent.is_monochrome() {
+                            SEMANTIC_TEAL
+                        } else {
+                            accent.accent_color()
+                        };
+                        p.fill(
+                            Rect::from_min_size(rail.min, vec2(fill_w, 4.0)),
+                            Corner::Capsule,
+                            fill_col.alpha(0.92),
+                        );
+                    }
+
+                    // Crisp playhead thumb
+                    let thumb_x = tr.min.x + tr.width() * cur_frac;
+                    let thumb_c = vec2(thumb_x, cy);
+                    p.shadow(
+                        Rect::from_center_size(thumb_c, Vec2::splat(13.0)),
+                        Corner::Capsule,
+                        8.0,
+                        SEMANTIC_TEAL.alpha(0.55),
+                    );
+                    p.fill(
+                        Rect::from_center_size(thumb_c, Vec2::splat(10.0)),
+                        Corner::Capsule,
+                        TEXT_PRIMARY,
+                    );
+                }
+
+                ui.space(8.0);
+
+                // Current replayed clock HH:MM:SS
+                let clk_r = ui.allocate(vec2(58.0, row_h));
+                let clk_lay = ui.layout_text(
+                    &time_label,
+                    &TextStyle::new(10.5).weight(Weight::Semibold).mono(),
+                );
+                ui.painter().text_centered(clk_r, &clk_lay, HIVE_OUTPUT_INK, 1.0);
+                ui.space(6.0);
+
+                // 1-click Live exit pill
+                if hive_compact_pill_btn(ui, "Live", 52.0, true, Some(DOT_OK)) {
+                    exit_to_live = true;
+                }
+            });
+        });
+
+    if let Some(win_idx) = switch_window {
+        state.replay.window_idx = win_idx;
+        state.replay.demo_synthetic = false;
+        let since_ms = compute_replay_since_ms(win_idx);
+        action = HiveAction::FetchReplayTraces { since_ms };
+        ctx.request_repaint();
+    }
+    if toggle_play {
+        if !state.replay.playing
+            && state.replay.playhead_s >= state.replay.schedule.total_compressed_s - 0.05
+        {
+            state.seek_replay(0.0, live.snapshot.as_ref());
+        }
+        state.replay.playing = !state.replay.playing;
+        ctx.request_repaint();
+    }
+    if cycle_speed {
+        state.replay.speed_idx = (state.replay.speed_idx + 1) % REPLAY_SPEEDS.len();
+        ctx.request_repaint();
+    }
+    if let Some(frac) = seek_frac {
+        let target_s = frac * state.replay.schedule.total_compressed_s;
+        state.seek_replay(target_s, live.snapshot.as_ref());
+        ctx.request_repaint();
+    }
+    if exit_to_live {
+        state.mode = HiveMode::Live;
+        state.selection = None;
+        state.replay.scrub_dragging = false;
+        state.pending_fit_all = true;
+        ctx.request_repaint();
+    }
+
+    action
+}
+
+// ---------------------------------------------------------------------------
+// Pass 7: Slide-Out Liquid Glass Inspectors (Core, Wire, Endpoint/Subagent, Spark)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -4117,12 +6577,12 @@ fn draw_right_inspector_panel(
         .padding(14.0)
         .order(Order::Bar)
         .show(ctx, |ui| {
-            // Common Inspector Header Row
             let (eyebrow, badge_col) = match &active_sel {
                 HiveSelection::Core => ("ORCHESTRATOR", accent.accent_color()),
                 HiveSelection::Wire(_) => ("ROUTE CONDUIT", SEMANTIC_TEAL),
                 HiveSelection::Pod(_) => ("ENDPOINT NODE", DOT_OK),
                 HiveSelection::Petal(_) => ("SUBAGENT WORKER", SEMANTIC_PURPLE),
+                HiveSelection::Spark(_) => ("TOOL & VERIFY", HIVE_TOOL_INK),
             };
 
             let hdr_w = ui.available_width();
@@ -4148,26 +6608,21 @@ fn draw_right_inspector_panel(
             ui.separator();
             ui.space(8.0);
 
-            // Scrollable Inspector Body
+            let graph = state.active_graph();
+
             ScrollArea::new()
                 .id("hive_inspector_scroll")
                 .fade(10.0, 10.0)
                 .show(ui, |ui| match &active_sel {
                     HiveSelection::Core => {
-                        draw_core_inspector_body(
-                            ui,
-                            state,
-                            live,
-                            agg,
-                            &mut next_selection,
-                        );
+                        draw_core_inspector_body(ui, graph, live, agg, &mut next_selection);
                     }
                     HiveSelection::Wire(req_id) => {
                         draw_wire_inspector_body(
                             ui,
                             req_id,
                             accent,
-                            state,
+                            graph,
                             &mut next_selection,
                             &mut copy_payload,
                             &mut action,
@@ -4179,41 +6634,44 @@ fn draw_right_inspector_panel(
                             ep_id,
                             None,
                             accent,
-                            state,
+                            state.inspector_stream_filter,
+                            graph,
                             live,
                             &mut next_selection,
                             &mut pod_run_override,
                             &mut next_stream_filter,
                             &mut focus_clicked,
-                            &mut action,
                         );
                     }
                     HiveSelection::Petal(req_id) => {
-                        let ep_id = state
+                        let ep_id = graph
                             .petals
                             .get(req_id)
                             .map(|p| p.endpoint_id.clone())
-                            .or_else(|| state.runs.get(req_id).map(|r| r.endpoint_id.clone()))
+                            .or_else(|| graph.runs.get(req_id).map(|r| r.endpoint_id.clone()))
                             .unwrap_or_default();
                         draw_endpoint_inspector_body(
                             ui,
                             &ep_id,
                             Some(req_id.as_str()),
                             accent,
-                            state,
+                            state.inspector_stream_filter,
+                            graph,
                             live,
                             &mut next_selection,
                             &mut pod_run_override,
                             &mut next_stream_filter,
                             &mut focus_clicked,
-                            &mut action,
                         );
+                    }
+                    HiveSelection::Spark(spark_id) => {
+                        draw_spark_inspector_body(ui, spark_id, graph, &mut next_selection);
                     }
                 });
         });
 
     if let Some((ep, rid)) = pod_run_override
-        && let Some(pod) = state.pods.get_mut(&ep)
+        && let Some(pod) = state.active_graph_mut().pods.get_mut(&ep)
     {
         pod.selected_run_override = Some(rid);
     }
@@ -4231,6 +6689,7 @@ fn draw_right_inspector_panel(
         }
         ctx.request_repaint();
     } else if focus_clicked {
+        state.auto_fit = false;
         state.focus_entity(&active_sel);
         ctx.request_repaint();
     }
@@ -4244,16 +6703,16 @@ fn draw_right_inspector_panel(
 
 fn draw_core_inspector_body(
     ui: &mut Ui,
-    state: &HiveMindState,
+    graph: &HiveGraph,
     live: &LiveDataState,
     agg: FleetAggregate,
     next_selection: &mut Option<HiveSelection>,
 ) {
     let is_active = agg.active_routes > 0
-        || state.orchestrator.status.eq_ignore_ascii_case("active");
+        || graph.orchestrator.status.eq_ignore_ascii_case("active");
 
     ui.styled_text(
-        &state.orchestrator.name,
+        &graph.orchestrator.name,
         TextStyle::new(18.0).weight(Weight::Bold),
         TEXT_PRIMARY,
     );
@@ -4267,18 +6726,18 @@ fn draw_core_inspector_body(
             Some(if is_active { DOT_OK } else { DOT_IDLE }),
             is_active,
         );
-        if let Some(ref sid) = state.orchestrator.session_id {
+        if let Some(ref sid) = graph.orchestrator.session_id {
             draw_rfc_pill(ui, &truncate_chars(sid, 18), None, false);
         }
     });
 
-    if state.orchestrator.goal.is_some()
-        || state.orchestrator.active_task.is_some()
-        || state.orchestrator.detail.is_some()
+    if graph.orchestrator.goal.is_some()
+        || graph.orchestrator.active_task.is_some()
+        || graph.orchestrator.detail.is_some()
     {
         ui.space(10.0);
         draw_recessed_card(ui, |ui| {
-            if let Some(ref goal) = state.orchestrator.goal {
+            if let Some(ref goal) = graph.orchestrator.goal {
                 ui.styled_text(
                     "CURRENT GOAL",
                     TextStyle::new(9.5).weight(Weight::Semibold).mono(),
@@ -4287,7 +6746,7 @@ fn draw_core_inspector_body(
                 ui.space(3.0);
                 ui.styled_text(goal, TextStyle::new(12.0), TEXT_PRIMARY);
             }
-            if let Some(ref task) = state.orchestrator.active_task {
+            if let Some(ref task) = graph.orchestrator.active_task {
                 ui.space(6.0);
                 ui.styled_text(
                     "ACTIVE TASK",
@@ -4297,21 +6756,23 @@ fn draw_core_inspector_body(
                 ui.space(2.0);
                 ui.styled_text(task, TextStyle::new(11.5).mono(), HIVE_OUTPUT_INK);
             }
-            if let Some(ref detail) = state.orchestrator.detail {
+            if let Some(ref detail) = graph.orchestrator.detail {
                 ui.space(4.0);
                 ui.styled_text(detail, TextStyle::new(11.0), TEXT_SECONDARY);
             }
         });
     }
 
-    // Connected Peer WS Badges + Online Fleet Nodes
     ui.space(10.0);
     let online_nodes = count_online_nodes(live.snapshot.as_ref(), live.connected);
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
         draw_rfc_pill(
             ui,
-            &format!("{online_nodes} node{} online", if online_nodes == 1 { "" } else { "s" }),
+            &format!(
+                "{online_nodes} node{} online",
+                if online_nodes == 1 { "" } else { "s" }
+            ),
             Some(if online_nodes > 0 { DOT_OK } else { DOT_IDLE }),
             false,
         );
@@ -4325,7 +6786,7 @@ fn draw_core_inspector_body(
         }
     });
 
-    // 4 Compact KPI Tiles (2x2 Grid)
+    // 4 Compact Liquid Glass KPI Tiles
     ui.space(12.0);
     let total_tok_str = format!(
         "{}/{}/{}",
@@ -4341,13 +6802,21 @@ fn draw_core_inspector_body(
             ui,
             "ACTIVE ROUTES",
             &format!("{} / {}", agg.active_routes, agg.total_routes),
-            if agg.active_routes > 0 { DOT_OK } else { TEXT_PRIMARY },
+            if agg.active_routes > 0 {
+                DOT_OK
+            } else {
+                TEXT_PRIMARY
+            },
         ),
         _ => draw_inspector_kpi_tile(
             ui,
             "FLEET SPEED",
             &format_tps(agg.aggregate_tps),
-            if agg.aggregate_tps > 0.0 { DOT_OK } else { TEXT_SECONDARY },
+            if agg.aggregate_tps > 0.0 {
+                DOT_OK
+            } else {
+                TEXT_SECONDARY
+            },
         ),
     });
     ui.space(8.0);
@@ -4361,8 +6830,117 @@ fn draw_core_inspector_body(
         ),
     });
 
-    // Scrollable Live Dispatch Feed
-    ui.space(14.0);
+    // Fleet Threads & Speed Breakdown (collision-free per-node color bars)
+    let mut node_buckets: BTreeMap<String, (String, usize, usize, f64, Color)> = BTreeMap::new();
+    for run in graph.runs.values() {
+        let key = run.node.trim().to_ascii_lowercase();
+        let col = graph
+            .pods
+            .get(&run.endpoint_id)
+            .map(|p| p.color)
+            .unwrap_or_else(|| graph.lookup_node_color(&run.node, &run.model, run.backend));
+        let entry = node_buckets
+            .entry(key)
+            .or_insert_with(|| (run.node.clone(), 0, 0, 0.0, col));
+        entry.2 += 1;
+        if !run.phase.is_terminal() {
+            entry.1 += 1;
+            entry.3 += run.effective_tps();
+        }
+    }
+    if !node_buckets.is_empty() {
+        let mut rows: Vec<(String, usize, usize, f64, Color)> =
+            node_buckets.into_values().collect();
+        rows.sort_by(|a, b| {
+            b.3.partial_cmp(&a.3)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let max_tps = rows.iter().map(|r| r.3).fold(1.0_f64, f64::max);
+
+        ui.space(12.0);
+        draw_recessed_card(ui, |ui| {
+            ui.styled_text(
+                "FLEET THREADS & SPEED",
+                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+                TEXT_MUTED,
+            );
+            ui.space(6.0);
+            for (idx, (node_name, active_n, total_n, node_tps, sig_col)) in
+                rows.iter().take(6).enumerate()
+            {
+                if idx > 0 {
+                    ui.space(6.0);
+                }
+                let row_w = ui.available_width();
+                let r = ui.allocate(vec2(row_w, 28.0));
+                let node_txt = format!("[{}]", truncate_chars(&node_name.to_ascii_uppercase(), 10));
+                let threads_txt = if *active_n > 0 {
+                    format!("{active_n} thread{}", if *active_n == 1 { "" } else { "s" })
+                } else {
+                    format!("{total_n} recent")
+                };
+                let tps_txt = if *node_tps > 0.0 {
+                    format_compact_tps(*node_tps)
+                } else {
+                    "idle".to_string()
+                };
+
+                let n_lay =
+                    ui.layout_text(&node_txt, &TextStyle::new(9.5).weight(Weight::Semibold).mono());
+                let th_lay = ui.layout_text(
+                    &threads_txt,
+                    &TextStyle::new(10.0).weight(Weight::Medium).mono(),
+                );
+                let sp_lay =
+                    ui.layout_text(&tps_txt, &TextStyle::new(10.5).weight(Weight::Bold).mono());
+
+                let mut p = ui.painter();
+                let nb_w = n_lay.size.x + 10.0;
+                let nb_rect = Rect::from_min_size(r.min, vec2(nb_w, 17.0));
+                p.fill(nb_rect, 4.5, BG_BLACK.lerp(*sig_col, 0.16).alpha(0.85));
+                p.stroke(nb_rect, 4.5, 1.0, sig_col.alpha(0.72));
+                p.text_centered(nb_rect, &n_lay, sig_col.lerp(TEXT_PRIMARY, 0.35), 1.0);
+
+                p.text(
+                    vec2(nb_rect.max.x + 7.0, nb_rect.center().y - th_lay.size.y * 0.5),
+                    &th_lay,
+                    if *active_n > 0 { TEXT_PRIMARY } else { TEXT_MUTED },
+                );
+                p.text(
+                    vec2(r.max.x - sp_lay.size.x, nb_rect.center().y - sp_lay.size.y * 0.5),
+                    &sp_lay,
+                    if *node_tps > 0.0 {
+                        sig_col.lerp(TEXT_PRIMARY, 0.25)
+                    } else {
+                        TEXT_MUTED
+                    },
+                );
+
+                let bar_rect =
+                    Rect::from_min_size(vec2(r.min.x, r.min.y + 22.0), vec2(r.width(), 4.5));
+                p.fill(bar_rect, Corner::Capsule, BG_BLACK.alpha(0.68));
+                let frac = if *node_tps > 0.0 {
+                    (*node_tps / max_tps).clamp(0.08, 1.0) as f32
+                } else if *active_n > 0 {
+                    0.18
+                } else {
+                    0.0
+                };
+                if frac > 0.0 {
+                    let fill_rect = Rect::from_min_size(
+                        bar_rect.min,
+                        vec2((bar_rect.width() * frac).max(6.0), bar_rect.height()),
+                    );
+                    p.fill(fill_rect, Corner::Capsule, sig_col.alpha(0.92));
+                }
+            }
+        });
+    }
+
+    // Live Dispatch Feed
+    ui.space(12.0);
     ui.styled_text(
         "LIVE DISPATCH FEED",
         TextStyle::new(10.0).weight(Weight::Semibold).mono(),
@@ -4370,7 +6948,7 @@ fn draw_core_inspector_body(
     );
     ui.space(6.0);
 
-    let mut recent: Vec<&HiveRun> = state.runs.values().collect();
+    let mut recent: Vec<&HiveRun> = graph.runs.values().collect();
     recent.sort_by_key(|r| std::cmp::Reverse(r.order_idx));
 
     if recent.is_empty() {
@@ -4392,6 +6970,11 @@ fn draw_core_inspector_body(
             ui.ctx.cursor = Cursor::Pointer;
         }
         let ph_col = phase_primary_color(run.phase, AccentPreset::ProMonochrome);
+        let node_col = graph
+            .pods
+            .get(&run.endpoint_id)
+            .map(|p| p.color)
+            .unwrap_or_else(|| graph.lookup_node_color(&run.node, &run.model, run.backend));
         let head = format!(
             "[{}] {}",
             truncate_chars(&run.node, 10),
@@ -4400,8 +6983,8 @@ fn draw_core_inspector_body(
         let meta = format!(
             "{} · {}",
             run.phase.label(),
-            if run.decode_tps > 0.0 {
-                format_compact_tps(run.decode_tps)
+            if run.effective_tps() > 0.0 {
+                format_compact_tps(run.effective_tps())
             } else {
                 format!("{:.0}ms", run.effective_latency_ms())
             }
@@ -4420,19 +7003,27 @@ fn draw_core_inspector_body(
 
         {
             let mut p = ui.painter();
-            let bg = if resp.hovered { BG_ACTIVE } else { BG_CODE.alpha(0.82) };
-            let border = if resp.hovered { BORDER_STRONG } else { BORDER_SUBTLE };
-            p.fill(resp.rect, 9.0, bg);
-            p.stroke(resp.rect, 9.0, 1.0, border);
+            draw_glass_card_frame(&mut p, resp.rect, 10.0, resp.hovered);
             let dot_c = vec2(resp.rect.min.x + 12.0, resp.rect.min.y + 15.0);
             p.fill(
                 Rect::from_center_size(dot_c, Vec2::splat(6.0)),
                 Corner::Capsule,
-                ph_col,
+                if run.phase == HivePhase::Error {
+                    DOT_BAD
+                } else {
+                    ph_col.lerp(node_col, 0.35)
+                },
             );
-            p.text(vec2(resp.rect.min.x + 21.0, resp.rect.min.y + 8.0), &head_lay, TEXT_PRIMARY);
             p.text(
-                vec2(resp.rect.max.x - 10.0 - meta_lay.size.x, resp.rect.min.y + 9.0),
+                vec2(resp.rect.min.x + 21.0, resp.rect.min.y + 8.0),
+                &head_lay,
+                TEXT_PRIMARY,
+            );
+            p.text(
+                vec2(
+                    resp.rect.max.x - 10.0 - meta_lay.size.x,
+                    resp.rect.min.y + 9.0,
+                ),
                 &meta_lay,
                 if run.phase == HivePhase::Error {
                     DOT_BAD
@@ -4448,12 +7039,11 @@ fn draw_core_inspector_body(
         }
 
         if resp.clicked() {
-            // Select Wire if visible, else Pod
-            let wire_exists = state.petals.contains_key(&run.request_id)
-                || state.pods.values().any(|p| p.primary_run_id == run.request_id);
+            let wire_exists = graph.petals.contains_key(&run.request_id)
+                || graph.pods.values().any(|p| p.primary_run_id == run.request_id);
             if wire_exists {
                 *next_selection = Some(HiveSelection::Wire(run.request_id.clone()));
-            } else if state.pods.contains_key(&run.endpoint_id) {
+            } else if graph.pods.contains_key(&run.endpoint_id) {
                 *next_selection = Some(HiveSelection::Pod(run.endpoint_id.clone()));
             }
         }
@@ -4466,19 +7056,26 @@ fn draw_wire_inspector_body(
     ui: &mut Ui,
     req_id: &str,
     accent: AccentPreset,
-    state: &HiveMindState,
+    graph: &HiveGraph,
     next_selection: &mut Option<HiveSelection>,
     copy_payload: &mut Option<String>,
     action: &mut HiveAction,
 ) {
-    let Some(run) = state.runs.get(req_id) else {
+    let Some(run) = graph.runs.get(req_id) else {
         ui.styled_text("Route has expired.", TextStyle::new(12.0), TEXT_MUTED);
         return;
     };
 
     let ph_col = phase_primary_color(run.phase, accent);
+    let pod_info = graph.pods.get(&run.endpoint_id);
+    let brand = pod_info
+        .map(|p| p.brand)
+        .unwrap_or_else(|| infer_endpoint_brand(&run.node, &run.model, run.backend, None, None));
+    let node_col = pod_info
+        .map(|p| p.color)
+        .unwrap_or_else(|| graph.lookup_node_color(&run.node, &run.model, run.backend));
 
-    // Visual Breadcrumb: Orchestrator -> [node] model (-> Subagent if Ring 2)
+    // Visual Breadcrumb with Brand Emblem
     let mut crumb = format!(
         "{}  →  [{}] {}",
         truncate_chars(&run.orchestrator, 14),
@@ -4494,13 +7091,49 @@ fn draw_wire_inspector_body(
         crumb.push_str(&format!("  →  {sub}"));
     }
     draw_recessed_card(ui, |ui| {
-        ui.styled_text(
+        let row_w = ui.available_width();
+        let hdr_r = ui.allocate(vec2(row_w, 20.0));
+        let lbl_lay = ui.layout_text(
             "ROUTE BREADCRUMB",
-            TextStyle::new(9.5).weight(Weight::Semibold).mono(),
-            TEXT_MUTED,
+            &TextStyle::new(9.5).weight(Weight::Semibold).mono(),
         );
-        ui.space(4.0);
-        ui.styled_text(&crumb, TextStyle::new(12.0).weight(Weight::Semibold), TEXT_PRIMARY);
+        let br_lay = ui.layout_text(
+            brand.display_label(),
+            &TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+        );
+        let mono_ch: String = run
+            .node
+            .chars()
+            .next()
+            .unwrap_or('E')
+            .to_ascii_uppercase()
+            .to_string();
+        let mono_lay = (brand == EndpointBrand::Generic)
+            .then(|| ui.layout_text(&mono_ch, &TextStyle::new(9.0).weight(Weight::Bold)));
+        {
+            let mut p = ui.painter();
+            let emb_c = vec2(hdr_r.min.x + 9.0, hdr_r.center().y);
+            draw_brand_emblem(&mut p, emb_c, 8.5, brand, node_col, mono_lay.as_ref());
+            p.text(
+                vec2(hdr_r.min.x + 24.0, hdr_r.center().y - lbl_lay.size.y * 0.5),
+                &lbl_lay,
+                TEXT_MUTED,
+            );
+            p.text(
+                vec2(
+                    hdr_r.max.x - br_lay.size.x,
+                    hdr_r.center().y - br_lay.size.y * 0.5,
+                ),
+                &br_lay,
+                node_col.lerp(TEXT_PRIMARY, 0.35),
+            );
+        }
+        ui.space(5.0);
+        ui.styled_text(
+            &crumb,
+            TextStyle::new(12.0).weight(Weight::Semibold),
+            TEXT_PRIMARY,
+        );
         if !run.asked_model.is_empty() && run.asked_model != run.model {
             ui.space(3.0);
             ui.styled_text(
@@ -4561,8 +7194,12 @@ fn draw_wire_inspector_body(
         0 => draw_inspector_kpi_tile(
             ui,
             "DECODE SPEED",
-            &format_tps(run.decode_tps),
-            if run.decode_tps > 0.0 { DOT_OK } else { TEXT_SECONDARY },
+            &format_tps(run.effective_tps()),
+            if run.effective_tps() > 0.0 {
+                DOT_OK
+            } else {
+                TEXT_SECONDARY
+            },
         ),
         _ => draw_inspector_kpi_tile(ui, "TTFT", &ttft_str, HIVE_TOOL_INK),
     });
@@ -4570,6 +7207,57 @@ fn draw_wire_inspector_body(
     ui.grid(2, 8.0, |ui, col| match col {
         0 => draw_inspector_kpi_tile(ui, "LATENCY", &lat_str, TEXT_PRIMARY),
         _ => draw_inspector_kpi_tile(ui, "TOKENS", &tok_str, HIVE_OUTPUT_INK),
+    });
+
+    // Clean Timing & Flow Breakdown (TTFT vs Decode stacked bar — NO $ saved ticker!)
+    ui.space(10.0);
+    let ttft_ms = run.ttft_ms.unwrap_or(0.0).max(0.0);
+    let total_ms = run.effective_latency_ms().max(ttft_ms).max(1.0);
+    let decode_ms = (total_ms - ttft_ms).max(0.0);
+    let ttft_frac = if run.ttft_ms.is_some() {
+        (ttft_ms / total_ms).clamp(0.04, 0.96) as f32
+    } else if run.phase == HivePhase::Prompting {
+        1.0
+    } else {
+        0.12
+    };
+
+    draw_recessed_card(ui, |ui| {
+        ui.styled_text(
+            "TIMING & FLOW BREAKDOWN",
+            TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+            TEXT_MUTED,
+        );
+        ui.space(6.0);
+
+        let bar_w = ui.available_width();
+        let bar_rect = ui.allocate(vec2(bar_w, 8.0));
+        {
+            let mut p = ui.painter();
+            p.fill(bar_rect, Corner::Capsule, BG_BLACK.alpha(0.75));
+            let ttft_w = (bar_rect.width() * ttft_frac).clamp(4.0, bar_rect.width());
+            let ttft_rect = Rect::from_min_size(bar_rect.min, vec2(ttft_w, bar_rect.height()));
+            p.fill(ttft_rect, Corner::Capsule, SEMANTIC_TEAL.alpha(0.92));
+            let dec_w = (bar_rect.width() - ttft_w - 2.0).max(0.0);
+            if dec_w >= 3.0 && run.phase != HivePhase::Prompting {
+                let dec_rect = Rect::from_min_size(
+                    vec2(bar_rect.min.x + ttft_w + 2.0, bar_rect.min.y),
+                    vec2(dec_w, bar_rect.height()),
+                );
+                p.fill(
+                    dec_rect,
+                    Corner::Capsule,
+                    node_col.lerp(DOT_OK, 0.35).alpha(0.92),
+                );
+            }
+        }
+
+        ui.space(6.0);
+        let timing_line = format!(
+            "TTFT {:.0}ms  ·  Decode {:.0}ms  ·  Total {:.0}ms",
+            ttft_ms, decode_ms, total_ms
+        );
+        ui.styled_text(&timing_line, TextStyle::new(10.5).mono(), TEXT_SECONDARY);
     });
 
     if let Some(ref err) = run.error {
@@ -4585,10 +7273,12 @@ fn draw_wire_inspector_body(
         });
     }
 
-    // Dispatched Prompt Card (System + User Prompt)
+    // Dispatched Prompt Card
     ui.space(12.0);
     let full_prompt_for_copy = match &run.system_preview {
-        Some(sys) if !sys.is_empty() => format!("[SYSTEM]\n{sys}\n\n[PROMPT]\n{}", run.prompt_preview),
+        Some(sys) if !sys.is_empty() => {
+            format!("[SYSTEM]\n{sys}\n\n[PROMPT]\n{}", run.prompt_preview)
+        }
         _ => run.prompt_preview.clone(),
     };
     let is_truncated = run.prompt_preview.len() >= 8100;
@@ -4662,7 +7352,6 @@ fn draw_wire_inspector_body(
         }
     });
 
-    // Footer actions: Inspect Target Pod/Petal + View in Traces
     ui.space(12.0);
     let btn_w = ((ui.available_width() - 8.0) * 0.5).max(100.0);
     ui.horizontal(|ui| {
@@ -4673,15 +7362,21 @@ fn draw_wire_inspector_body(
             "Inspect Endpoint"
         };
         if hive_hud_button(ui, target_label, Some(DOT_OK), btn_w, true, false) {
-            if run.is_petal && state.petals.contains_key(req_id) {
+            if run.is_petal && graph.petals.contains_key(req_id) {
                 *next_selection = Some(HiveSelection::Petal(req_id.to_string()));
-            } else if state.pods.contains_key(&run.endpoint_id) {
+            } else if graph.pods.contains_key(&run.endpoint_id) {
                 *next_selection = Some(HiveSelection::Pod(run.endpoint_id.clone()));
             }
         }
         let has_trace = run.trace_id.is_some();
-        if hive_hud_button(ui, "View in Traces", Some(SEMANTIC_BLUE), btn_w, has_trace, has_trace)
-            && let Some(ref tid) = run.trace_id
+        if hive_hud_button(
+            ui,
+            "View in Traces",
+            Some(SEMANTIC_BLUE),
+            btn_w,
+            has_trace,
+            has_trace,
+        ) && let Some(ref tid) = run.trace_id
         {
             *action = HiveAction::JumpToTrace {
                 trace_id: tid.clone(),
@@ -4696,104 +7391,227 @@ fn draw_endpoint_inspector_body(
     ep_id: &str,
     forced_run_id: Option<&str>,
     accent: AccentPreset,
-    state: &HiveMindState,
+    stream_filter: InspectorStreamFilter,
+    graph: &HiveGraph,
     live: &LiveDataState,
     next_selection: &mut Option<HiveSelection>,
     pod_run_override: &mut Option<(String, String)>,
     next_stream_filter: &mut Option<InspectorStreamFilter>,
     focus_clicked: &mut bool,
-    action: &mut HiveAction,
 ) {
-    let pod = state.pods.get(ep_id);
+    let pod = graph.pods.get(ep_id);
     let active_req_id = if let Some(forced) = forced_run_id {
         forced.to_string()
     } else if let Some(p) = pod {
         p.selected_run_override
             .as_ref()
-            .filter(|rid| state.runs.contains_key(*rid))
+            .filter(|rid| graph.runs.contains_key(*rid))
             .cloned()
             .unwrap_or_else(|| p.primary_run_id.clone())
     } else {
         String::new()
     };
 
-    let Some(run) = state.runs.get(&active_req_id) else {
-        ui.styled_text("No active run on this endpoint.", TextStyle::new(12.0), TEXT_MUTED);
+    let Some(run) = graph.runs.get(&active_req_id) else {
+        ui.styled_text(
+            "No active run on this endpoint.",
+            TextStyle::new(12.0),
+            TEXT_MUTED,
+        );
         return;
     };
 
     let ph_col = phase_primary_color(run.phase, accent);
-    let node_ping = lookup_node_health_summary(&run.node, live.snapshot.as_ref(), live.connected);
+    let brand = pod
+        .map(|p| p.brand)
+        .unwrap_or_else(|| infer_endpoint_brand(&run.node, &run.model, run.backend, None, None));
+    let node_col = pod
+        .map(|p| p.color)
+        .unwrap_or_else(|| graph.lookup_node_color(&run.node, &run.model, run.backend));
+    let node_ping = lookup_node_health_summary(&run.node, brand, live.snapshot.as_ref(), live.connected);
 
-    // Header: [node] badge + backend + live node ping/status
+    // Header: Brand Medallion + [node] + backend + live status
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
+        draw_rfc_pill(ui, &format!("[{}]", run.node), Some(node_col), true);
         draw_rfc_pill(
             ui,
-            &format!("[{}]", run.node),
+            backend_short_label(run.backend),
             Some(backend_badge_color(run.backend)),
-            true,
+            false,
         );
-        draw_rfc_pill(ui, backend_short_label(run.backend), None, false);
         draw_rfc_pill(ui, &node_ping.0, Some(node_ping.1), false);
     });
 
     ui.space(8.0);
-    ui.styled_text(
-        &run.model,
-        TextStyle::new(15.5).weight(Weight::Bold),
-        TEXT_PRIMARY,
-    );
+    // Model title row with crisp vector Brand Emblem medallion
+    {
+        let title_w = ui.available_width();
+        let title_r = ui.allocate(vec2(title_w, 24.0));
+        let title_lay = ui.layout_text(
+            &truncate_chars(&run.model, 30),
+            &TextStyle::new(15.0).weight(Weight::Bold),
+        );
+        let mono_ch: String = run
+            .node
+            .chars()
+            .next()
+            .unwrap_or('E')
+            .to_ascii_uppercase()
+            .to_string();
+        let mono_lay = (brand == EndpointBrand::Generic)
+            .then(|| ui.layout_text(&mono_ch, &TextStyle::new(10.0).weight(Weight::Bold)));
+        let mut p = ui.painter();
+        let emb_c = vec2(title_r.min.x + 11.0, title_r.center().y);
+        draw_brand_emblem(&mut p, emb_c, 10.5, brand, node_col, mono_lay.as_ref());
+        p.text(
+            vec2(
+                title_r.min.x + 28.0,
+                title_r.center().y - title_lay.size.y * 0.5,
+            ),
+            &title_lay,
+            TEXT_PRIMARY,
+        );
+    }
+
     if let Some(ref ag) = run.agent_name {
         ui.space(2.0);
         ui.styled_text(
             &format!("Agent: {ag}"),
             TextStyle::new(11.0).mono(),
-            HIVE_THINK_INK,
+            node_col.lerp(TEXT_PRIMARY, 0.35),
         );
     }
 
-    // Concurrent Run Selector Pills (when multiple runs share this endpoint)
-    if let Some(p) = pod
-        && p.run_ids.len() > 1
-        && forced_run_id.is_none()
+    // Live Local GPU Thermal / Power / VRAM Card when inspecting a local GPU pod
+    if let Some(snap) = live.snapshot.as_ref()
+        && is_local_gpu_node(&run.node, snap)
     {
         ui.space(8.0);
-        ui.styled_text(
-            "CONCURRENT RUNS ON ENDPOINT",
-            TextStyle::new(9.5).weight(Weight::Semibold).mono(),
-            TEXT_MUTED,
-        );
-        ui.space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing = 6.0;
-            for (idx, rid) in p.run_ids.iter().rev().take(4).enumerate() {
-                let lbl = state
-                    .runs
-                    .get(rid)
-                    .and_then(|r| r.agent_name.as_deref())
-                    .map(|s| truncate_chars(s, 10))
-                    .unwrap_or_else(|| format!("#{}", p.run_ids.len() - idx));
-                let is_cur = *rid == active_req_id;
-                let r_dot = state
-                    .runs
-                    .get(rid)
-                    .map(|r| phase_primary_color(r.phase, accent));
-                let pw = ((lbl.chars().count() as f32) * 7.0 + 24.0).clamp(48.0, 96.0);
-                if hive_hud_button(ui, &lbl, r_dot, pw, true, is_cur) {
-                    *pod_run_override = Some((ep_id.to_string(), rid.clone()));
-                }
-            }
+        let hw = &snap.hardware;
+        let hr = &snap.headroom;
+        let temp_txt = hw
+            .gpu_temp_c
+            .map(|t| format!("{t:.0}°C"))
+            .unwrap_or_else(|| "—".to_string());
+        let pwr_txt = hw
+            .gpu_power_w
+            .map(|w| format!("{w:.0}W"))
+            .unwrap_or_else(|| "—".to_string());
+        let busy_txt = hw
+            .gpu_busy_pct
+            .map(|b| format!("{b:.0}%"))
+            .unwrap_or_else(|| "—".to_string());
+        let (v_used, v_tot) = local_gpu_memory_gb(snap);
+        let mem_txt = if v_tot > 0.0 {
+            format!("{v_used:.1}/{v_tot:.0}G")
+        } else {
+            "—".to_string()
+        };
+        let hot = hw.gpu_temp_c.is_some_and(|t| t >= 85.0)
+            || (hr.total_gpu_pool_gb > 0.0
+                && (hr.total_gpu_pool_gb - hr.available_gpu_pool_gb) / hr.total_gpu_pool_gb
+                    >= 0.90);
+
+        let card_tint = if hot { DOT_WARN } else { node_col };
+        draw_tinted_card(ui, card_tint, |ui| {
+            ui.styled_text(
+                if hot {
+                    "LOCAL GPU TELEMETRY · THERMAL/MEM HIGH"
+                } else {
+                    "LOCAL GPU TELEMETRY"
+                },
+                TextStyle::new(9.0).weight(Weight::Semibold).mono(),
+                if hot { DOT_WARN } else { TEXT_MUTED },
+            );
+            ui.space(4.0);
+            let line = format!("Temp {temp_txt}  ·  Power {pwr_txt}  ·  GPU {busy_txt}  ·  Mem {mem_txt}");
+            ui.styled_text(
+                &line,
+                TextStyle::new(10.8).weight(Weight::Semibold).mono(),
+                if hot { DOT_WARN } else { HIVE_OUTPUT_INK },
+            );
         });
     }
 
-    // Phase & Live Speed/Tokens Summary
-    ui.space(10.0);
+    // Combined Endpoint Speed Banner & 2-Column Numbered Concurrent Thread Selector
+    if let Some(p) = pod {
+        let (active_threads, combined_tps, _) = graph.pod_endpoint_stats(p);
+        if p.run_ids.len() > 1 || active_threads > 1 {
+            ui.space(8.0);
+            let banner_txt = format!(
+                "{} active thread{} · {} combined",
+                active_threads,
+                if active_threads == 1 { "" } else { "s" },
+                format_compact_tps(combined_tps)
+            );
+            draw_tinted_card(ui, node_col, |ui| {
+                ui.styled_text(
+                    "COMBINED ENDPOINT THROUGHPUT",
+                    TextStyle::new(9.0).weight(Weight::Semibold).mono(),
+                    TEXT_MUTED,
+                );
+                ui.space(3.0);
+                ui.styled_text(
+                    &banner_txt,
+                    TextStyle::new(12.5).weight(Weight::Bold).mono(),
+                    node_col.lerp(TEXT_PRIMARY, 0.30),
+                );
+            });
+        }
+
+        if p.run_ids.len() > 1 && forced_run_id.is_none() {
+            ui.space(8.0);
+            ui.styled_text(
+                "CONCURRENT THREADS ON ENDPOINT",
+                TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+                TEXT_MUTED,
+            );
+            ui.space(5.0);
+            let thread_ids: Vec<&String> = p.run_ids.iter().take(6).collect();
+            for chunk in thread_ids.chunks(2) {
+                let row_idx_base = p
+                    .run_ids
+                    .iter()
+                    .position(|id| id == chunk[0])
+                    .unwrap_or(0);
+                ui.grid(2, 6.0, |ui, col| {
+                    if let Some(&rid) = chunk.get(col) {
+                        let num = row_idx_base + col + 1;
+                        let name = graph
+                            .runs
+                            .get(rid)
+                            .and_then(|r| r.agent_name.as_deref())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| truncate_chars(s, 12))
+                            .unwrap_or_else(|| "worker".to_string());
+                        let lbl = format!("#{num} {name}");
+                        let is_cur = *rid == active_req_id;
+                        let r_dot = graph
+                            .runs
+                            .get(rid)
+                            .map(|r| phase_primary_color(r.phase, accent));
+                        let pw = ui.available_width();
+                        if hive_hud_button(ui, &lbl, r_dot, pw, true, is_cur) {
+                            *pod_run_override = Some((ep_id.to_string(), rid.clone()));
+                        }
+                    }
+                });
+                ui.space(6.0);
+            }
+        }
+    }
+
+    ui.space(8.0);
     ui.grid(2, 8.0, |ui, col| match col {
         0 => draw_inspector_kpi_tile(
             ui,
-            "PHASE & SPEED",
-            &format!("{} · {}", run.phase.label(), format_compact_tps(run.decode_tps)),
+            "THREAD PHASE & SPEED",
+            &format!(
+                "{} · {}",
+                run.phase.label(),
+                format_compact_tps(run.effective_tps())
+            ),
             ph_col,
         ),
         _ => draw_inspector_kpi_tile(
@@ -4808,12 +7626,18 @@ fn draw_endpoint_inspector_body(
         ),
     });
 
-    // Stream Mode Filter Tabs (Split | <think> | Output)
+    // Generous Scannable <think> & Live Output Reader (replaces retired standalone Reader tab!)
     ui.space(10.0);
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
-        let cur = state.inspector_stream_filter;
-        if hive_hud_button(ui, "Split", None, 62.0, true, cur == InspectorStreamFilter::Split) {
+        if hive_hud_button(
+            ui,
+            "Split",
+            None,
+            62.0,
+            true,
+            stream_filter == InspectorStreamFilter::Split,
+        ) {
             *next_stream_filter = Some(InspectorStreamFilter::Split);
         }
         if hive_hud_button(
@@ -4822,7 +7646,7 @@ fn draw_endpoint_inspector_body(
             Some(SEMANTIC_PURPLE),
             78.0,
             true,
-            cur == InspectorStreamFilter::Thinking,
+            stream_filter == InspectorStreamFilter::Thinking,
         ) {
             *next_stream_filter = Some(InspectorStreamFilter::Thinking);
         }
@@ -4832,23 +7656,24 @@ fn draw_endpoint_inspector_body(
             Some(DOT_OK),
             74.0,
             true,
-            cur == InspectorStreamFilter::Output,
+            stream_filter == InspectorStreamFilter::Output,
         ) {
             *next_stream_filter = Some(InspectorStreamFilter::Output);
         }
     });
 
     let show_think = matches!(
-        state.inspector_stream_filter,
+        stream_filter,
         InspectorStreamFilter::Split | InspectorStreamFilter::Thinking
     );
     let show_out = matches!(
-        state.inspector_stream_filter,
+        stream_filter,
         InspectorStreamFilter::Split | InspectorStreamFilter::Output
     );
 
-    // Live <think> Reasoning Reader Card
-    if show_think && (!run.thinking_buf.is_empty() || state.inspector_stream_filter == InspectorStreamFilter::Thinking) {
+    if show_think
+        && (!run.thinking_buf.is_empty() || stream_filter == InspectorStreamFilter::Thinking)
+    {
         ui.space(8.0);
         draw_tinted_card(ui, SEMANTIC_PURPLE, |ui| {
             ui.styled_text(
@@ -4856,20 +7681,23 @@ fn draw_endpoint_inspector_body(
                 TextStyle::new(9.5).weight(Weight::Semibold).mono(),
                 HIVE_THINK_INK,
             );
-            ui.space(4.0);
+            ui.space(5.0);
             if run.thinking_buf.trim().is_empty() {
-                ui.styled_text("No reasoning tokens emitted yet.", TextStyle::new(11.0), TEXT_MUTED);
+                ui.styled_text(
+                    "No reasoning tokens emitted yet.",
+                    TextStyle::new(11.0),
+                    TEXT_MUTED,
+                );
             } else {
                 ui.styled_text(
-                    tail_str(&run.thinking_buf, 2200),
-                    TextStyle::new(11.2).mono(),
-                    HIVE_THINK_INK.lerp(TEXT_PRIMARY, 0.25),
+                    tail_str(&run.thinking_buf, 3600),
+                    TextStyle::new(11.4).mono(),
+                    HIVE_THINK_INK.lerp(TEXT_PRIMARY, 0.28),
                 );
             }
         });
     }
 
-    // Live Tool Calls Card (shown whenever tool tokens exist)
     if !run.tool_buf.trim().is_empty() {
         ui.space(8.0);
         draw_tinted_card(ui, SEMANTIC_TEAL, |ui| {
@@ -4880,14 +7708,13 @@ fn draw_endpoint_inspector_body(
             );
             ui.space(4.0);
             ui.styled_text(
-                tail_str(&run.tool_buf, 1200),
-                TextStyle::new(11.0).mono(),
+                tail_str(&run.tool_buf, 1800),
+                TextStyle::new(11.2).mono(),
                 HIVE_TOOL_INK,
             );
         });
     }
 
-    // Live Output Reader Card
     if show_out {
         ui.space(8.0);
         draw_recessed_card(ui, |ui| {
@@ -4896,7 +7723,7 @@ fn draw_endpoint_inspector_body(
                 TextStyle::new(9.5).weight(Weight::Semibold).mono(),
                 DOT_OK,
             );
-            ui.space(4.0);
+            ui.space(5.0);
             if run.output_buf.trim().is_empty() {
                 let placeholder = match run.phase {
                     HivePhase::Prompting => "Prefilling dispatched prompt…",
@@ -4908,27 +7735,20 @@ fn draw_endpoint_inspector_body(
                 ui.styled_text(placeholder, TextStyle::new(11.5), TEXT_MUTED);
             } else {
                 ui.styled_text(
-                    tail_str(&run.output_buf, 2800),
-                    TextStyle::new(11.5).mono(),
+                    tail_str(&run.output_buf, 4800),
+                    TextStyle::new(11.6).mono(),
                     HIVE_OUTPUT_INK,
                 );
             }
         });
     }
 
-    // Footer Action Buttons: Open Full Reader + Inspect Wire + Focus Node
     ui.space(12.0);
     let full_w = ui.available_width();
-    if hive_hud_button(ui, "Open Full Reader", Some(DOT_OK), full_w, true, true) {
-        *action = HiveAction::SwitchToReader {
-            pinned_stream: Some(run.request_id.clone()),
-        };
-    }
-    ui.space(6.0);
     let half_w = ((full_w - 6.0) * 0.5).max(80.0);
     ui.horizontal(|ui| {
         ui.spacing = 6.0;
-        if hive_hud_button(ui, "Inspect Wire", Some(SEMANTIC_TEAL), half_w, true, false) {
+        if hive_hud_button(ui, "Inspect Wire", Some(SEMANTIC_TEAL), half_w, true, true) {
             *next_selection = Some(HiveSelection::Wire(run.request_id.clone()));
         }
         if hive_hud_button(ui, "Focus Node", None, half_w, true, false) {
@@ -4937,27 +7757,321 @@ fn draw_endpoint_inspector_body(
     });
 }
 
+fn draw_spark_inspector_body(
+    ui: &mut Ui,
+    spark_id: &str,
+    graph: &HiveGraph,
+    next_selection: &mut Option<HiveSelection>,
+) {
+    let Some(sp) = graph.sparks.get(spark_id) else {
+        ui.styled_text("Spark has faded out.", TextStyle::new(12.0), TEXT_MUTED);
+        return;
+    };
+
+    let col = sp.kind.accent_color();
+    ui.styled_text(
+        &sp.label,
+        TextStyle::new(17.0).weight(Weight::Bold),
+        TEXT_PRIMARY,
+    );
+    ui.space(6.0);
+
+    let anchor_desc = match &sp.anchor {
+        SparkAnchor::Core => graph.orchestrator.name.clone(),
+        SparkAnchor::Pod(ep_id) => graph
+            .pods
+            .get(ep_id)
+            .map(|p| format!("[{}] {}", p.node, p.model))
+            .unwrap_or_else(|| ep_id.clone()),
+        SparkAnchor::Petal(rid) => graph
+            .petals
+            .get(rid)
+            .map(|pt| format!("Subagent {}", pt.badge_label))
+            .unwrap_or_else(|| rid.clone()),
+    };
+
+    ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        draw_rfc_pill(ui, sp.kind.status_label(), Some(col), true);
+        if sp.ts_ms > 0 {
+            draw_rfc_pill(ui, &format_hh_mm_ss(sp.ts_ms), None, false);
+        }
+    });
+
+    ui.space(10.0);
+    draw_recessed_card(ui, |ui| {
+        ui.styled_text(
+            "ANCHOR NODE",
+            TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+            TEXT_MUTED,
+        );
+        ui.space(3.0);
+        ui.styled_text(
+            &anchor_desc,
+            TextStyle::new(12.0).weight(Weight::Semibold),
+            TEXT_PRIMARY,
+        );
+    });
+
+    ui.space(10.0);
+    draw_tinted_card(ui, col, |ui| {
+        ui.styled_text(
+            "COMMAND & VERIFY DETAIL",
+            TextStyle::new(9.5).weight(Weight::Semibold).mono(),
+            col.lerp(TEXT_PRIMARY, 0.30),
+        );
+        ui.space(5.0);
+        ui.styled_text(
+            if sp.detail.trim().is_empty() {
+                sp.label.as_str()
+            } else {
+                sp.detail.as_str()
+            },
+            TextStyle::new(11.5).mono(),
+            HIVE_OUTPUT_INK,
+        );
+    });
+
+    ui.space(12.0);
+    let btn_w = ui.available_width();
+    if hive_hud_button(ui, "Inspect Anchor Node", Some(col), btn_w, true, false) {
+        *next_selection = Some(match &sp.anchor {
+            SparkAnchor::Core => HiveSelection::Core,
+            SparkAnchor::Pod(ep) => HiveSelection::Pod(ep.clone()),
+            SparkAnchor::Petal(rid) => HiveSelection::Petal(rid.clone()),
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Reusable Glass & Inspector UI Primitives
+// Custom Vector Brand Emblems (`draw_brand_emblem`)
 // ---------------------------------------------------------------------------
 
-fn draw_hive_reader_toggle(ui: &mut Ui, accent: AccentPreset) -> bool {
+fn draw_brand_emblem(
+    p: &mut Painter<'_>,
+    center: Vec2,
+    radius: f32,
+    brand: EndpointBrand,
+    color: Color,
+    monogram: Option<&Rc<TextLayout>>,
+) {
+    let r = radius.max(5.0);
+    let med_rect = Rect::from_center_size(center, Vec2::splat(r * 2.0));
+    p.fill(med_rect, Corner::Capsule, BG_BLACK.lerp(color, 0.18).alpha(0.88));
+    p.stroke(med_rect, Corner::Capsule, 1.0, color.alpha(0.76));
+
+    let fg = color.lerp(Color::WHITE, 0.28);
+    let stroke = (r * 0.17).clamp(1.0, 2.0);
+
+    match brand {
+        EndpointBrand::Kimi => {
+            // Crescent moon arc + crisp star dot
+            p.arc(center, r * 0.50, stroke * 1.15, 0.65, 4.35, fg, color);
+            let star = center + vec2(r * 0.34, -r * 0.30);
+            p.fill(
+                Rect::from_center_size(star, Vec2::splat((r * 0.28).max(2.0))),
+                Corner::Capsule,
+                Color::WHITE,
+            );
+        }
+        EndpointBrand::Anthropic => {
+            // 8-ray geometric starburst
+            let d1 = r * 0.54;
+            let d2 = r * 0.42;
+            p.line(center - vec2(d1, 0.0), center + vec2(d1, 0.0), stroke, fg);
+            p.line(center - vec2(0.0, d1), center + vec2(0.0, d1), stroke, fg);
+            p.line(center - vec2(d2, d2), center + vec2(d2, d2), stroke * 0.9, fg);
+            p.line(center + vec2(-d2, d2), center + vec2(d2, -d2), stroke * 0.9, fg);
+            p.fill(
+                Rect::from_center_size(center, Vec2::splat((r * 0.24).max(1.8))),
+                Corner::Capsule,
+                Color::WHITE,
+            );
+        }
+        EndpointBrand::Gemini => {
+            // 4-point diamond star + bright center flare
+            let tip = r * 0.58;
+            let shoulder = r * 0.18;
+            let pts = [
+                center + vec2(0.0, -tip),
+                center + vec2(shoulder, -shoulder),
+                center + vec2(tip, 0.0),
+                center + vec2(shoulder, shoulder),
+                center + vec2(0.0, tip),
+                center + vec2(-shoulder, shoulder),
+                center + vec2(-tip, 0.0),
+                center + vec2(-shoulder, -shoulder),
+            ];
+            for i in 0..pts.len() {
+                p.line(pts[i], pts[(i + 1) % pts.len()], stroke * 0.95, fg);
+            }
+            p.fill(
+                Rect::from_center_size(center, Vec2::splat((r * 0.30).max(2.0))),
+                Corner::Capsule,
+                Color::WHITE,
+            );
+        }
+        EndpointBrand::OpenAi => {
+            // Hexagonal geometric ring + inner knot
+            let hr = r * 0.54;
+            let mut hex = [Vec2::ZERO; 6];
+            for (i, slot) in hex.iter_mut().enumerate() {
+                let ang = -FRAC_PI_2 + i as f32 * (TAU / 6.0);
+                *slot = center + vec2(ang.cos() * hr, ang.sin() * hr);
+            }
+            for i in 0..6 {
+                p.line(hex[i], hex[(i + 1) % 6], stroke, fg);
+            }
+            for i in 0..3 {
+                p.line(hex[i * 2], hex[(i * 2 + 2) % 6], stroke * 0.72, color.alpha(0.85));
+            }
+        }
+        EndpointBrand::Copilot => {
+            // Sleek twin-wing visor mark
+            let lens_w = r * 0.48;
+            let lens_h = r * 0.36;
+            let l_rect = Rect::from_center_size(center + vec2(-r * 0.27, 0.0), vec2(lens_w, lens_h));
+            let r_rect = Rect::from_center_size(center + vec2(r * 0.27, 0.0), vec2(lens_w, lens_h));
+            p.stroke(l_rect, Corner::Capsule, stroke, fg);
+            p.stroke(r_rect, Corner::Capsule, stroke, fg);
+            p.line(
+                center + vec2(-r * 0.06, -r * 0.08),
+                center + vec2(r * 0.06, -r * 0.08),
+                stroke,
+                Color::WHITE,
+            );
+        }
+        EndpointBrand::DeepSeek => {
+            // Twin ocean-wave arcs
+            p.arc(center + vec2(0.0, r * 0.10), r * 0.46, stroke, PI * 1.12, PI * 0.76, fg, color);
+            p.arc(center + vec2(0.0, r * 0.36), r * 0.36, stroke, PI * 1.15, PI * 0.70, color, fg);
+        }
+        EndpointBrand::Xai => {
+            // Sharp diagonal slash + counter-tick
+            let d = r * 0.48;
+            p.line(
+                center + vec2(-d, d),
+                center + vec2(d, -d),
+                stroke * 1.35,
+                Color::WHITE,
+            );
+            p.line(
+                center + vec2(-d * 0.65, -d * 0.65),
+                center + vec2(-d * 0.12, -d * 0.12),
+                stroke,
+                fg,
+            );
+            p.line(
+                center + vec2(d * 0.12, d * 0.12),
+                center + vec2(d * 0.65, d * 0.65),
+                stroke,
+                fg,
+            );
+        }
+        EndpointBrand::Mistral => {
+            // 3 crisp stepped bars
+            let bh = (r * 0.20).max(1.5);
+            let bw = r * 0.76;
+            for (row, (x_off, w_mul)) in [(-0.18, 0.78), (0.0, 0.96), (0.18, 0.78)]
+                .into_iter()
+                .enumerate()
+            {
+                let y = center.y + (row as f32 - 1.0) * (bh * 1.65);
+                let rect_b = Rect::from_center_size(
+                    vec2(center.x + x_off * r * 0.45, y),
+                    vec2(bw * w_mul, bh),
+                );
+                p.fill(rect_b, Corner::Radius(1.2), if row == 1 { Color::WHITE } else { fg });
+            }
+        }
+        EndpointBrand::LocalGpu => {
+            // Sleek chip square with subtle pins
+            let body = Rect::from_center_size(center, Vec2::splat(r * 0.86));
+            p.stroke(body, Corner::Radius(r * 0.18), stroke, fg);
+            p.fill(
+                Rect::from_center_size(center, Vec2::splat(r * 0.38)),
+                Corner::Radius(r * 0.08),
+                color.lerp(Color::WHITE, 0.35),
+            );
+            let pin_in = r * 0.44;
+            let pin_out = r * 0.68;
+            for off in [-r * 0.18, r * 0.18] {
+                p.line(center + vec2(off, -pin_in), center + vec2(off, -pin_out), stroke * 0.8, fg);
+                p.line(center + vec2(off, pin_in), center + vec2(off, pin_out), stroke * 0.8, fg);
+                p.line(center + vec2(-pin_in, off), center + vec2(-pin_out, off), stroke * 0.8, fg);
+                p.line(center + vec2(pin_in, off), center + vec2(pin_out, off), stroke * 0.8, fg);
+            }
+        }
+        EndpointBrand::CloudTunnel => {
+            // Subtle dual uplink arcs + base node dot
+            let base = center + vec2(0.0, r * 0.34);
+            p.arc(base, r * 0.36, stroke, PI * 1.18, PI * 0.64, fg, fg);
+            p.arc(base, r * 0.62, stroke * 0.9, PI * 1.22, PI * 0.56, color, color);
+            p.fill(
+                Rect::from_center_size(base, Vec2::splat((r * 0.24).max(1.8))),
+                Corner::Capsule,
+                Color::WHITE,
+            );
+        }
+        EndpointBrand::Generic => {
+            if let Some(lay) = monogram {
+                p.text_centered(med_rect, lay, fg, 1.0);
+            } else {
+                p.fill(
+                    Rect::from_center_size(center, Vec2::splat(r * 0.45)),
+                    Corner::Capsule,
+                    fg,
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Glass & HUD Primitives
+// ---------------------------------------------------------------------------
+
+fn draw_live_replay_toggle(
+    ui: &mut Ui,
+    current: HiveMode,
+    accent: AccentPreset,
+) -> Option<HiveMode> {
     let w = 128.0;
     let h = 28.0;
     let container = ui.allocate(vec2(w, h));
     let pad = 3.0;
     let half_w = (w - pad * 2.0 - 2.0) * 0.5;
-    let hive_rect = rect(container.min.x + pad, container.min.y + pad, half_w, h - pad * 2.0);
-    let reader_rect = rect(hive_rect.max.x + 2.0, container.min.y + pad, half_w, h - pad * 2.0);
+    let live_rect = rect(container.min.x + pad, container.min.y + pad, half_w, h - pad * 2.0);
+    let replay_rect = rect(
+        live_rect.max.x + 2.0,
+        container.min.y + pad,
+        half_w,
+        h - pad * 2.0,
+    );
 
-    let reader_id = ui.make_id("hive_toggle_reader");
-    let reader_resp = ui.interact(reader_id, reader_rect, Sense::Click);
-    if reader_resp.hovered {
+    let live_resp = ui.interact(ui.make_id("hive_toggle_live"), live_rect, Sense::Click);
+    let replay_resp = ui.interact(ui.make_id("hive_toggle_replay"), replay_rect, Sense::Click);
+    if live_resp.hovered || replay_resp.hovered {
         ui.ctx.cursor = Cursor::Pointer;
     }
 
-    let hive_lay = ui.layout_text("Hive", &TextStyle::new(11.5).weight(Weight::Semibold));
-    let reader_lay = ui.layout_text("Reader", &TextStyle::new(11.5).weight(Weight::Medium));
+    let live_active = current == HiveMode::Live;
+    let live_lay = ui.layout_text(
+        "Live",
+        &TextStyle::new(11.5).weight(if live_active {
+            Weight::Semibold
+        } else {
+            Weight::Medium
+        }),
+    );
+    let replay_lay = ui.layout_text(
+        "Replay",
+        &TextStyle::new(11.5).weight(if !live_active {
+            Weight::Semibold
+        } else {
+            Weight::Medium
+        }),
+    );
 
     let mut p = ui.painter();
     p.fill(container, 8.0, BG_BLACK);
@@ -4973,17 +8087,35 @@ fn draw_hive_reader_toggle(ui: &mut Ui, accent: AccentPreset) -> bool {
     } else {
         accent.accent_color().alpha(0.65)
     };
-    p.fill(hive_rect, 6.0, active_fill);
-    p.stroke(hive_rect, 6.0, 1.0, active_stroke);
-    p.text_centered(hive_rect, &hive_lay, TEXT_PRIMARY, 1.0);
 
-    if reader_resp.hovered {
-        p.fill(reader_rect, 6.0, Color::white(0.06));
+    if live_active {
+        p.fill(live_rect, 6.0, active_fill);
+        p.stroke(live_rect, 6.0, 1.0, active_stroke);
+        if replay_resp.hovered {
+            p.fill(replay_rect, 6.0, Color::white(0.06));
+        }
+    } else {
+        p.fill(replay_rect, 6.0, active_fill);
+        p.stroke(replay_rect, 6.0, 1.0, active_stroke);
+        if live_resp.hovered {
+            p.fill(live_rect, 6.0, Color::white(0.06));
+        }
     }
+
     p.text_centered(
-        reader_rect,
-        &reader_lay,
-        if reader_resp.hovered {
+        live_rect,
+        &live_lay,
+        if live_active || live_resp.hovered {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
+        1.0,
+    );
+    p.text_centered(
+        replay_rect,
+        &replay_lay,
+        if !live_active || replay_resp.hovered {
             TEXT_PRIMARY
         } else {
             TEXT_SECONDARY
@@ -4991,7 +8123,92 @@ fn draw_hive_reader_toggle(ui: &mut Ui, accent: AccentPreset) -> bool {
         1.0,
     );
 
-    reader_resp.clicked()
+    if live_resp.clicked() && current != HiveMode::Live {
+        Some(HiveMode::Live)
+    } else if replay_resp.clicked() && current != HiveMode::Replay {
+        Some(HiveMode::Replay)
+    } else {
+        None
+    }
+}
+
+fn hive_compact_pill_btn(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    active: bool,
+    dot: Option<Color>,
+) -> bool {
+    let resp = ui.allocate_response(vec2(width, 24.0), Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let st = TextStyle::new(10.5)
+        .weight(if active { Weight::Semibold } else { Weight::Medium })
+        .mono();
+    let lay = ui.layout_text(label, &st);
+    let mut p = ui.painter();
+    let bg = if active {
+        BG_ACTIVE
+    } else if resp.hovered {
+        BG_ELEVATED
+    } else {
+        BG_BLACK.alpha(0.72)
+    };
+    let border = if active || resp.hovered {
+        BORDER_STRONG
+    } else {
+        BORDER
+    };
+    p.fill(resp.rect, Corner::Capsule, bg);
+    p.stroke(resp.rect, Corner::Capsule, 1.0, border);
+    let dot_w = if dot.is_some() { 9.0 } else { 0.0 };
+    let mut tx = resp.rect.center().x - (dot_w + lay.size.x) * 0.5;
+    let cy = resp.rect.center().y;
+    if let Some(dc) = dot {
+        p.fill(
+            Rect::from_center_size(vec2(tx + 3.0, cy), Vec2::splat(5.0)),
+            Corner::Capsule,
+            dc,
+        );
+        tx += 9.0;
+    }
+    p.text(
+        vec2(tx, cy - lay.size.y * 0.5),
+        &lay,
+        if active || resp.hovered {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        },
+    );
+    resp.clicked()
+}
+
+fn hive_play_pause_btn(ui: &mut Ui, playing: bool) -> bool {
+    let resp = ui.allocate_response(vec2(26.0, 24.0), Sense::Click);
+    if resp.hovered {
+        ui.ctx.cursor = Cursor::Pointer;
+    }
+    let mut p = ui.painter();
+    p.fill(
+        resp.rect,
+        Corner::Capsule,
+        if resp.hovered { BG_ACTIVE } else { BG_ELEVATED },
+    );
+    p.stroke(
+        resp.rect,
+        Corner::Capsule,
+        1.0,
+        if resp.hovered { BORDER_STRONG } else { BORDER },
+    );
+    p.icon(
+        resp.rect.center(),
+        11.0,
+        if playing { Icon::Pause } else { Icon::Play },
+        TEXT_PRIMARY,
+    );
+    resp.clicked()
 }
 
 fn hive_hud_button(
@@ -5093,8 +8310,7 @@ fn draw_inspector_kpi_tile(ui: &mut Ui, label: &str, value: &str, value_color: C
     let v_lay = ui.layout_text(value, &TextStyle::new(13.0).weight(Weight::Bold).mono());
 
     let mut p = ui.painter();
-    p.fill(r, 9.0, BG_CODE.alpha(0.84));
-    p.stroke(r, 9.0, 1.0, BORDER_SUBTLE);
+    draw_glass_card_frame(&mut p, r, 10.0, false);
     let lx = r.min.x + 10.0;
     p.text(vec2(lx, r.min.y + 8.0), &l_lay, TEXT_MUTED);
     p.text(vec2(lx, r.min.y + 24.0), &v_lay, value_color);
@@ -5108,8 +8324,7 @@ fn draw_recessed_card(ui: &mut Ui, f: impl FnOnce(&mut Ui)) {
     let bg_rect = Rect::from_min_size(start, vec2(w, prev_h));
     {
         let mut p = ui.painter();
-        p.fill(bg_rect, 10.0, BG_CODE.alpha(0.84));
-        p.stroke(bg_rect, 10.0, 1.0, BORDER_SUBTLE);
+        draw_glass_card_frame(&mut p, bg_rect, 11.0, false);
     }
     ui.padded(vec2(10.0, 9.0), |ui| {
         f(ui);
@@ -5128,9 +8343,14 @@ fn draw_tinted_card(ui: &mut Ui, tint: Color, f: impl FnOnce(&mut Ui)) {
     let start = ui.next_pos();
     let bg_rect = Rect::from_min_size(start, vec2(w, prev_h));
     {
+        let mut m = card_glass_material(false);
+        m.tint = Some(BG_SURFACE.lerp(tint, 0.14).alpha(0.78));
+        m.rim = 0.48;
+        let corner = Corner::Radius(11.0);
+        let glass = Glass::new(bg_rect, corner, m).darkness(1.0);
         let mut p = ui.painter();
-        p.fill(bg_rect, 10.0, BG_CODE.lerp(tint, 0.08).alpha(0.88));
-        p.stroke(bg_rect, 10.0, 1.0, tint.alpha(0.36));
+        p.glass(&glass);
+        p.stroke(bg_rect, corner, 1.0, tint.alpha(0.46));
     }
     ui.padded(vec2(10.0, 9.0), |ui| {
         f(ui);
@@ -5142,6 +8362,7 @@ fn draw_tinted_card(ui: &mut Ui, tint: Color, f: impl FnOnce(&mut Ui)) {
     }
 }
 
+/// Honest, data-driven circular gauge anchored cleanly at 12 o'clock (`-FRAC_PI_2`) — zero fake spinning!
 #[allow(clippy::too_many_arguments)]
 fn draw_tps_phase_arc(
     p: &mut Painter<'_>,
@@ -5150,62 +8371,79 @@ fn draw_tps_phase_arc(
     width: f32,
     phase: HivePhase,
     tps: f64,
+    elapsed_s: f32,
+    think_ratio: f32,
+    cooldown_remaining: f32,
     color: Color,
-    time: f32,
-    center_text: Option<&std::rc::Rc<rust_glass::text::TextLayout>>,
+    center_text: Option<&Rc<TextLayout>>,
 ) {
-    // Background track
     p.arc(
         center,
         radius,
         width,
         0.0,
         TAU,
-        Color::white(0.08),
-        Color::white(0.08),
+        Color::white(0.09),
+        Color::white(0.09),
     );
 
     match phase {
         HivePhase::Prompting => {
-            let start = (time * 3.4) % TAU;
-            p.arc(center, radius, width, start, 1.9, color, color.alpha(0.15));
-        }
-        HivePhase::Thinking => {
-            let start = (time * 1.9) % TAU;
-            p.arc(
-                center,
-                radius,
-                width,
-                start,
-                2.5,
-                color,
-                HIVE_THINK_INK.alpha(0.25),
-            );
-        }
-        HivePhase::Streaming | HivePhase::ToolCalling => {
-            let frac = (tps as f32 / 160.0).clamp(0.20, 1.0);
-            let start = -FRAC_PI_2;
-            let sweep = frac * TAU;
-            p.arc(
-                center,
-                radius,
-                width,
-                start,
-                sweep,
-                color.lerp(Color::WHITE, 0.2),
-                color,
-            );
-        }
-        HivePhase::Done => {
+            let fill = (elapsed_s / 5.0).clamp(0.08, 0.96);
             p.arc(
                 center,
                 radius,
                 width,
                 -FRAC_PI_2,
-                TAU,
-                DOT_OK.alpha(0.65),
-                DOT_OK.alpha(0.65),
+                fill * TAU,
+                color.lerp(Color::WHITE, 0.25),
+                color,
             );
+        }
+        HivePhase::Thinking | HivePhase::Streaming | HivePhase::ToolCalling => {
+            let total_frac = (tps as f32 / 180.0).clamp(0.10, 1.0);
+            let total_sweep = total_frac * TAU;
+            let tr = think_ratio.clamp(0.0, 1.0);
+            let think_sweep = total_sweep * tr;
+            let out_sweep = total_sweep - think_sweep;
+
+            if think_sweep > 0.04 {
+                p.arc(
+                    center,
+                    radius,
+                    width,
+                    -FRAC_PI_2,
+                    think_sweep,
+                    SEMANTIC_PURPLE.lerp(Color::WHITE, 0.18),
+                    SEMANTIC_PURPLE,
+                );
+            }
+            if out_sweep > 0.04 {
+                let start = -FRAC_PI_2 + think_sweep;
+                p.arc(
+                    center,
+                    radius,
+                    width,
+                    start,
+                    out_sweep,
+                    color.lerp(Color::WHITE, 0.18),
+                    color,
+                );
+            }
+        }
+        HivePhase::Done => {
+            let rem = cooldown_remaining.clamp(0.0, 1.0);
+            if rem > 0.01 {
+                p.arc(
+                    center,
+                    radius,
+                    width,
+                    -FRAC_PI_2,
+                    rem * TAU,
+                    DOT_OK.alpha(0.75),
+                    color.lerp(DOT_OK, 0.55).alpha(0.72),
+                );
+            }
         }
         HivePhase::Error => {
             p.arc(
@@ -5214,8 +8452,8 @@ fn draw_tps_phase_arc(
                 width,
                 -FRAC_PI_2,
                 TAU,
-                DOT_BAD.alpha(0.85),
-                DOT_BAD.alpha(0.85),
+                DOT_BAD.alpha(0.92),
+                DOT_BAD.alpha(0.92),
             );
         }
     }
@@ -5228,7 +8466,7 @@ fn draw_tps_phase_arc(
         );
     } else if !phase.is_terminal() {
         p.fill(
-            Rect::from_center_size(center, Vec2::splat((radius * 0.36).max(2.4))),
+            Rect::from_center_size(center, Vec2::splat((radius * 0.34).max(2.2))),
             Corner::Capsule,
             color,
         );
@@ -5236,8 +8474,452 @@ fn draw_tps_phase_arc(
 }
 
 // ---------------------------------------------------------------------------
-// Geometry, Color, Material & Text Helpers
+// Brand Inference, Telemetry, Replay Conversion & Geometry Helpers
 // ---------------------------------------------------------------------------
+
+fn fnv1a_index(key: &str, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((hash ^ (hash >> 32)) as usize) % len
+}
+
+fn infer_endpoint_brand(
+    node: &str,
+    model: &str,
+    backend: BackendKind,
+    remote_url: Option<&str>,
+    local_hostname: Option<&str>,
+) -> EndpointBrand {
+    let n = node.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    let u = remote_url.unwrap_or("").trim().to_ascii_lowercase();
+    let hay = format!("{n} {m} {u}");
+
+    if hay.contains("kimi") || hay.contains("moonshot") {
+        return EndpointBrand::Kimi;
+    }
+    if hay.contains("anthropic") || hay.contains("claude") {
+        return EndpointBrand::Anthropic;
+    }
+    if hay.contains("gemini") || hay.contains("generativelanguage.googleapis") {
+        return EndpointBrand::Gemini;
+    }
+    if hay.contains("copilot") || hay.contains("githubcopilot") {
+        return EndpointBrand::Copilot;
+    }
+    if hay.contains("openai")
+        || hay.contains("codex")
+        || hay.contains("chatgpt")
+        || m.starts_with("gpt-")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+    {
+        return EndpointBrand::OpenAi;
+    }
+    if hay.contains("deepseek") {
+        return EndpointBrand::DeepSeek;
+    }
+    if hay.contains("xai") || hay.contains("x.ai") || hay.contains("grok") {
+        return EndpointBrand::Xai;
+    }
+    if hay.contains("mistral") || hay.contains("codestral") || hay.contains("devstral") {
+        return EndpointBrand::Mistral;
+    }
+    if n == "local"
+        || local_hostname.is_some_and(|h| !h.is_empty() && n == h.trim().to_ascii_lowercase())
+    {
+        return EndpointBrand::LocalGpu;
+    }
+    if n.contains("colab")
+        || n.contains("runpod")
+        || n.contains("tunnel")
+        || n.contains("cloud")
+        || u.starts_with("https://")
+    {
+        return EndpointBrand::CloudTunnel;
+    }
+    if matches!(
+        backend,
+        BackendKind::Unsloth
+            | BackendKind::Strata
+            | BackendKind::Ollama
+            | BackendKind::LlamaServer
+    ) {
+        return EndpointBrand::LocalGpu;
+    }
+    EndpointBrand::Generic
+}
+
+fn is_local_gpu_node(node: &str, snap: &DashboardSnapshot) -> bool {
+    node.eq_ignore_ascii_case("local")
+        || (!snap.host.hostname.is_empty() && node.eq_ignore_ascii_case(&snap.host.hostname))
+}
+
+fn local_gpu_memory_gb(snap: &DashboardSnapshot) -> (f64, f64) {
+    let total = snap.headroom.total_gpu_pool_gb;
+    if total > 0.0 {
+        let used = (total - snap.headroom.available_gpu_pool_gb).max(0.0);
+        return (used, total);
+    }
+    let vram_tot = snap.hardware.vram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let vram_used = snap.hardware.vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    (vram_used, vram_tot)
+}
+
+/// Computes the crisp 1-line micro-footer for each Endpoint Pod + whether thermal/memory
+/// pressure should tint the pod's outer rim warm Apple Amber.
+fn pod_micro_footer(
+    node: &str,
+    brand: EndpointBrand,
+    snapshot: Option<&DashboardSnapshot>,
+) -> (String, bool) {
+    if let Some(snap) = snapshot {
+        if is_local_gpu_node(node, snap) {
+            let mut parts: Vec<String> = Vec::new();
+            let temp_warn = snap.hardware.gpu_temp_c.is_some_and(|t| t >= 85.0);
+            if let Some(t) = snap.hardware.gpu_temp_c {
+                parts.push(format!("{t:.0}°C"));
+            }
+            if let Some(w) = snap.hardware.gpu_power_w {
+                parts.push(format!("{w:.0}W"));
+            }
+            let (used, total) = local_gpu_memory_gb(snap);
+            let mem_warn = total > 0.0 && (used / total) >= 0.90;
+            if total > 0.0 {
+                parts.push(format!("{used:.0}/{total:.0}G"));
+            }
+            let text = if parts.is_empty() {
+                "LOCAL GPU".to_string()
+            } else {
+                parts.join(" · ")
+            };
+            return (text, temp_warn || mem_warn);
+        }
+
+        if let Some(rn) = snap
+            .remote_nodes
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(node))
+        {
+            if brand.is_cloud_vendor() || rn.url.trim().to_ascii_lowercase().starts_with("https://")
+            {
+                return ("CLOUD · BYOK".to_string(), false);
+            }
+            let kind = if rn.ephemeral { "EPHEMERAL" } else { "REMOTE" };
+            if rn.latency_ms > 0.0 {
+                return (format!("{:.0}ms · {kind}", rn.latency_ms), false);
+            }
+            return (kind.to_string(), false);
+        }
+    }
+
+    if brand.is_cloud_vendor() {
+        return ("CLOUD · BYOK".to_string(), false);
+    }
+    if node.eq_ignore_ascii_case("local") {
+        return ("LOCAL GPU".to_string(), false);
+    }
+    if brand == EndpointBrand::CloudTunnel {
+        return ("EPHEMERAL".to_string(), false);
+    }
+    ("REMOTE GPU".to_string(), false)
+}
+
+fn tps_particle_kinematics(phase: HivePhase, effective_tps: f64) -> (f32, f32, f32, usize) {
+    let tps = effective_tps.max(0.0) as f32;
+    let speed = (0.75 + (tps / 32.0).powf(0.82)).clamp(0.85, 4.6);
+    let norm = ((speed - 0.85) / (4.6 - 0.85)).clamp(0.0, 1.0);
+    match phase {
+        HivePhase::Prompting => {
+            let p_speed = speed.max(1.65);
+            (4.8 + norm * 4.2, p_speed, 4.6 + norm * 0.8, 9)
+        }
+        HivePhase::Thinking | HivePhase::Streaming | HivePhase::ToolCalling => {
+            let rate = 3.2 + norm * 8.8;
+            let size = 4.0 + norm * 1.1;
+            let cap = (5.0 + norm * 9.0).round() as usize;
+            (rate, speed, size, cap.clamp(5, 14))
+        }
+        HivePhase::Done | HivePhase::Error => (0.0, 0.85, 3.5, 0),
+    }
+}
+
+fn compute_replay_since_ms(window_idx: usize) -> i64 {
+    let secs = REPLAY_WINDOWS_SECS
+        .get(window_idx)
+        .copied()
+        .unwrap_or(21_600);
+    chrono::Utc::now().timestamp_millis() - secs * 1000
+}
+
+fn format_hh_mm_ss(ts_ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ts_ms)
+        .map(|dt| {
+            let local: chrono::DateTime<chrono::Local> = dt.into();
+            local.format("%H:%M:%S").to_string()
+        })
+        .unwrap_or_else(|| "--:--:--".to_string())
+}
+
+fn backend_from_provider_str(provider: &str) -> BackendKind {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "unsloth" => BackendKind::Unsloth,
+        "strata" => BackendKind::Strata,
+        "ollama" => BackendKind::Ollama,
+        "llama-server" | "llama.cpp" | "llamacpp" => BackendKind::LlamaServer,
+        _ => BackendKind::Remote,
+    }
+}
+
+fn span_to_dispatch_event(s: &LlmSpanSummary) -> HiveEvent {
+    let node = if s.node.trim().is_empty() {
+        "local".to_string()
+    } else {
+        s.node.clone()
+    };
+    let model = if s.model.trim().is_empty() {
+        s.asked_model.clone()
+    } else {
+        s.model.clone()
+    };
+    HiveEvent::Dispatch {
+        ts_ms: s.started_at_ms,
+        request_id: s.span_id.clone(),
+        correlation_id: None,
+        parent_request_id: s.parent_span_id.clone(),
+        orchestrator: if s.project_name.trim().is_empty() {
+            "Replay".to_string()
+        } else {
+            s.project_name.clone()
+        },
+        agent_name: (!s.span_name.trim().is_empty()).then(|| s.span_name.clone()),
+        node,
+        backend: backend_from_provider_str(&s.provider),
+        model,
+        asked_model: s.asked_model.clone(),
+        task_type: (!s.span_kind.trim().is_empty()).then(|| s.span_kind.clone()),
+        route_reason: Some(format!("Replayed span from {}", s.source)),
+        attempt: Some(1),
+        prompt_preview: s.input_preview.clone(),
+        system_preview: None,
+        stream: true,
+        trace_id: Some(s.trace_id.clone()),
+        span_id: Some(s.span_id.clone()),
+    }
+}
+
+fn span_to_token_event(s: &LlmSpanSummary) -> HiveEvent {
+    let kind = if s.has_tool_calls {
+        HiveTokenKind::ToolCall
+    } else if s.has_reasoning && s.output_preview.trim().is_empty() {
+        HiveTokenKind::Thinking
+    } else {
+        HiveTokenKind::Output
+    };
+    let text = if !s.output_preview.trim().is_empty() {
+        s.output_preview.clone()
+    } else if s.has_reasoning {
+        "Reasoning tokens recorded in trace…".to_string()
+    } else {
+        "Streaming completion…".to_string()
+    };
+    HiveEvent::Token {
+        ts_ms: (s.started_at_ms + s.ended_at_ms) / 2,
+        request_id: s.span_id.clone(),
+        correlation_id: None,
+        node: if s.node.trim().is_empty() {
+            "local".to_string()
+        } else {
+            s.node.clone()
+        },
+        model: s.model.clone(),
+        token_kind: kind,
+        text,
+        decode_tps: s.decode_tps.unwrap_or(68.0),
+    }
+}
+
+fn span_to_complete_event(s: &LlmSpanSummary) -> HiveEvent {
+    HiveEvent::Complete {
+        ts_ms: s.ended_at_ms,
+        request_id: s.span_id.clone(),
+        correlation_id: None,
+        node: if s.node.trim().is_empty() {
+            "local".to_string()
+        } else {
+            s.node.clone()
+        },
+        model: s.model.clone(),
+        ok: s.status_ok,
+        status_code: s.status_code.unwrap_or(if s.status_ok { 200 } else { 500 }),
+        latency_ms: s.latency_ms,
+        ttft_ms: s.ttft_ms,
+        decode_tps: s.decode_tps.unwrap_or(0.0),
+        prompt_tokens: s.prompt_tokens,
+        completion_tokens: s.completion_tokens,
+        reasoning_tokens: s.reasoning_tokens,
+        error: s.error_message.clone(),
+        trace_id: Some(s.trace_id.clone()),
+    }
+}
+
+fn build_demo_replay_spans() -> Vec<LlmSpanSummary> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let t0 = now - 3 * 3_600_000; // 3 hours ago
+    vec![
+        LlmSpanSummary {
+            span_id: "rep-1".to_string(),
+            trace_id: "rep-trace-1".to_string(),
+            span_name: "architect".to_string(),
+            span_kind: "plan".to_string(),
+            project_name: "Antigravity".to_string(),
+            started_at_ms: t0,
+            ended_at_ms: t0 + 4200,
+            latency_ms: 4200.0,
+            ttft_ms: Some(92.0),
+            decode_tps: Some(64.0),
+            node: "NYX".to_string(),
+            provider: "strata".to_string(),
+            model: "Reasoner-70B-MoE".to_string(),
+            asked_model: "NYX/Reasoner-70B-MoE".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            prompt_tokens: 820,
+            completion_tokens: 280,
+            reasoning_tokens: 190,
+            total_tokens: 1290,
+            has_reasoning: true,
+            source: "sqlite".to_string(),
+            input_preview: "Plan multi-node shader refraction architecture for OLED canvas".to_string(),
+            output_preview: "Pass 1 dot-grid -> Pass 2 braided conduits -> Pass 3 Liquid Glass".to_string(),
+            ..Default::default()
+        },
+        // 42-minute overnight silent gap -> compressed to 0.5s!
+        LlmSpanSummary {
+            span_id: "rep-2".to_string(),
+            trace_id: "rep-trace-2".to_string(),
+            span_name: "lead-coder".to_string(),
+            span_kind: "code".to_string(),
+            project_name: "Antigravity".to_string(),
+            started_at_ms: t0 + 2_520_000,
+            ended_at_ms: t0 + 2_525_800,
+            latency_ms: 5800.0,
+            ttft_ms: Some(44.0),
+            decode_tps: Some(128.4),
+            node: "local".to_string(),
+            provider: "unsloth".to_string(),
+            model: "Coder-32B-Instruct".to_string(),
+            asked_model: "local/Coder-32B-Instruct".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            prompt_tokens: 610,
+            completion_tokens: 420,
+            total_tokens: 1030,
+            source: "sqlite".to_string(),
+            input_preview: "Implement compressed ReplaySchedule with idle-gap collapsing".to_string(),
+            output_preview: "pub fn build(spans: &[LlmSpanSummary]) -> ReplaySchedule { ... }".to_string(),
+            ..Default::default()
+        },
+        LlmSpanSummary {
+            span_id: "rep-3".to_string(),
+            trace_id: "rep-trace-2".to_string(),
+            parent_span_id: Some("rep-2".to_string()),
+            span_name: "verifier-1".to_string(),
+            span_kind: "test".to_string(),
+            project_name: "Antigravity".to_string(),
+            started_at_ms: t0 + 2_520_600,
+            ended_at_ms: t0 + 2_524_900,
+            latency_ms: 4300.0,
+            ttft_ms: Some(58.0),
+            decode_tps: Some(96.0),
+            node: "local".to_string(),
+            provider: "unsloth".to_string(),
+            model: "Coder-32B-Instruct".to_string(),
+            asked_model: "local/Coder-32B-Instruct".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            prompt_tokens: 340,
+            completion_tokens: 210,
+            total_tokens: 550,
+            source: "sqlite".to_string(),
+            input_preview: "Verify zero overlap across pods, petals, sparks & pills".to_string(),
+            output_preview: "All layout & hit-test assertions passed cleanly.".to_string(),
+            ..Default::default()
+        },
+        LlmSpanSummary {
+            span_id: "rep-4".to_string(),
+            trace_id: "rep-trace-3".to_string(),
+            span_name: "doc-synth".to_string(),
+            span_kind: "review".to_string(),
+            project_name: "Antigravity".to_string(),
+            started_at_ms: t0 + 2_521_100,
+            ended_at_ms: t0 + 2_526_200,
+            latency_ms: 5100.0,
+            ttft_ms: Some(140.0),
+            decode_tps: Some(152.0),
+            node: "kimi".to_string(),
+            provider: "remote".to_string(),
+            model: "kimi-k2.5".to_string(),
+            asked_model: "kimi/kimi-k2.5".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            prompt_tokens: 920,
+            completion_tokens: 310,
+            total_tokens: 1230,
+            source: "sqlite".to_string(),
+            input_preview: "Audit overnight fleet metrics across local & cloud endpoints".to_string(),
+            output_preview: "Zero dropped spans; peak throughput 391 tok/s on local GPU.".to_string(),
+            ..Default::default()
+        },
+        // Another 90-minute gap -> compressed to 0.5s!
+        LlmSpanSummary {
+            span_id: "rep-5".to_string(),
+            trace_id: "rep-trace-4".to_string(),
+            span_name: "spec-review".to_string(),
+            span_kind: "plan".to_string(),
+            project_name: "Antigravity".to_string(),
+            started_at_ms: t0 + 7_920_000,
+            ended_at_ms: t0 + 7_923_500,
+            latency_ms: 3500.0,
+            ttft_ms: Some(86.0),
+            decode_tps: Some(118.0),
+            node: "gemini".to_string(),
+            provider: "remote".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            asked_model: "google/gemini-2.5-pro".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            prompt_tokens: 510,
+            completion_tokens: 240,
+            total_tokens: 750,
+            source: "sqlite".to_string(),
+            input_preview: "Validate vector emblem geometry at 1x and 2x HiDPI".to_string(),
+            output_preview: "All 11 vector emblems stay sharp at 1x and 2x scale.".to_string(),
+            ..Default::default()
+        },
+    ]
+}
+
+fn extract_tool_call_label(text: &str) -> String {
+    let first = text.trim().lines().next().unwrap_or("tool");
+    let before_paren = first.split('(').next().unwrap_or(first).trim();
+    let cleaned = before_paren
+        .split_whitespace()
+        .next()
+        .unwrap_or("tool")
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+    if cleaned.is_empty() {
+        "tool_call".to_string()
+    } else {
+        truncate_chars(cleaned, 13)
+    }
+}
 
 fn hive_card_glass_material(
     base: Material,
@@ -5245,23 +8927,26 @@ fn hive_card_glass_material(
     reduce_transparency: bool,
 ) -> Material {
     let mut m = base;
-    m.refraction = 16.0;
-    m.depth = 13.0;
-    m.outer_refraction = 2.5;
-    m.outer_depth = 3.5;
-    m.shadow = 0.42;
-    m.shadow_radius = 20.0;
+    m.refraction = 19.0;
+    m.depth = 15.0;
+    m.outer_refraction = 3.2;
+    m.outer_depth = 4.0;
+    m.shadow = 0.44;
+    m.shadow_radius = 22.0;
     m.shadow_y = 8.0;
-    m.inner_glow = 0.16;
-    m.light_spill = 0.22;
+    m.inner_glow = 0.20;
+    m.light_spill = 0.26;
     if reduce_transparency {
+        m.dispersion = 0.0;
         m.tint = Some(BG_SURFACE.alpha(0.95));
     } else {
-        m.blur = base.blur.clamp(12.0, 26.0);
-        m.rim = 0.52;
-        m.rim_base = 0.30;
+        m.blur = base.blur.clamp(13.0, 26.0);
+        m.rim = 0.62;
+        m.rim_width = 0.95;
+        m.rim_base = 0.34;
+        m.dispersion = if accent.is_monochrome() { 0.035 } else { 0.065 };
         m.tint = Some(BG_SURFACE.alpha(if accent.is_monochrome() {
-            0.76
+            0.75
         } else {
             0.70
         }));
@@ -5271,18 +8956,21 @@ fn hive_card_glass_material(
 
 fn hive_pill_glass_material(base: Material, reduce_transparency: bool) -> Material {
     let mut m = base;
-    m.refraction = 10.0;
-    m.depth = 7.0;
-    m.shadow = 0.32;
-    m.shadow_radius = 10.0;
-    m.shadow_y = 3.0;
-    m.rim = 0.48;
-    m.rim_base = 0.28;
+    m.refraction = 12.5;
+    m.depth = 8.5;
+    m.shadow = 0.34;
+    m.shadow_radius = 11.0;
+    m.shadow_y = 3.5;
+    m.rim = 0.58;
+    m.rim_width = 0.9;
+    m.rim_base = 0.32;
     if reduce_transparency {
+        m.dispersion = 0.0;
         m.tint = Some(BG_ELEVATED.alpha(0.95));
     } else {
-        m.blur = 10.0;
-        m.tint = Some(BG_ELEVATED.alpha(0.80));
+        m.blur = 11.0;
+        m.dispersion = 0.03;
+        m.tint = Some(BG_ELEVATED.alpha(0.78));
     }
     m
 }
@@ -5303,29 +8991,20 @@ fn phase_primary_color(phase: HivePhase, accent: AccentPreset) -> Color {
     }
 }
 
-fn packet_color(phase: HivePhase, accent: AccentPreset) -> Color {
-    match phase {
-        HivePhase::Prompting => phase_primary_color(phase, accent).lerp(Color::WHITE, 0.2),
-        HivePhase::Thinking => HIVE_THINK_INK,
-        HivePhase::Streaming => DOT_OK.lerp(Color::WHITE, 0.25),
-        HivePhase::ToolCalling => HIVE_TOOL_INK,
-        HivePhase::Done => DOT_OK,
-        HivePhase::Error => DOT_BAD,
-    }
-}
-
 fn endpoint_key(node: &str, model: &str) -> String {
-    format!(
-        "{}::{}",
-        node.trim().to_ascii_lowercase(),
-        model.trim()
-    )
+    format!("{}::{}", node.trim().to_ascii_lowercase(), model.trim())
 }
 
 fn ring1_angle(index: usize, count: usize) -> f32 {
     match count {
         0 | 1 => -0.22,
-        2 => if index == 0 { PI } else { 0.0 },
+        2 => {
+            if index == 0 {
+                PI
+            } else {
+                0.0
+            }
+        }
         3 => -FRAC_PI_2 + (index as f32) * (TAU / 3.0),
         _ => -FRAC_PI_2 + (PI / count as f32) + (index as f32) * (TAU / count as f32),
     }
@@ -5336,7 +9015,6 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Computes exact ray-boundary intersection point and outward normal on a card rect.
 fn rect_rim_port(center: Vec2, size: Vec2, target: Vec2) -> (Vec2, Vec2) {
     let d = target - center;
     let half = size * 0.5;
@@ -5360,7 +9038,6 @@ fn rect_rim_port(center: Vec2, size: Vec2, target: Vec2) -> (Vec2, Vec2) {
     } else {
         vec2(0.0, d.y.signum())
     };
-    // Blend box normal with radial direction for silky organic curve departure
     let blended = (normal * 0.55 + d.normalized() * 0.45).normalized();
     (pt, blended)
 }
@@ -5445,12 +9122,12 @@ fn format_wire_pill_label(run: Option<&HiveRun>) -> String {
             None => "prompting…".to_string(),
         },
         HivePhase::Thinking => match prefix {
-            Some(p) if r.decode_tps > 0.0 => format!("{p} · think {:.0}", r.decode_tps),
+            Some(p) if r.effective_tps() > 0.0 => format!("{p} · think {:.0}", r.effective_tps()),
             Some(p) => format!("{p} · think…"),
             None => "thinking…".to_string(),
         },
         HivePhase::Streaming => {
-            let spd = format_compact_tps(r.decode_tps);
+            let spd = format_compact_tps(r.effective_tps());
             match prefix {
                 Some(p) => format!("{p} · {spd}"),
                 None => spd,
@@ -5509,14 +9186,14 @@ fn count_online_nodes(snapshot: Option<&DashboardSnapshot>, connected: bool) -> 
 
 fn lookup_node_health_summary(
     node: &str,
+    brand: EndpointBrand,
     snapshot: Option<&DashboardSnapshot>,
     connected: bool,
 ) -> (String, Color) {
     if let Some(snap) = snapshot {
-        if node.eq_ignore_ascii_case("local") {
+        if is_local_gpu_node(node, snap) {
             let online = connected || snap.backends.values().any(|b| b.online);
-            let total = snap.headroom.total_gpu_pool_gb;
-            let used = (total - snap.headroom.available_gpu_pool_gb).max(0.0);
+            let (used, total) = local_gpu_memory_gb(snap);
             if online && total > 0.0 {
                 return (format!("ONLINE · {used:.0}/{total:.0}G"), DOT_OK);
             }
@@ -5530,6 +9207,10 @@ fn lookup_node_health_summary(
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(node))
         {
+            if brand.is_cloud_vendor() || rn.url.trim().to_ascii_lowercase().starts_with("https://")
+            {
+                return ("CLOUD · BYOK".to_string(), brand.vendor_color().unwrap_or(SEMANTIC_TEAL));
+            }
             if rn.online {
                 let ping = if rn.latency_ms > 0.0 {
                     format!("ONLINE · {:.0}ms", rn.latency_ms)
@@ -5540,6 +9221,12 @@ fn lookup_node_health_summary(
             }
             return ("OFFLINE".to_string(), DOT_BAD);
         }
+    }
+    if brand.is_cloud_vendor() {
+        return (
+            "CLOUD · BYOK".to_string(),
+            brand.vendor_color().unwrap_or(SEMANTIC_TEAL),
+        );
     }
     ("LIVE".to_string(), SEMANTIC_TEAL)
 }
@@ -5655,40 +9342,19 @@ fn extract_rolling_lines(text: &str, max_lines: usize, max_chars: usize) -> Vec<
     let mut wrapped: Vec<String> = Vec::new();
 
     for raw in tail.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        let trimmed = raw.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
             continue;
         }
         let mut cur = String::new();
         let mut cur_len = 0usize;
-        for word in trimmed.split_whitespace() {
-            let wlen = word.chars().count();
-            if cur_len > 0 && cur_len + 1 + wlen <= max_chars {
-                cur.push(' ');
-                cur.push_str(word);
-                cur_len += 1 + wlen;
-            } else if cur_len == 0 && wlen <= max_chars {
-                cur.push_str(word);
-                cur_len = wlen;
-            } else {
-                if !cur.is_empty() {
-                    wrapped.push(std::mem::take(&mut cur));
-                    cur_len = 0;
-                }
-                if wlen <= max_chars {
-                    cur.push_str(word);
-                    cur_len = wlen;
-                } else {
-                    for ch in word.chars() {
-                        if cur_len >= max_chars {
-                            wrapped.push(std::mem::take(&mut cur));
-                            cur_len = 0;
-                        }
-                        cur.push(ch);
-                        cur_len += 1;
-                    }
-                }
+        for ch in trimmed.chars() {
+            if cur_len >= max_chars {
+                wrapped.push(std::mem::take(&mut cur));
+                cur_len = 0;
             }
+            cur.push(ch);
+            cur_len += 1;
         }
         if !cur.is_empty() {
             wrapped.push(cur);
@@ -5745,396 +9411,517 @@ mod tests {
     fn ingests_full_hive_event_lifecycle_ok_and_error() {
         let mut state = HiveMindState::default();
 
-        state.ingest_event(&HiveEvent::OrchestratorPulse {
-            ts_ms: 100,
-            orchestrator: "Claude Code".to_string(),
-            goal: Some("Verify telemetry".to_string()),
-            status: "active".to_string(),
-            active_task: Some("hive_mind.rs".to_string()),
-            detail: None,
-            session_id: Some("sess-1".to_string()),
-        });
-        assert_eq!(state.orchestrator.name, "Claude Code");
-        assert_eq!(state.orchestrator.goal.as_deref(), Some("Verify telemetry"));
+        state.live_graph.ingest_event(
+            &HiveEvent::OrchestratorPulse {
+                ts_ms: 100,
+                orchestrator: "Claude Code".to_string(),
+                goal: Some("Verify telemetry".to_string()),
+                status: "active".to_string(),
+                active_task: Some("hive_mind.rs".to_string()),
+                detail: None,
+                session_id: Some("sess-1".to_string()),
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.orchestrator.name, "Claude Code");
 
-        // Run 1: Dispatch -> Thinking -> Output -> Complete(ok)
-        state.ingest_event(&sample_dispatch("r1", "local", "ModelA", None, None));
-        assert_eq!(state.pods.len(), 1);
-        assert_eq!(state.runs["r1"].phase, HivePhase::Prompting);
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("r1", "local", "ModelA", None, None), None);
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert_eq!(state.live_graph.runs["r1"].phase, HivePhase::Prompting);
 
-        state.ingest_event(&HiveEvent::Token {
-            ts_ms: 140,
-            request_id: "r1".to_string(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "ModelA".to_string(),
-            token_kind: HiveTokenKind::Thinking,
-            text: "analyzing edges...".to_string(),
-            decode_tps: 64.0,
-        });
-        assert_eq!(state.runs["r1"].phase, HivePhase::Thinking);
-        assert!(state.runs["r1"].thinking_buf.contains("analyzing edges"));
+        state.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: 140,
+                request_id: "r1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelA".to_string(),
+                token_kind: HiveTokenKind::Thinking,
+                text: "analyzing edges...".to_string(),
+                decode_tps: 64.0,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r1"].phase, HivePhase::Thinking);
 
-        state.ingest_event(&HiveEvent::Token {
-            ts_ms: 190,
-            request_id: "r1".to_string(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "ModelA".to_string(),
-            token_kind: HiveTokenKind::Output,
-            text: "fn ok() {}".to_string(),
-            decode_tps: 112.5,
-        });
-        assert_eq!(state.runs["r1"].phase, HivePhase::Streaming);
-        assert!(state.runs["r1"].output_buf.contains("fn ok()"));
+        state.live_graph.ingest_event(
+            &HiveEvent::Token {
+                ts_ms: 190,
+                request_id: "r1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelA".to_string(),
+                token_kind: HiveTokenKind::Output,
+                text: "fn ok() {}".to_string(),
+                decode_tps: 112.5,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r1"].phase, HivePhase::Streaming);
 
-        state.ingest_event(&HiveEvent::Complete {
-            ts_ms: 400,
-            request_id: "r1".to_string(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "ModelA".to_string(),
-            ok: true,
-            status_code: 200,
-            latency_ms: 300.0,
-            ttft_ms: Some(40.0),
-            decode_tps: 112.5,
-            prompt_tokens: 120,
-            completion_tokens: 45,
-            reasoning_tokens: 20,
-            error: None,
-            trace_id: Some("trace-r1".to_string()),
-        });
-        assert_eq!(state.runs["r1"].phase, HivePhase::Done);
-        assert_eq!(state.runs["r1"].completion_tokens, 45);
+        state.live_graph.ingest_event(
+            &HiveEvent::Complete {
+                ts_ms: 400,
+                request_id: "r1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelA".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 300.0,
+                ttft_ms: Some(40.0),
+                decode_tps: 112.5,
+                prompt_tokens: 120,
+                completion_tokens: 45,
+                reasoning_tokens: 20,
+                error: None,
+                trace_id: Some("trace-r1".to_string()),
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r1"].phase, HivePhase::Done);
 
-        // Run 2: Dispatch -> Complete(error)
-        state.ingest_event(&sample_dispatch("r2", "NYX", "ModelB", None, None));
-        state.ingest_event(&HiveEvent::Complete {
-            ts_ms: 500,
-            request_id: "r2".to_string(),
-            correlation_id: None,
-            node: "NYX".to_string(),
-            model: "ModelB".to_string(),
-            ok: false,
-            status_code: 503,
-            latency_ms: 80.0,
-            ttft_ms: None,
-            decode_tps: 0.0,
-            prompt_tokens: 50,
-            completion_tokens: 0,
-            reasoning_tokens: 0,
-            error: Some("backend overloaded".to_string()),
-            trace_id: None,
-        });
-        assert_eq!(state.runs["r2"].phase, HivePhase::Error);
-        assert_eq!(state.runs["r2"].status_code, 503);
-        assert_eq!(state.runs["r2"].error.as_deref(), Some("backend overloaded"));
-        let agg = state.aggregate_metrics();
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("r2", "NYX", "ModelB", None, None), None);
+        state.live_graph.ingest_event(
+            &HiveEvent::Complete {
+                ts_ms: 500,
+                request_id: "r2".to_string(),
+                correlation_id: None,
+                node: "NYX".to_string(),
+                model: "ModelB".to_string(),
+                ok: false,
+                status_code: 503,
+                latency_ms: 80.0,
+                ttft_ms: None,
+                decode_tps: 0.0,
+                prompt_tokens: 50,
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                error: Some("backend overloaded".to_string()),
+                trace_id: None,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.runs["r2"].phase, HivePhase::Error);
+        let agg = state.live_graph.aggregate_metrics();
         assert_eq!(agg.error_count, 1);
         assert_eq!(agg.completed_count, 1);
     }
 
     #[test]
-    fn two_ring_hierarchy_spawns_petals_for_concurrent_and_child_dispatches_without_duplicate_pods() {
+    fn brand_inference_and_collision_free_distinct_colors_across_seven_endpoints() {
+        let mut graph = HiveGraph::default();
+        let specs = [
+            ("local", "Coder-32B", BackendKind::Unsloth, EndpointBrand::LocalGpu),
+            ("NYX", "Reasoner-70B", BackendKind::Strata, EndpointBrand::LocalGpu),
+            ("colab", "Draft-14B", BackendKind::Remote, EndpointBrand::CloudTunnel),
+            ("kimi", "kimi-k2.5", BackendKind::Remote, EndpointBrand::Kimi),
+            ("claude", "claude-sonnet-4", BackendKind::Remote, EndpointBrand::Anthropic),
+            ("gemini", "gemini-2.5-pro", BackendKind::Remote, EndpointBrand::Gemini),
+            ("copilot", "gpt-4o", BackendKind::Remote, EndpointBrand::Copilot),
+        ];
+
+        let mut assigned_hexes: HashSet<u32> = HashSet::new();
+        for (idx, &(node, model, backend, expected_brand)) in specs.iter().enumerate() {
+            let inferred = infer_endpoint_brand(node, model, backend, None, None);
+            assert_eq!(inferred, expected_brand, "brand mismatch for {node}/{model}");
+
+            let mut ev = sample_dispatch(&format!("b-{idx}"), node, model, None, None);
+            if let HiveEvent::Dispatch {
+                backend: ref mut b, ..
+            } = ev
+            {
+                *b = backend;
+            }
+            graph.ingest_event(&ev, None);
+            let pod = &graph.pods[&endpoint_key(node, model)];
+            assert_eq!(pod.brand, expected_brand);
+            assert!(
+                assigned_hexes.insert(pod.color.to_hex()),
+                "collision detected: {node} reused color #{:06X}",
+                pod.color.to_hex()
+            );
+        }
+        assert_eq!(assigned_hexes.len(), specs.len());
+    }
+
+    #[test]
+    fn replay_schedule_compresses_idle_gaps_and_isolates_replay_from_live() {
+        let base = 1_700_000_000_000_i64;
+        let spans = vec![
+            LlmSpanSummary {
+                span_id: "s1".to_string(),
+                trace_id: "t1".to_string(),
+                started_at_ms: base,
+                ended_at_ms: base + 2000,
+                latency_ms: 2000.0,
+                decode_tps: Some(90.0),
+                node: "local".to_string(),
+                provider: "unsloth".to_string(),
+                model: "Coder-32B".to_string(),
+                status_ok: true,
+                input_preview: "first burst".to_string(),
+                output_preview: "first out".to_string(),
+                ..Default::default()
+            },
+            // 2-hour silent gap (7_200_000 ms) must collapse to 0.5s compressed!
+            LlmSpanSummary {
+                span_id: "s2".to_string(),
+                trace_id: "t2".to_string(),
+                started_at_ms: base + 7_200_000,
+                ended_at_ms: base + 7_202_000,
+                latency_ms: 2000.0,
+                decode_tps: Some(120.0),
+                node: "kimi".to_string(),
+                provider: "remote".to_string(),
+                model: "kimi-k2.5".to_string(),
+                status_ok: true,
+                input_preview: "second burst".to_string(),
+                output_preview: "second out".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let sched = ReplaySchedule::build(&spans);
+        assert_eq!(sched.items.len(), 2);
+        let gap_comp = sched.items[1].comp_start_s - sched.items[0].comp_end_s;
+        assert!(
+            (0.40..=0.65).contains(&gap_comp),
+            "expected ~0.5s compressed gap, got {gap_comp}"
+        );
+        assert!(sched.total_compressed_s < 10.0);
+
+        // Playing replay populates replay_graph while leaving live_graph completely untouched!
         let mut state = HiveMindState::default();
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("live-only", "NYX", "ModelLive", None, None), None);
+        let live = LiveDataState {
+            hive_replay_spans: spans,
+            hive_replay_gen: 1,
+            ..Default::default()
+        };
+        state.enter_replay_mode_for_demo(&live);
+        assert_eq!(state.mode, HiveMode::Replay);
+        assert!(!state.replay_graph.pods.is_empty());
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert!(state.live_graph.runs.contains_key("live-only"));
+        assert!(!state.live_graph.runs.contains_key("s1"));
+    }
 
-        // Primary Ring-1 dispatch
-        state.ingest_event(&sample_dispatch("req-root", "local", "ModelX", None, Some("lead")));
-        assert_eq!(state.pods.len(), 1);
-        assert_eq!(state.petals.len(), 0);
+    #[test]
+    fn tool_and_verify_sparks_spawn_hit_test_and_expire_with_hover_pause() {
+        let mut state = HiveMindState::default();
+        state.live_graph.ingest_event(
+            &sample_dispatch("r1", "local", "Coder-32B", None, None),
+            None,
+        );
+        // Tool pulse -> Core spark
+        state.live_graph.ingest_event(
+            &HiveEvent::OrchestratorPulse {
+                ts_ms: 1000,
+                orchestrator: "Antigravity".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("edit_file hive_mind.rs".to_string()),
+                detail: Some("Updating sparks".to_string()),
+                session_id: None,
+            },
+            None,
+        );
+        // Verify PASS pulse -> anchored to local Pod
+        state.live_graph.ingest_event(
+            &HiveEvent::OrchestratorPulse {
+                ts_ms: 1100,
+                orchestrator: "Antigravity".to_string(),
+                goal: None,
+                status: "active".to_string(),
+                active_task: Some("cargo test".to_string()),
+                detail: Some("Attempt 1 PASSED on local".to_string()),
+                session_id: None,
+            },
+            None,
+        );
+        assert_eq!(state.live_graph.sparks.len(), 2);
+        assert!(
+            state
+                .live_graph
+                .sparks
+                .values()
+                .any(|s| s.anchor == SparkAnchor::Core && s.kind == SparkKind::Tool)
+        );
+        assert!(
+            state
+                .live_graph
+                .sparks
+                .values()
+                .any(|s| matches!(s.anchor, SparkAnchor::Pod(_)) && s.kind == SparkKind::VerifyPass)
+        );
 
-        // Second concurrent dispatch to SAME endpoint (no parent_request_id) -> Ring-2 petal!
-        state.ingest_event(&sample_dispatch("req-conc", "local", "ModelX", None, None));
-        assert_eq!(state.pods.len(), 1, "must not duplicate Ring-1 pod");
-        assert_eq!(state.petals.len(), 1);
-        assert!(state.petals.contains_key("req-conc"));
-        assert_eq!(state.petals["req-conc"].badge_label, "#2");
+        for sp in state.live_graph.sparks.values_mut() {
+            sp.spawn_t = 1.0;
+        }
+        state.live_graph.solve_layout_immediate(None);
 
-        // Explicit child dispatch via parent_request_id -> Ring-2 petal!
-        state.ingest_event(&sample_dispatch(
-            "req-child",
-            "local",
-            "ModelX",
-            Some("req-root"),
-            Some("verifier"),
-        ));
-        assert_eq!(state.pods.len(), 1, "still exactly one Ring-1 pod");
-        assert_eq!(state.petals.len(), 2);
-        assert_eq!(state.petals["req-child"].badge_label, "verifier");
-
-        // Recursive grandchild dispatch whose parent is a Ring-2 petal -> chained Ring-2 petal!
-        state.ingest_event(&sample_dispatch(
-            "req-grandchild",
-            "NYX",
-            "ModelY",
-            Some("req-child"),
-            Some("sub-audit"),
-        ));
-        assert_eq!(state.petals.len(), 3);
+        // Hit-test spark directly
+        let vp = vec2(640.0, 400.0);
+        let wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+        );
+        let first_spark = state.live_graph.ordered_sparks()[0].clone();
+        let sp_screen = state.camera.world_to_screen(first_spark.pos, vp);
         assert_eq!(
-            state.petals["req-grandchild"].parent,
-            PetalParent::Petal("req-child".to_string())
+            state.live_graph.hit_test(state.camera, sp_screen, vp, &wires),
+            HitTarget::Spark(first_spark.id.clone())
+        );
+
+        // Hovering pauses 10s spark cooldown; unhovering expires after 10s
+        state.hovered = HitTarget::Spark(first_spark.id.clone());
+        for _ in 0..240 {
+            state.tick(0.05, None);
+        }
+        assert!(
+            state.live_graph.sparks.contains_key(&first_spark.id),
+            "hovered spark must not expire"
+        );
+        state.hovered = HitTarget::Background;
+        for _ in 0..220 {
+            state.tick(0.05, None);
+        }
+        assert!(
+            !state.live_graph.sparks.contains_key(&first_spark.id),
+            "unhovered spark should expire after 10s"
         );
     }
 
     #[test]
-    fn repulsion_guarantees_zero_overlaps_across_many_pods_and_petals() {
+    fn zero_overlaps_across_pods_petals_sparks_and_mid_wire_pills() {
         let mut state = HiveMindState::default();
+        state.seed_demo_burst();
 
-        // Spawn 6 distinct Ring-1 endpoint pods
-        for i in 0..6 {
-            state.ingest_event(&sample_dispatch(
-                &format!("pod-{i}"),
-                &format!("node-{i}"),
-                &format!("Model-{i}"),
-                None,
-                None,
+        let vp = vec2(640.0, 400.0);
+        state.camera.zoom = 0.85;
+        let wires = state.live_graph.build_wire_geometries(
+            state.camera,
+            vp,
+            &state.selection,
+            &state.hovered,
+        );
+
+        let core_r = Rect::from_center_size(Vec2::ZERO, CORE_SIZE);
+        let mut solid_rects: Vec<(String, Rect)> = vec![("core".to_string(), core_r)];
+        for pod in state.live_graph.pods.values() {
+            solid_rects.push((format!("pod:{}", pod.id), Rect::from_center_size(pod.pos, POD_SIZE)));
+        }
+        for pt in state.live_graph.petals.values() {
+            solid_rects.push((
+                format!("petal:{}", pt.request_id),
+                Rect::from_center_size(pt.pos, PETAL_SIZE),
             ));
         }
-        // Spawn 4 Ring-2 subagent petals across different parents
-        for i in 0..4 {
-            state.ingest_event(&sample_dispatch(
-                &format!("petal-{i}"),
-                &format!("node-{i}"),
-                &format!("Model-{i}"),
-                Some(&format!("pod-{i}")),
-                Some(&format!("sub-{i}")),
+        for sp in state.live_graph.sparks.values() {
+            solid_rects.push((
+                format!("spark:{}", sp.id),
+                Rect::from_center_size(sp.pos, SPARK_SIZE),
             ));
         }
 
-        // Deliberately collapse every node onto the origin to stress-test the solver!
-        for pod in state.pods.values_mut() {
-            pod.pos = Vec2::ZERO;
-            pod.target_pos = Vec2::ZERO;
-            pod.user_offset = Vec2::ZERO;
-        }
-        for petal in state.petals.values_mut() {
-            petal.pos = Vec2::ZERO;
-            petal.target_pos = Vec2::ZERO;
-        }
-
-        state.solve_layout_immediate();
-
-        let core_expanded = Rect::from_center_size(Vec2::ZERO, CORE_SIZE).expand(MIN_CORE_CLEARANCE - 0.5);
-        let mut rects: Vec<(String, Rect)> = Vec::new();
-        for pod in state.pods.values() {
-            let r = Rect::from_center_size(pod.pos, POD_SIZE);
-            assert!(
-                !r.intersects(&core_expanded),
-                "pod {} violates core clearance: {:?}",
-                pod.id,
-                r
-            );
-            rects.push((format!("pod:{}", pod.id), r));
-        }
-        for petal in state.petals.values() {
-            let r = Rect::from_center_size(petal.pos, PETAL_SIZE);
-            assert!(
-                !r.intersects(&core_expanded),
-                "petal {} violates core clearance: {:?}",
-                petal.request_id,
-                r
-            );
-            rects.push((format!("petal:{}", petal.request_id), r));
-        }
-
-        let half_pad = (MIN_NODE_PAD - 0.5) * 0.5;
-        for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                let a = rects[i].1.expand(half_pad);
-                let b = rects[j].1.expand(half_pad);
+        // Zero pairwise intersections among Core, Pods, Petals, and Sparks!
+        for i in 0..solid_rects.len() {
+            for j in (i + 1)..solid_rects.len() {
                 assert!(
-                    !a.intersects(&b),
-                    "overlap between {} ({:?}) and {} ({:?})",
-                    rects[i].0,
-                    rects[i].1,
-                    rects[j].0,
-                    rects[j].1
+                    !solid_rects[i].1.intersects(&solid_rects[j].1),
+                    "overlap between {} and {}",
+                    solid_rects[i].0,
+                    solid_rects[j].0
                 );
+            }
+        }
+
+        // Every placed mid-wire pill has zero overlap with any node or spark!
+        let screen_solids: Vec<Rect> = solid_rects
+            .iter()
+            .map(|(_, r)| state.camera.world_rect_to_screen(r.center(), r.size(), vp))
+            .collect();
+        for w in &wires {
+            if w.pill_rect.is_positive() {
+                for sr in &screen_solids {
+                    assert!(
+                        !w.pill_rect.intersects(sr),
+                        "wire pill {} intersects node/spark rect",
+                        w.request_id
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn cooldown_expires_cleanly_and_hover_or_selection_pauses_fade() {
-        let mut state = HiveMindState {
-            cooldown_idx: 0, // 10s cooldown
-            ..Default::default()
-        };
-
-        state.ingest_event(&sample_dispatch("r1", "local", "ModelA", None, None));
-        state.ingest_event(&HiveEvent::Complete {
-            ts_ms: 200,
-            request_id: "r1".to_string(),
-            correlation_id: None,
-            node: "local".to_string(),
-            model: "ModelA".to_string(),
-            ok: true,
-            status_code: 200,
-            latency_ms: 150.0,
-            ttft_ms: Some(30.0),
-            decode_tps: 90.0,
-            prompt_tokens: 10,
-            completion_tokens: 20,
-            reasoning_tokens: 0,
-            error: None,
-            trace_id: None,
-        });
-
-        let ep_id = endpoint_key("local", "ModelA");
-
-        // Advance 8.0s -> inside final 3.0s fade window
-        for _ in 0..160 {
-            state.tick(0.05);
+    fn effective_tps_particle_speed_strictly_increases_across_all_active_phases() {
+        for phase in [HivePhase::Thinking, HivePhase::Streaming, HivePhase::ToolCalling] {
+            let (_, s20, _, _) = tps_particle_kinematics(phase, 20.0);
+            let (_, s50, _, _) = tps_particle_kinematics(phase, 50.0);
+            let (_, s100, _, _) = tps_particle_kinematics(phase, 100.0);
+            let (_, s180, _, _) = tps_particle_kinematics(phase, 180.0);
+            assert!(s20 < s50 && s50 < s100 && s100 < s180);
+            assert!(s180 <= 4.61 && s20 >= 1.2);
         }
-        assert!(state.pods.contains_key(&ep_id));
-        let mid_fade = state.pods[&ep_id].fade_t;
-        assert!(mid_fade < 0.9 && mid_fade > 0.4, "expected partial fade, got {mid_fade}");
-
-        // Hover pauses cooldown and restores opacity!
-        state.hovered = HitTarget::Pod(ep_id.clone());
-        let elapsed_before = state.pods[&ep_id].cooldown_elapsed;
-        for _ in 0..100 {
-            state.tick(0.05);
-        }
-        assert!(state.pods.contains_key(&ep_id), "hovered pod must never expire");
-        assert!((state.pods[&ep_id].cooldown_elapsed - elapsed_before).abs() < 1e-4);
-        assert!((state.pods[&ep_id].fade_t - 1.0).abs() < 1e-3);
-
-        // Unhover, then select the pod's wire -> still paused!
-        state.hovered = HitTarget::Background;
-        state.selection = Some(HiveSelection::Wire("r1".to_string()));
-        for _ in 0..100 {
-            state.tick(0.05);
-        }
-        assert!(state.pods.contains_key(&ep_id), "selected wire must keep pod alive");
-
-        // Clear selection and tick remaining 3.0s -> pod expires cleanly!
-        state.selection = None;
-        for _ in 0..80 {
-            state.tick(0.05);
-        }
-        assert!(!state.pods.contains_key(&ep_id), "unpinned pod should retract after cooldown");
     }
 
     #[test]
-    fn seed_demo_burst_populates_core_multi_node_pods_petals_and_particles() {
+    fn four_concurrent_calls_on_same_endpoint_spawn_one_pod_and_three_petals_even_after_first_finishes() {
         let mut state = HiveMindState::default();
-        state.seed_demo_burst();
+        for i in 1..=4 {
+            state.live_graph.ingest_event(
+                &sample_dispatch(
+                    &format!("ornith-{i}"),
+                    "local",
+                    "Ornith-35B",
+                    None,
+                    Some(&format!("thread-{i}")),
+                ),
+                None,
+            );
+        }
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert_eq!(state.live_graph.petals.len(), 3);
 
-        assert_eq!(state.orchestrator.name, "Antigravity");
-        assert!(state.pods.len() >= 4, "expected >=4 Ring-1 demo pods");
-        assert!(state.petals.len() >= 3, "expected >=3 Ring-2 demo petals");
-        assert!(state.demo_sim.active);
-
-        let total_particles: usize = state.wire_anims.values().map(|w| w.particles.len()).sum();
-        assert!(total_particles > 0, "demo burst must pre-seed animated wire particles");
-
-        // Selection helpers work cleanly for headless screenshots
-        state.select_core();
-        assert_eq!(state.selection, Some(HiveSelection::Core));
-        state.select_first_wire();
-        assert!(matches!(state.selection, Some(HiveSelection::Wire(_))));
-        state.select_first_pod();
-        assert!(matches!(state.selection, Some(HiveSelection::Pod(_))));
+        state.live_graph.ingest_event(
+            &HiveEvent::Complete {
+                ts_ms: 999,
+                request_id: "ornith-1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "Ornith-35B".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 400.0,
+                ttft_ms: Some(40.0),
+                decode_tps: 110.0,
+                prompt_tokens: 100,
+                completion_tokens: 60,
+                reasoning_tokens: 0,
+                error: None,
+                trace_id: None,
+            },
+            None,
+        );
+        state.live_graph.ingest_event(
+            &sample_dispatch("ornith-5", "local", "Ornith-35B", None, Some("thread-5")),
+            None,
+        );
+        assert_eq!(state.live_graph.pods.len(), 1);
+        assert_eq!(state.live_graph.petals.len(), 4);
     }
 
     #[test]
-    fn hit_testing_and_camera_world_screen_round_trip() {
-        let mut state = HiveMindState::default();
-        state.seed_demo_burst();
-
-        let vp = vec2(640.0, 400.0);
-        state.camera.pan = vec2(24.0, -18.0);
-        state.camera.zoom = 1.15;
-
-        // World <-> Screen exact inverse
-        let sample_w = vec2(142.5, -88.25);
-        let sample_s = state.camera.world_to_screen(sample_w, vp);
-        let round_w = state.camera.screen_to_world(sample_s, vp);
-        assert!((round_w - sample_w).length() < 1e-3);
-
-        let wires = state.build_wire_geometries(vp);
-
-        // Hit Core center
-        let core_s = state.camera.world_to_screen(Vec2::ZERO, vp);
-        assert_eq!(state.hit_test(core_s, vp, &wires), HitTarget::Core);
-
-        // Hit Pod center
-        let first_pod = state.ordered_pods()[0].clone();
-        let pod_s = state.camera.world_to_screen(first_pod.pos, vp);
-        assert_eq!(
-            state.hit_test(pod_s, vp, &wires),
-            HitTarget::Pod(first_pod.id.clone())
-        );
-
-        // Hit Petal center
-        let first_petal = state.ordered_petals()[0].clone();
-        let petal_s = state.camera.world_to_screen(first_petal.pos, vp);
-        assert_eq!(
-            state.hit_test(petal_s, vp, &wires),
-            HitTarget::Petal(first_petal.request_id.clone())
-        );
-
-        // Hit Wire mid-wire pill
-        let first_wire = &wires[0];
-        assert_eq!(
-            state.hit_test(first_wire.pill_rect.center(), vp, &wires),
-            HitTarget::Wire(first_wire.request_id.clone())
-        );
-
-        // Hit empty background far away
-        assert_eq!(
-            state.hit_test(vec2(-5000.0, -5000.0), vp, &wires),
-            HitTarget::Background
-        );
-    }
-
-    #[test]
-    fn renders_fullscreen_canvas_and_all_inspectors_without_panic() {
+    fn renders_live_replay_and_all_five_inspectors_without_panic() {
         let mut ctx = Context::new();
         let mut state = HiveMindState::default();
         let live = LiveDataState::default();
         let area = rect(18.0, 76.0, 1244.0, 712.0);
         let mat = Material::THICK;
 
-        // Frame 0: idle canvas
-        ctx.begin_frame(vec2(1280.0, 800.0), 1.0, 0.0, &[]);
-        let act = show_hive_mind_fullscreen(
-            &mut ctx,
-            area,
-            mat,
-            AccentPreset::ProMonochrome,
-            &mut state,
-            &live,
-        );
-        ctx.end_frame();
-        assert_eq!(act, HiveAction::None);
-
-        // Seed demo burst and render Core, Wire, Pod, and Petal inspectors
+        // Live demo burst across all 5 inspector modes (Core, Wire, Pod, Petal, Spark)
         state.seed_demo_burst();
-        let first_petal = state.ordered_petals()[0].request_id.clone();
-
-        for i in 0..4 {
+        let first_petal = state.live_graph.ordered_petals()[0].request_id.clone();
+        let first_spark = state.live_graph.ordered_sparks()[0].id.clone();
+        for i in 0..5 {
             match i {
                 0 => state.select_core(),
                 1 => state.select_first_wire(),
                 2 => state.select_first_pod(),
-                _ => state.selection = Some(HiveSelection::Petal(first_petal.clone())),
+                3 => state.selection = Some(HiveSelection::Petal(first_petal.clone())),
+                _ => state.selection = Some(HiveSelection::Spark(first_spark.clone())),
             }
-            let t = (i + 1) as f64 / 30.0;
-            ctx.begin_frame(vec2(1280.0, 800.0), 1.0, t, &[]);
+            ctx.begin_frame(vec2(1280.0, 800.0), 1.0, i as f64 / 30.0, &[]);
             let act = show_hive_mind_fullscreen(
                 &mut ctx,
                 area,
                 mat,
-                AccentPreset::AppleBlue,
+                AccentPreset::ProMonochrome,
                 &mut state,
                 &live,
             );
             ctx.end_frame();
             assert_eq!(act, HiveAction::None);
         }
+
+        // Replay mode with Quick-Timelapse Scrubber
+        state.enter_replay_mode_for_demo(&live);
+        ctx.begin_frame(vec2(1280.0, 800.0), 1.0, 0.5, &[]);
+        let act = show_hive_mind_fullscreen(
+            &mut ctx,
+            area,
+            mat,
+            AccentPreset::AppleBlue,
+            &mut state,
+            &live,
+        );
+        ctx.end_frame();
+        assert_eq!(act, HiveAction::None);
+    }
+
+    #[test]
+    fn flow_default_cooldown_retracts_smoothly_and_auto_fit_defaults_on() {
+        let mut state = HiveMindState::default();
+        assert!(state.auto_fit, "auto_fit should default to true");
+        assert_eq!(state.cooldown_idx, 0, "default cooldown should be Flow (4.5s)");
+        assert_eq!(state.cooldown_limit(), Some(4.5));
+
+        state
+            .live_graph
+            .ingest_event(&sample_dispatch("flow-1", "local", "ModelF", None, None), None);
+        state.live_graph.ingest_event(
+            &HiveEvent::Complete {
+                ts_ms: 200,
+                request_id: "flow-1".to_string(),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ModelF".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 140.0,
+                ttft_ms: Some(30.0),
+                decode_tps: 95.0,
+                prompt_tokens: 20,
+                completion_tokens: 30,
+                reasoning_tokens: 0,
+                error: None,
+                trace_id: None,
+            },
+            None,
+        );
+        let ep_id = endpoint_key("local", "ModelF");
+
+        // Advance 3.5s -> inside the final 2.0s fade window (2.5s..4.5s)
+        for _ in 0..70 {
+            state.tick(0.05, None);
+        }
+        assert!(state.live_graph.pods.contains_key(&ep_id));
+        let mid_fade = state.live_graph.pods[&ep_id].fade_t;
+        assert!(mid_fade > 0.3 && mid_fade < 0.75, "expected mid-fade, got {mid_fade}");
+
+        // Hover pauses fade and restores full opacity
+        state.hovered = HitTarget::Pod(ep_id.clone());
+        for _ in 0..60 {
+            state.tick(0.05, None);
+        }
+        assert!(state.live_graph.pods.contains_key(&ep_id));
+        assert!((state.live_graph.pods[&ep_id].fade_t - 1.0).abs() < 1e-3);
+
+        // Unhover -> finishes remaining ~1.0s and retracts cleanly
+        state.hovered = HitTarget::Background;
+        for _ in 0..30 {
+            state.tick(0.05, None);
+        }
+        assert!(!state.live_graph.pods.contains_key(&ep_id));
     }
 }

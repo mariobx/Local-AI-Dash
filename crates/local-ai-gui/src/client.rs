@@ -9,9 +9,10 @@ use futures_util::StreamExt;
 use local_ai_core::{
     BackendKind, BenchmarkRecord, BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse,
     CodingEvalSummary, CodingEvalsResponse, DashboardSnapshot, HistoryBucket, HistoryResponse,
-    HiveEvent, HiveOrchestratorState, HiveRunSummary, HiveSnapshotResponse, ModelActionRequest,
-    ModelActionResponse, RemoteNodeStatus, StreamEvent, TraceAnalyticsResponse,
-    TraceDetailResponse, TraceFilter, TracePruneResponse, TracesListResponse,
+    HiveEvent, HiveOrchestratorState, HiveRunSummary, HiveSnapshotResponse, LlmSpanSummary,
+    ModelActionRequest, ModelActionResponse, RemoteNodeStatus, StreamEvent,
+    TraceAnalyticsResponse, TraceDetailResponse, TraceFilter, TracePruneResponse,
+    TracesListResponse,
 };
 use rust_glass::Waker;
 use tokio::sync::mpsc;
@@ -86,6 +87,12 @@ pub struct LiveDataState {
     pub hive_last_seq: u64,
     /// Active peer daemon names whose WebSockets are currently aggregated into the Hive.
     pub hive_connected_peers: Vec<String>,
+    /// Chronologically ascending historical trace spans loaded for Hive Mind timelapse replay.
+    pub hive_replay_spans: Vec<LlmSpanSummary>,
+    /// Whether a Hive Mind timelapse replay trace fetch is currently in flight.
+    pub hive_replay_loading: bool,
+    /// Monotonic generation bumped whenever `hive_replay_spans` is refreshed or cleared.
+    pub hive_replay_gen: u64,
 }
 
 impl Default for LiveDataState {
@@ -122,6 +129,9 @@ impl Default for LiveDataState {
             hive_events: VecDeque::new(),
             hive_last_seq: 0,
             hive_connected_peers: Vec::new(),
+            hive_replay_spans: Vec::new(),
+            hive_replay_loading: false,
+            hive_replay_gen: 0,
         }
     }
 }
@@ -161,6 +171,9 @@ pub enum ClientCommand {
     PruneTraces {
         retention_days: Option<u32>,
         max_rows: Option<usize>,
+    },
+    FetchReplayTraces {
+        since_ms: i64,
     },
     RefreshNow,
     Shutdown,
@@ -954,6 +967,7 @@ async fn run_quick_prompt_task(
 struct HiveSharedContext {
     http: reqwest::Client,
     primary_epoch: Arc<AtomicU64>,
+    replay_req_seq: Arc<AtomicU64>,
     state: Arc<Mutex<LiveDataState>>,
     seen_primary_corrs: Arc<Mutex<HashMap<String, Instant>>>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -1304,6 +1318,61 @@ async fn hydrate_peer_hive_state(
     }
 }
 
+async fn fetch_replay_traces_task(
+    ctx: HiveSharedContext,
+    base_url: String,
+    since_ms: i64,
+    epoch: u64,
+    req_seq: u64,
+) {
+    if ctx.primary_epoch.load(Ordering::Acquire) != epoch
+        || ctx.replay_req_seq.load(Ordering::Acquire) != req_seq
+    {
+        return;
+    }
+    if let Ok(mut g) = ctx.state.lock() {
+        g.hive_replay_loading = true;
+    }
+    wake_ui(&ctx.waker);
+
+    let url = build_query_url(
+        &format!("{base_url}/api/v1/traces"),
+        &[
+            ("since_ms", since_ms.to_string()),
+            ("limit", "250".to_string()),
+        ],
+    );
+    let fetched = match ctx.http.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            resp.json::<TracesListResponse>().await.ok().map(|mut list| {
+                list.spans.sort_by_key(|s| s.started_at_ms);
+                list.spans
+            })
+        }
+        _ => None,
+    };
+
+    if ctx.primary_epoch.load(Ordering::Acquire) != epoch
+        || ctx.replay_req_seq.load(Ordering::Acquire) != req_seq
+    {
+        return;
+    }
+
+    if let Ok(mut g) = ctx.state.lock() {
+        if ctx.primary_epoch.load(Ordering::Acquire) != epoch
+            || ctx.replay_req_seq.load(Ordering::Acquire) != req_seq
+        {
+            return;
+        }
+        if let Some(spans) = fetched {
+            g.hive_replay_spans = spans;
+            g.hive_replay_gen = g.hive_replay_gen.saturating_add(1);
+        }
+        g.hive_replay_loading = false;
+    }
+    wake_ui(&ctx.waker);
+}
+
 struct PeerConnectionGuard {
     peer_name: String,
     epoch: u64,
@@ -1621,9 +1690,11 @@ async fn worker_loop(
     let seen_primary_corrs: Arc<Mutex<HashMap<String, Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let primary_epoch = Arc::new(AtomicU64::new(0));
+    let replay_req_seq = Arc::new(AtomicU64::new(0));
     let hive_ctx = HiveSharedContext {
         http: http.clone(),
         primary_epoch: Arc::clone(&primary_epoch),
+        replay_req_seq: Arc::clone(&replay_req_seq),
         state: Arc::clone(&state),
         seen_primary_corrs: Arc::clone(&seen_primary_corrs),
         waker: Arc::clone(&waker),
@@ -1822,6 +1893,18 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
+                                Some(ClientCommand::FetchReplayTraces { since_ms }) => {
+                                    let req_seq = replay_req_seq
+                                        .fetch_add(1, Ordering::AcqRel)
+                                        .wrapping_add(1);
+                                    tokio::spawn(fetch_replay_traces_task(
+                                        hive_ctx.clone(),
+                                        base_url.clone(),
+                                        since_ms,
+                                        current_epoch,
+                                        req_seq,
+                                    ));
+                                }
                                 Some(ClientCommand::RefreshNow) => {
                                     fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
                                     peer_mgr.sync_from_state(&base_url, current_epoch, &hive_ctx);
@@ -1913,6 +1996,19 @@ async fn worker_loop(
                     }
                     Some(ClientCommand::FetchTraceAnalytics(next_win)) => {
                         trace_window = next_win;
+                    }
+                    Some(ClientCommand::FetchReplayTraces { since_ms }) => {
+                        let req_seq = replay_req_seq
+                            .fetch_add(1, Ordering::AcqRel)
+                            .wrapping_add(1);
+                        let ep = primary_epoch.load(Ordering::Acquire);
+                        tokio::spawn(fetch_replay_traces_task(
+                            hive_ctx.clone(),
+                            base_url.clone(),
+                            since_ms,
+                            ep,
+                            req_seq,
+                        ));
                     }
                     Some(ClientCommand::FetchTraceDetail(_))
                     | Some(ClientCommand::ExportTraces { .. })
@@ -2028,6 +2124,9 @@ fn reset_for_node(
         g.hive_events.clear();
         g.hive_connected_peers.clear();
         g.hive_hydration_gen = g.hive_hydration_gen.saturating_add(1);
+        g.hive_replay_spans.clear();
+        g.hive_replay_loading = false;
+        g.hive_replay_gen = g.hive_replay_gen.saturating_add(1);
         g.connected = false;
         g.last_error = Some("Connecting…".to_string());
     }
@@ -3078,5 +3177,185 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(switched, "SwitchNode did not reset and re-hydrate Hive state cleanly");
+    }
+
+    fn make_replay_span(span_id: &str, started_at_ms: i64) -> LlmSpanSummary {
+        LlmSpanSummary {
+            span_id: span_id.to_string(),
+            trace_id: format!("trace-{span_id}"),
+            parent_span_id: None,
+            span_name: "chat.completions".to_string(),
+            span_kind: "LLM".to_string(),
+            project_name: "local-ai-dash".to_string(),
+            started_at_ms,
+            ended_at_ms: started_at_ms + 500,
+            latency_ms: 500.0,
+            ttft_ms: Some(45.0),
+            decode_tps: Some(52.0),
+            node: "local".to_string(),
+            provider: "unsloth".to_string(),
+            model: "qwen3-coder".to_string(),
+            asked_model: "qwen3-coder".to_string(),
+            status_code: Some(200),
+            status_ok: true,
+            error_message: None,
+            prompt_tokens: 120,
+            completion_tokens: 80,
+            reasoning_tokens: 0,
+            total_tokens: 200,
+            has_reasoning: false,
+            has_tool_calls: false,
+            source: "proxy".to_string(),
+            input_preview: "hello".to_string(),
+            output_preview: "world".to_string(),
+        }
+    }
+
+    #[test]
+    fn fetch_replay_traces_sorts_ascending_handles_404_and_resets_on_switch() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (ok_addr, err_addr, _tasks) = rt.block_on(async {
+            let ok_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ok");
+            let ok_addr = ok_listener.local_addr().expect("ok addr");
+
+            let err_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind 404");
+            let err_addr = err_listener.local_addr().expect("err addr");
+
+            let replay_resp = serde_json::to_string(&TracesListResponse {
+                total: 3,
+                limit: 250,
+                offset: 0,
+                spans: vec![
+                    make_replay_span("s-late", 3000),
+                    make_replay_span("s-early", 1000),
+                    make_replay_span("s-mid", 2000),
+                ],
+                facets: local_ai_core::TraceFacets::default(),
+            })
+            .expect("serialize replay traces");
+
+            let t_ok = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = ok_listener.accept().await else {
+                        break;
+                    };
+                    let body = replay_resp.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        if first_line.starts_with("GET /api/v1/traces?since_ms=12345&limit=250 ") {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let t_err = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = err_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf).await;
+                        let resp =
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            (ok_addr, err_addr, (t_ok, t_err))
+        });
+
+        let state = Arc::new(Mutex::new(LiveDataState::default()));
+        let seen_primary_corrs = Arc::new(Mutex::new(HashMap::new()));
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let primary_epoch = Arc::new(AtomicU64::new(1));
+        let replay_req_seq = Arc::new(AtomicU64::new(1));
+        let ctx = HiveSharedContext {
+            http: reqwest::Client::new(),
+            primary_epoch: Arc::clone(&primary_epoch),
+            replay_req_seq: Arc::clone(&replay_req_seq),
+            state: Arc::clone(&state),
+            seen_primary_corrs: Arc::clone(&seen_primary_corrs),
+            waker: Arc::clone(&waker),
+        };
+
+        // 1. Successful fetch sorts chronologically ascending and bumps hive_replay_gen.
+        rt.block_on(fetch_replay_traces_task(
+            ctx.clone(),
+            format!("http://{ok_addr}"),
+            12345,
+            1,
+            1,
+        ));
+        {
+            let g = state.lock().expect("lock");
+            assert!(!g.hive_replay_loading);
+            assert_eq!(g.hive_replay_gen, 1);
+            let ids: Vec<&str> = g.hive_replay_spans.iter().map(|s| s.span_id.as_str()).collect();
+            assert_eq!(ids, vec!["s-early", "s-mid", "s-late"]);
+        }
+
+        // 2. 404 clears hive_replay_loading cleanly without crashing or bumping gen.
+        replay_req_seq.store(2, Ordering::Release);
+        rt.block_on(fetch_replay_traces_task(
+            ctx.clone(),
+            format!("http://{err_addr}"),
+            12345,
+            1,
+            2,
+        ));
+        {
+            let g = state.lock().expect("lock");
+            assert!(!g.hive_replay_loading);
+            assert_eq!(g.hive_replay_gen, 1);
+            assert_eq!(g.hive_replay_spans.len(), 3);
+        }
+
+        // 3. Stale epoch fetch is ignored.
+        primary_epoch.store(2, Ordering::Release);
+        replay_req_seq.store(3, Ordering::Release);
+        rt.block_on(fetch_replay_traces_task(
+            ctx,
+            format!("http://{ok_addr}"),
+            12345,
+            1,
+            3,
+        ));
+        {
+            let g = state.lock().expect("lock");
+            assert_eq!(g.hive_replay_gen, 1);
+        }
+
+        // 4. reset_for_node clears replay spans, resets loading, and bumps hive_replay_gen.
+        if let Ok(mut g) = state.lock() {
+            g.hive_replay_loading = true;
+        }
+        reset_for_node(
+            &state,
+            &seen_primary_corrs,
+            &waker,
+            "NYX".to_string(),
+            "http://100.115.136.49:11435".to_string(),
+        );
+        {
+            let g = state.lock().expect("lock");
+            assert!(g.hive_replay_spans.is_empty());
+            assert!(!g.hive_replay_loading);
+            assert_eq!(g.hive_replay_gen, 2);
+        }
     }
 }

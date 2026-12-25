@@ -36,14 +36,7 @@ fn main() -> Result<(), String> {
         if let Some(tab) = tab_val {
             match tab.trim().to_ascii_lowercase().as_str() {
                 "slots" | "0" => app.set_tab(0),
-                "hive" | "hivemind" | "hive-mind" | "peek" | "1" => {
-                    app.set_tab(1);
-                    app.set_peek_hive_mode(true);
-                }
-                "reader" | "peek-reader" => {
-                    app.set_tab(1);
-                    app.set_peek_hive_mode(false);
-                }
+                "hive" | "hivemind" | "hive-mind" | "peek" | "1" => app.set_tab(1),
                 "performance" | "perf" | "2" => app.set_tab(2),
                 "models" | "settings" | "providers" | "3" => app.set_tab(3),
                 "benchmarks" | "bench" | "4" => app.set_tab(4),

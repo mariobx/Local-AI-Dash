@@ -9,8 +9,8 @@ use crate::fleet_strip::draw_fleet_strip;
 use crate::theme::{
     BG_ACTIVE, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, BORDER_SUBTLE, DOT_BAD,
     DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    backend_short_label, draw_rfc_pill, draw_rfc_pill_at, format_gb, format_tps,
-    slot_status_label, truncate_chars,
+    backend_short_label, draw_glass_card_frame, draw_rfc_pill, draw_rfc_pill_at, format_gb,
+    format_tps, slot_status_label, truncate_chars,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -459,8 +459,7 @@ fn rfc_card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
     if prev_h > 0.0 {
         let card_rect = Rect::from_min_size(start, vec2(w, prev_h));
         let mut p = ui.painter();
-        p.fill(card_rect, 12.0, BG_SURFACE);
-        p.stroke(card_rect, 12.0, 1.0, BORDER);
+        draw_glass_card_frame(&mut p, card_rect, 12.0, false);
     }
     let inner = Rect {
         min: start + vec2(pad_x, pad_y),
@@ -498,8 +497,7 @@ fn draw_rfc_kpi_pill(
     let w = (content_w + 22.0).max(76.0);
     let r = ui.allocate(vec2(w, 36.0));
     let mut p = ui.painter();
-    p.fill(r, 8.0, BG_SURFACE);
-    p.stroke(r, 8.0, 1.0, if strong { BORDER_STRONG } else { BORDER });
+    draw_glass_card_frame(&mut p, r, 8.0, strong);
     let lx = r.min.x + 11.0;
     p.text(vec2(lx, r.min.y + 4.5), &l_lay, TEXT_MUTED);
     let mut vx = lx;

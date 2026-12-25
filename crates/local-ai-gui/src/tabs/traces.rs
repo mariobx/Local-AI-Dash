@@ -16,8 +16,8 @@ use crate::client::{ClientCommand, LiveDataState};
 use crate::theme::{
     BG_ACTIVE, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, BORDER_SUBTLE, DOT_BAD,
     DOT_IDLE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_BLUE, SEMANTIC_PURPLE, SEMANTIC_TEAL,
-    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_rfc_pill, draw_rfc_pill_at, format_tps,
-    truncate_chars,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, draw_glass_card_frame, draw_rfc_pill,
+    draw_rfc_pill_at, format_tps, truncate_chars,
 };
 
 const WINDOW_LABELS: [&str; 4] = ["1H", "24H", "7D", "ALL"];
@@ -1783,8 +1783,7 @@ fn rfc_card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
     if prev_h > 0.0 {
         let card_rect = Rect::from_min_size(start, vec2(w, prev_h));
         let mut p = ui.painter();
-        p.fill(card_rect, 12.0, BG_SURFACE);
-        p.stroke(card_rect, 12.0, 1.0, BORDER);
+        draw_glass_card_frame(&mut p, card_rect, 12.0, false);
     }
     let inner = Rect {
         min: start + vec2(pad_x, pad_y),

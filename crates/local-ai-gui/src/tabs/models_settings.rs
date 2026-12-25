@@ -14,8 +14,8 @@ use crate::client::{ClientCommand, NodeTarget};
 use crate::theme::{
     AccentPreset, BG_ACTIVE, BG_BLACK, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
     BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_PURPLE,
-    SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, backend_short_label, draw_rfc_pill,
-    draw_rfc_pill_at, format_gb, truncate_chars,
+    SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, backend_short_label,
+    draw_glass_card_frame, draw_rfc_pill, draw_rfc_pill_at, format_gb, truncate_chars,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1769,8 +1769,7 @@ fn rfc_card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
     if prev_h > 0.0 {
         let card_rect = Rect::from_min_size(start, vec2(w, prev_h));
         let mut p = ui.painter();
-        p.fill(card_rect, 12.0, BG_SURFACE);
-        p.stroke(card_rect, 12.0, 1.0, BORDER);
+        draw_glass_card_frame(&mut p, card_rect, 12.0, false);
     }
     let inner = Rect {
         min: start + vec2(pad_x, pad_y),
