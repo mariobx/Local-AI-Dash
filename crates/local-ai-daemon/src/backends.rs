@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use futures_util::future::join_all;
 use local_ai_core::{
     AppConfig, BackendHealth, BackendKind, BackendProbeState, BackendProbes, ModelRegistry,
-    ModelSlotInfo, ModelType, RemoteNode, RemoteNodeStatus, SecretString, SlotResidencyStatus,
-    UnifiedModelInfo,
+    ModelSlotInfo, ModelType, RemoteNode, RemoteNodeStatus, RemoteProtocol, SecretString,
+    SlotResidencyStatus, UnifiedModelInfo,
 };
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -632,23 +632,65 @@ async fn probe_single_remote_node(
     node: &RemoteNode,
     api_key: Option<&SecretString>,
 ) -> (bool, f64, Vec<String>, Option<String>) {
-    let base = node.api_base_url();
-    if base.is_empty() {
-        return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
-    }
-    let models_url = format!("{base}/v1/models");
+    let protocol = node.effective_protocol();
+    let (models_url, req, strip_models_prefix) = match protocol {
+        RemoteProtocol::OpenAi => {
+            let url = node.openai_endpoint_url("/models");
+            if url.is_empty() {
+                return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
+            }
+            let lower = url.to_ascii_lowercase();
+            let mut rb = client.get(&url);
+            // Send anti-loop probe header only to plain HTTP LAN/Tailscale peers, never
+            // external HTTPS cloud providers whose WAFs may reject unknown custom headers.
+            if lower.starts_with("http://") {
+                rb = rb.header(REMOTE_PROBE_HEADER, "1");
+            }
+            let strip_prefix = lower.contains("generativelanguage.googleapis.com")
+                || lower.contains("/v1beta/openai/");
+            (url, apply_auth(rb, api_key), strip_prefix)
+        }
+        RemoteProtocol::Anthropic => {
+            let base = node.api_base_url();
+            if base.is_empty() {
+                return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
+            }
+            let url = format!("{base}/v1/models");
+            let mut rb = client.get(&url).header("anthropic-version", "2023-06-01");
+            if let Some(key) = api_key
+                && !key.is_empty()
+            {
+                rb = rb.header("x-api-key", key.expose());
+            }
+            (url, rb, false)
+        }
+        RemoteProtocol::Gemini => {
+            let base = node.api_base_url();
+            let root = base
+                .strip_suffix("/v1beta/openai")
+                .or_else(|| base.strip_suffix("/v1beta"))
+                .unwrap_or(&base)
+                .trim_end_matches('/');
+            if root.is_empty() {
+                return (false, 0.0, Vec::new(), Some("empty node url".to_string()));
+            }
+            let url = format!("{root}/v1beta/models");
+            let mut rb = client.get(&url);
+            if let Some(key) = api_key
+                && !key.is_empty()
+            {
+                rb = rb.header("x-goog-api-key", key.expose());
+            }
+            (url, rb, true)
+        }
+    };
+    let _ = &models_url;
     let start = Instant::now();
-    let req = apply_auth(
-        client
-            .get(&models_url)
-            .header(REMOTE_PROBE_HEADER, "1"),
-        api_key,
-    );
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
             let latency_ms = round_2(start.elapsed().as_secs_f64() * 1000.0);
             let body = resp.json::<Value>().await.unwrap_or(Value::Null);
-            let models = parse_remote_models_payload(&body);
+            let models = parse_remote_models_payload(&body, strip_models_prefix);
             (true, latency_ms, models, None)
         }
         Ok(resp) => {
@@ -674,9 +716,10 @@ async fn probe_single_remote_node(
     }
 }
 
-/// Parses a remote `/v1/models` payload while filtering out already-proxied transitive peer
-/// models (preventing mutual `PeerA <-> PeerB` model-list amplification loops) and deduplicating.
-fn parse_remote_models_payload(body: &Value) -> Vec<String> {
+/// Parses a remote `/v1/models` (or Gemini `/v1beta/models`) payload while filtering out
+/// already-proxied transitive peer models (preventing mutual `PeerA <-> PeerB` model-list
+/// amplification loops) and deduplicating.
+fn parse_remote_models_payload(body: &Value, strip_models_prefix: bool) -> Vec<String> {
     let items = body
         .get("data")
         .and_then(Value::as_array)
@@ -709,7 +752,7 @@ fn parse_remote_models_payload(body: &Value) -> Vec<String> {
         {
             continue;
         }
-        let Some(id) = item
+        let Some(raw_id) = item
             .get("id")
             .or_else(|| item.get("name"))
             .or_else(|| item.get("model"))
@@ -717,6 +760,11 @@ fn parse_remote_models_payload(body: &Value) -> Vec<String> {
             .map(str::trim)
         else {
             continue;
+        };
+        let id = if strip_models_prefix {
+            raw_id.strip_prefix("models/").unwrap_or(raw_id).trim()
+        } else {
+            raw_id
         };
         if id.is_empty() || ModelRegistry::is_auxiliary_artifact(id) {
             continue;
@@ -1625,12 +1673,32 @@ mod tests {
                 {"id": "mmproj-BF16.gguf", "owned_by": "llama-server"}
             ]
         });
-        let models = parse_remote_models_payload(&payload);
+        let models = parse_remote_models_payload(&payload, false);
         assert_eq!(
             models,
             vec![
                 "gemma-4-26B-A4B-it".to_string(),
                 "ornith-ai/Ornith-1.5-122B".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_remote_models_strips_gemini_models_prefix() {
+        let payload = serde_json::json!({
+            "models": [
+                {"name": "models/gemini-2.5-pro"},
+                {"name": "models/gemini-2.5-flash"},
+                {"name": "gemini-2.0-flash"}
+            ]
+        });
+        let models = parse_remote_models_payload(&payload, true);
+        assert_eq!(
+            models,
+            vec![
+                "gemini-2.5-pro".to_string(),
+                "gemini-2.5-flash".to_string(),
+                "gemini-2.0-flash".to_string(),
             ]
         );
     }

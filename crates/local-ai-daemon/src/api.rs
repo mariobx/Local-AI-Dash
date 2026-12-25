@@ -13,9 +13,10 @@ use bytes::Bytes;
 use local_ai_core::{
     BackendKind, BenchmarkRecord, BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse,
     CodingEvalAppendResponse, CodingEvalRecord, CodingEvalsResponse, DashboardSnapshot,
-    HistoryResponse, HistoryWindow, ModelActionRequest, ModelActionResponse, ModelRegistry,
-    ModelType, RouteDecision, StreamEvent, TraceFilter, TracePruneResponse, append_coding_eval,
-    scan_folder_readiness,
+    HistoryResponse, HistoryWindow, HiveEvent, HiveEventIngestRequest, HiveEventIngestResponse,
+    HiveSnapshotResponse, ModelActionRequest, ModelActionResponse, ModelRegistry, ModelType,
+    ProvidersResponse, RouteDecision, StreamEvent, TraceFilter, TracePruneResponse,
+    append_coding_eval, evaluate_provider_statuses, scan_folder_readiness,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -25,8 +26,8 @@ use crate::backends::{
     ModelActionErrorKind, backend_base_url, load_model, unload_model,
 };
 use crate::benchmark::{BenchmarkConfig, run_streaming_benchmark};
-use crate::otlp::parse_otlp_traces_http;
-use crate::state::{DaemonState, now_epoch};
+use crate::otlp::{hive_events_from_span, parse_otlp_traces_http};
+use crate::state::{DaemonState, now_epoch, now_epoch_ms};
 
 const DEFAULT_HISTORY_WINDOW: &str = "15m";
 const DEFAULT_MAX_POINTS: usize = 300;
@@ -52,14 +53,50 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/traces/export", get(export_traces_handler))
         .route("/api/v1/traces/prune", delete(prune_traces_handler))
         .route("/api/v1/traces/{trace_id}", get(trace_detail_handler))
+        .route("/api/v1/hive/state", get(hive_state_handler))
+        .route("/api/v1/hive/events", post(ingest_hive_event_handler))
         .route("/api/v1/models/load", post(load_model_handler))
         .route("/api/v1/models/unload", post(unload_model_handler))
         .route("/api/v1/benchmarks/run", post(run_benchmark_handler))
+        .route("/api/v1/providers", get(providers_handler))
         .route("/api/v1/stream", get(stream_ws_handler))
+}
+
+async fn providers_handler(State(state): State<Arc<DaemonState>>) -> Json<ProvidersResponse> {
+    let gateway_url = format!("http://127.0.0.1:{}", state.config.port);
+    Json(evaluate_provider_statuses(&state.config, &gateway_url))
 }
 
 async fn snapshot_handler(State(state): State<Arc<DaemonState>>) -> Json<DashboardSnapshot> {
     Json(state.current_snapshot().await)
+}
+
+async fn hive_state_handler(State(state): State<Arc<DaemonState>>) -> Json<HiveSnapshotResponse> {
+    Json(state.hive_snapshot())
+}
+
+async fn ingest_hive_event_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<HiveEventIngestRequest>,
+) -> Response {
+    let now_ms = now_epoch_ms();
+    let fallback_req_id = format!("hive-ext-{}", state.next_request_id());
+    match req.into_event(now_ms, &fallback_req_id) {
+        Ok(event) => {
+            let kind = event.kind_str().to_string();
+            state.record_hive_event(event);
+            (
+                StatusCode::OK,
+                Json(HiveEventIngestResponse { ok: true, kind }),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -808,6 +845,8 @@ async fn ingest_otlp_traces_handler(
 
     let accepted = spans.len();
     if !spans.is_empty() {
+        let hive_pairs: Vec<(HiveEvent, HiveEvent)> =
+            spans.iter().map(hive_events_from_span).collect();
         let store = Arc::clone(&state.store);
         let res = tokio::task::spawn_blocking(move || {
             let mut guard = store
@@ -817,7 +856,12 @@ async fn ingest_otlp_traces_handler(
         })
         .await;
         match res {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                for (dispatch, complete) in hive_pairs {
+                    state.record_hive_event(dispatch);
+                    state.record_hive_event(complete);
+                }
+            }
             Ok(Err(err)) => {
                 warn!(error = %err, "failed to store ingested OTLP spans");
                 return (

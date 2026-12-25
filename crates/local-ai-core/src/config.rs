@@ -76,6 +76,33 @@ impl FromStr for WakeLockMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteProtocol {
+    #[default]
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+impl RemoteProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteNode {
     pub name: String,
@@ -84,6 +111,8 @@ pub struct RemoteNode {
     pub ephemeral: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub protocol: RemoteProtocol,
 }
 
 impl RemoteNode {
@@ -96,6 +125,40 @@ impl RemoteNode {
             stripped.trim_end_matches('/').to_string()
         } else {
             trimmed.to_string()
+        }
+    }
+
+    /// Builds an OpenAI-compatible sub-path URL (e.g. `"/chat/completions"` or `"/models"`),
+    /// preserving custom non-`/v1` API roots like Google Gemini's `/v1beta/openai`.
+    pub fn openai_endpoint_url(&self, sub_path: &str) -> String {
+        let sub = sub_path.trim_start_matches('/');
+        let trimmed = self.url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with("/v1beta/openai") || lower.ends_with("/openai") {
+            format!("{trimmed}/{sub}")
+        } else {
+            let base = self.api_base_url();
+            format!("{base}/v1/{sub}")
+        }
+    }
+
+    /// Returns the inferred protocol, upgrading automatically if a user configures
+    /// `https://api.anthropic.com` without explicitly setting `protocol = "anthropic"`.
+    pub fn effective_protocol(&self) -> RemoteProtocol {
+        if self.protocol != RemoteProtocol::OpenAi {
+            return self.protocol;
+        }
+        let lower = self.url.trim().to_ascii_lowercase();
+        if lower.contains("api.anthropic.com") {
+            RemoteProtocol::Anthropic
+        } else if lower.contains("generativelanguage.googleapis.com") && !lower.contains("/openai")
+        {
+            RemoteProtocol::Gemini
+        } else {
+            RemoteProtocol::OpenAi
         }
     }
 }
@@ -112,6 +175,8 @@ struct DynamicNodeFileEntry {
     ephemeral: Option<bool>,
     #[serde(default)]
     api_key_env: Option<String>,
+    #[serde(default)]
+    protocol: RemoteProtocol,
 }
 
 /// Loads read-only dynamic remote nodes from a `local-orch` `nodes.json` file.
@@ -143,6 +208,7 @@ pub fn load_dynamic_nodes(path: &Path) -> Vec<RemoteNode> {
                 url,
                 ephemeral,
                 api_key_env,
+                protocol: e.protocol,
             })
         })
         .collect()
@@ -560,6 +626,7 @@ mod tests {
             url: "http://100.64.0.10:11435/".to_string(),
             ephemeral: false,
             api_key_env: None,
+            protocol: RemoteProtocol::OpenAi,
         });
         cfg.normalize();
         cfg.save(&cfg_path).unwrap();
@@ -753,6 +820,7 @@ api_key_env = "REMOTE_GPU_KEY"
                 url: "http://10.0.0.2:11435".to_string(),
                 ephemeral: false,
                 api_key_env: None,
+                protocol: RemoteProtocol::OpenAi,
             }],
             ..Default::default()
         };

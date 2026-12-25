@@ -6,7 +6,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use local_ai_core::LlmSpanRecord;
+use local_ai_core::{BackendKind, HiveEvent, LlmSpanRecord};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -143,7 +143,7 @@ fn append_utf8_capped(buf: &mut String, piece: &str, max_bytes: usize) {
     }
 }
 
-fn split_inline_think(content: &str) -> (Option<String>, String) {
+pub(crate) fn split_inline_think(content: &str) -> (Option<String>, String) {
     if let Some(start) = content.find("<think>") {
         let after_open = &content[start + "<think>".len()..];
         if let Some(end_rel) = after_open.find("</think>") {
@@ -482,6 +482,14 @@ impl LlmTraceCollector {
             error_message: None,
             emitted: false,
         }
+    }
+
+    pub fn trace_id_hex(&self) -> String {
+        hex_encode(&self.trace_id)
+    }
+
+    pub fn span_id_hex(&self) -> String {
+        hex_encode(&self.span_id)
     }
 
     pub fn set_status(&mut self, status_code: u16) {
@@ -1071,6 +1079,117 @@ impl Drop for LlmTraceCollector {
             self.finish();
         }
     }
+}
+
+// --- OTLP-to-Hive subagent tree correlation ---
+
+fn backend_kind_from_provider(provider: &str) -> BackendKind {
+    let p = provider.trim().to_ascii_lowercase();
+    if p == "unsloth" {
+        BackendKind::Unsloth
+    } else if p == "llama-server" || p == "llama_server" || p == "llamacpp" {
+        BackendKind::LlamaServer
+    } else if p == "strata" {
+        BackendKind::Strata
+    } else if p == "ollama" {
+        BackendKind::Ollama
+    } else {
+        BackendKind::Remote
+    }
+}
+
+fn extract_span_previews(input_messages_json: &str) -> (String, Option<String>) {
+    let Ok(Value::Array(msgs)) = serde_json::from_str::<Value>(input_messages_json) else {
+        return (String::new(), None);
+    };
+    let mut prompt_preview = String::new();
+    let mut system_preview = None;
+    for msg in &msgs {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        let content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+        if (role == "system" || role == "developer")
+            && system_preview.is_none()
+            && !content.trim().is_empty()
+        {
+            system_preview = Some(truncate_utf8(content, 1024));
+        }
+        if role == "user" && !content.trim().is_empty() {
+            prompt_preview = truncate_utf8(content, 4096);
+        }
+    }
+    if prompt_preview.is_empty()
+        && let Some(last) = msgs.last()
+        && let Some(content) = last.get("content").and_then(Value::as_str)
+    {
+        prompt_preview = truncate_utf8(content, 4096);
+    }
+    (prompt_preview, system_preview)
+}
+
+/// Converts an externally ingested OTLP `LlmSpanRecord` into lightweight
+/// `HiveEvent::Dispatch` + `HiveEvent::Complete` events so parent->child agent
+/// trees appear in the live Hive Mind visualizer.
+pub fn hive_events_from_span(span: &LlmSpanRecord) -> (HiveEvent, HiveEvent) {
+    let orchestrator = if span.project_name.trim().is_empty() {
+        "OTLP".to_string()
+    } else {
+        span.project_name.clone()
+    };
+    let node = if span.node.trim().is_empty() {
+        "local".to_string()
+    } else {
+        span.node.clone()
+    };
+    let asked_model = if span.asked_model.trim().is_empty() {
+        span.model.clone()
+    } else {
+        span.asked_model.clone()
+    };
+    let correlation_id = Some(format!("otlp-{}-{}", span.trace_id, span.span_id));
+    let (prompt_preview, system_preview) = extract_span_previews(&span.input_messages_json);
+
+    let dispatch = HiveEvent::Dispatch {
+        ts_ms: span.started_at_ms,
+        request_id: span.span_id.clone(),
+        correlation_id: correlation_id.clone(),
+        parent_request_id: span.parent_span_id.clone(),
+        orchestrator,
+        agent_name: (!span.span_name.trim().is_empty()).then(|| span.span_name.clone()),
+        node: node.clone(),
+        backend: backend_kind_from_provider(&span.provider),
+        model: span.model.clone(),
+        asked_model,
+        task_type: (!span.span_kind.trim().is_empty()).then(|| span.span_kind.clone()),
+        route_reason: Some("otlp_ingest".to_string()),
+        attempt: None,
+        prompt_preview,
+        system_preview,
+        stream: false,
+        trace_id: Some(span.trace_id.clone()),
+        span_id: Some(span.span_id.clone()),
+    };
+
+    let complete = HiveEvent::Complete {
+        ts_ms: span.ended_at_ms.max(span.started_at_ms),
+        request_id: span.span_id.clone(),
+        correlation_id,
+        node,
+        model: span.model.clone(),
+        ok: span.status_ok,
+        status_code: span
+            .status_code
+            .unwrap_or(if span.status_ok { 200 } else { 500 }),
+        latency_ms: span.latency_ms.max(0.0),
+        ttft_ms: span.ttft_ms,
+        decode_tps: span.decode_tps.unwrap_or(0.0).max(0.0),
+        prompt_tokens: span.prompt_tokens,
+        completion_tokens: span.completion_tokens,
+        reasoning_tokens: span.reasoning_tokens,
+        error: span.error_message.clone(),
+        trace_id: Some(span.trace_id.clone()),
+    };
+
+    (dispatch, complete)
 }
 
 // --- Native OTLP/HTTP trace ingest (JSON + zero-dependency Protobuf decoder) ---
@@ -2190,5 +2309,93 @@ mod tests {
         assert!(truncated.len() <= 8);
         assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
         collector.emitted = true;
+    }
+
+    #[test]
+    fn hive_events_from_span_links_parent_child_and_fields() {
+        let span = LlmSpanRecord {
+            span_id: "child-span-1".to_string(),
+            trace_id: "trace-abc".to_string(),
+            parent_span_id: Some("parent-span-0".to_string()),
+            span_name: "DSPy.Verify".to_string(),
+            span_kind: "LLM".to_string(),
+            project_name: "dspy-eval".to_string(),
+            started_at_ms: 1_750_000_001_000,
+            ended_at_ms: 1_750_000_002_500,
+            latency_ms: 1500.0,
+            ttft_ms: Some(120.0),
+            decode_tps: Some(45.0),
+            node: "nyx".to_string(),
+            provider: "remote:nyx".to_string(),
+            model: "demo-model".to_string(),
+            asked_model: "nyx/demo-model".to_string(),
+            status_code: Some(500),
+            status_ok: false,
+            error_message: Some("timeout".to_string()),
+            prompt_tokens: 300,
+            completion_tokens: 75,
+            reasoning_tokens: 15,
+            total_tokens: 375,
+            input_messages_json: serde_json::json!([
+                {"role": "system", "content": "Verify code."},
+                {"role": "user", "content": "Check bounds."}
+            ])
+            .to_string(),
+            output_content: String::new(),
+            reasoning_content: String::new(),
+            tool_calls_json: "[]".to_string(),
+            attributes_json: "{}".to_string(),
+            source: "otlp_ingest".to_string(),
+        };
+
+        let (dispatch, complete) = hive_events_from_span(&span);
+        match dispatch {
+            HiveEvent::Dispatch {
+                request_id,
+                parent_request_id,
+                orchestrator,
+                agent_name,
+                node,
+                prompt_preview,
+                system_preview,
+                trace_id,
+                span_id,
+                ..
+            } => {
+                assert_eq!(request_id, "child-span-1");
+                assert_eq!(parent_request_id.as_deref(), Some("parent-span-0"));
+                assert_eq!(orchestrator, "dspy-eval");
+                assert_eq!(agent_name.as_deref(), Some("DSPy.Verify"));
+                assert_eq!(node, "nyx");
+                assert_eq!(prompt_preview, "Check bounds.");
+                assert_eq!(system_preview.as_deref(), Some("Verify code."));
+                assert_eq!(trace_id.as_deref(), Some("trace-abc"));
+                assert_eq!(span_id.as_deref(), Some("child-span-1"));
+            }
+            other => panic!("expected Dispatch, got {other:?}"),
+        }
+        match complete {
+            HiveEvent::Complete {
+                request_id,
+                ok,
+                status_code,
+                latency_ms,
+                prompt_tokens,
+                completion_tokens,
+                reasoning_tokens,
+                error,
+                ..
+            } => {
+                assert_eq!(request_id, "child-span-1");
+                assert!(!ok);
+                assert_eq!(status_code, 500);
+                assert!((latency_ms - 1500.0).abs() < 0.01);
+                assert_eq!(prompt_tokens, 300);
+                assert_eq!(completion_tokens, 75);
+                assert_eq!(reasoning_tokens, 15);
+                assert_eq!(error.as_deref(), Some("timeout"));
+            }
+            other => panic!("expected Complete, got {other:?}"),
+        }
     }
 }

@@ -1,0 +1,580 @@
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+
+use crate::models::BackendKind;
+
+/// Open HTTP headers any orchestrator (Antigravity, Claude Code, DSPy, local boss LLM,
+/// custom scripts) can optionally attach to `/v1/chat/completions` or `/v1/completions`
+/// requests to enrich the live Hive Mind topology visualizer.
+pub const HIVE_HDR_ORCHESTRATOR: &str = "x-hive-orchestrator";
+pub const HIVE_HDR_AGENT: &str = "x-hive-agent";
+pub const HIVE_HDR_PARENT: &str = "x-hive-parent";
+pub const HIVE_HDR_TASK: &str = "x-hive-task";
+pub const HIVE_HDR_GOAL: &str = "x-hive-goal";
+pub const HIVE_HDR_REASON: &str = "x-hive-reason";
+pub const HIVE_HDR_ATTEMPT: &str = "x-hive-attempt";
+pub const HIVE_HDR_CORRELATION: &str = "x-hive-correlation-id";
+
+/// Lifecycle phase of an active or completed endpoint/subagent request in the Hive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HivePhase {
+    Prompting,
+    Thinking,
+    Streaming,
+    ToolCalling,
+    Done,
+    Error,
+}
+
+impl HivePhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prompting => "PROMPTING",
+            Self::Thinking => "THINKING",
+            Self::Streaming => "STREAMING",
+            Self::ToolCalling => "TOOL CALL",
+            Self::Done => "DONE",
+            Self::Error => "ERROR",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Error)
+    }
+}
+
+/// Semantic channel of a streamed token chunk inside a Hive request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HiveTokenKind {
+    Thinking,
+    #[default]
+    Output,
+    ToolCall,
+}
+
+/// Real-time Hive Mind event broadcast over `/api/v1/stream` and accepted via
+/// `POST /api/v1/hive/events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HiveEvent {
+    /// Heartbeat / status / goal update emitted by the central orchestrator.
+    OrchestratorPulse {
+        ts_ms: i64,
+        orchestrator: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<String>,
+        #[serde(default = "default_orchestrator_status")]
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_task: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    /// Emitted when the orchestrator (or a parent agent) dispatches a prompt to an endpoint.
+    Dispatch {
+        ts_ms: i64,
+        request_id: String,
+        /// Cross-host deduplication ID propagated via `X-Hive-Correlation-Id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation_id: Option<String>,
+        /// Parent request or span ID when a worker/LLM spawns a nested subagent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_request_id: Option<String>,
+        orchestrator: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_name: Option<String>,
+        /// Host/node label: `"local"`, `"NYX"`, `"colab"`, etc.
+        node: String,
+        backend: BackendKind,
+        model: String,
+        asked_model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        #[serde(default)]
+        prompt_preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_preview: Option<String>,
+        #[serde(default)]
+        stream: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span_id: Option<String>,
+    },
+    /// Live token chunk emitted during thinking, streaming output, or tool calls.
+    Token {
+        ts_ms: i64,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation_id: Option<String>,
+        node: String,
+        model: String,
+        #[serde(default)]
+        token_kind: HiveTokenKind,
+        text: String,
+        #[serde(default)]
+        decode_tps: f64,
+    },
+    /// Terminal event emitted when an endpoint/subagent call finishes or errors.
+    Complete {
+        ts_ms: i64,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation_id: Option<String>,
+        node: String,
+        model: String,
+        ok: bool,
+        #[serde(default)]
+        status_code: u16,
+        #[serde(default)]
+        latency_ms: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<f64>,
+        #[serde(default)]
+        decode_tps: f64,
+        #[serde(default)]
+        prompt_tokens: u64,
+        #[serde(default)]
+        completion_tokens: u64,
+        #[serde(default)]
+        reasoning_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
+    },
+}
+
+fn default_orchestrator_status() -> String {
+    "active".to_string()
+}
+
+impl HiveEvent {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::OrchestratorPulse { .. } => "orchestrator_pulse",
+            Self::Dispatch { .. } => "dispatch",
+            Self::Token { .. } => "token",
+            Self::Complete { .. } => "complete",
+        }
+    }
+
+    pub fn correlation_id(&self) -> Option<&str> {
+        match self {
+            Self::OrchestratorPulse { .. } => None,
+            Self::Dispatch { correlation_id, .. }
+            | Self::Token { correlation_id, .. }
+            | Self::Complete { correlation_id, .. } => correlation_id.as_deref(),
+        }
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::OrchestratorPulse { .. } => None,
+            Self::Dispatch { request_id, .. }
+            | Self::Token { request_id, .. }
+            | Self::Complete { request_id, .. } => Some(request_id.as_str()),
+        }
+    }
+
+    /// Rewrites `"local"` node tags to `peer_name` when aggregating events from a remote
+    /// Local-AI-Dash peer WebSocket (e.g. direct traffic on NYX).
+    pub fn with_peer_node(mut self, peer_name: &str) -> Self {
+        match &mut self {
+            Self::OrchestratorPulse { .. } => {}
+            Self::Dispatch { node, .. }
+            | Self::Token { node, .. }
+            | Self::Complete { node, .. } => {
+                if node.trim().is_empty() || node.eq_ignore_ascii_case("local") {
+                    *node = peer_name.to_string();
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Snapshot of the central orchestrator state returned by `GET /api/v1/hive/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiveOrchestratorState {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl Default for HiveOrchestratorState {
+    fn default() -> Self {
+        Self {
+            name: "Orchestrator".to_string(),
+            goal: None,
+            status: "idle".to_string(),
+            active_task: None,
+            detail: None,
+            session_id: None,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+/// Snapshot of an active or recently finished Hive request for immediate GUI hydration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HiveRunSummary {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_request_id: Option<String>,
+    pub orchestrator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    pub node: String,
+    pub backend: BackendKind,
+    pub model: String,
+    pub asked_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub phase: HivePhase,
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(default)]
+    pub prompt_preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_preview: Option<String>,
+    #[serde(default)]
+    pub thinking_preview: String,
+    #[serde(default)]
+    pub output_preview: String,
+    #[serde(default)]
+    pub tool_preview: String,
+    #[serde(default)]
+    pub decode_tps: f64,
+    #[serde(default)]
+    pub latency_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<f64>,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub status_code: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
+/// Response returned by `GET /api/v1/hive/state`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct HiveSnapshotResponse {
+    pub orchestrator: HiveOrchestratorState,
+    pub runs: Vec<HiveRunSummary>,
+}
+
+/// Flexible JSON ingest request accepted by `POST /api/v1/hive/events`.
+/// Designed so external tools (Claude Code hooks, Antigravity hooks, Python scripts, curl)
+/// can publish Hive events with minimal required fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HiveEventIngestRequest {
+    /// `"orchestrator_pulse"` (default), `"dispatch"`, `"token"`, or `"complete"`.
+    #[serde(default = "default_ingest_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub ts_ms: Option<i64>,
+    #[serde(default)]
+    pub orchestrator: Option<String>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub active_task: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub correlation_id: Option<String>,
+    #[serde(default)]
+    pub parent_request_id: Option<String>,
+    #[serde(default)]
+    pub agent_name: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub asked_model: Option<String>,
+    #[serde(default)]
+    pub task_type: Option<String>,
+    #[serde(default)]
+    pub route_reason: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<u32>,
+    #[serde(default)]
+    pub prompt_preview: Option<String>,
+    #[serde(default)]
+    pub system_preview: Option<String>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub token_kind: Option<HiveTokenKind>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub decode_tps: Option<f64>,
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub status_code: Option<u16>,
+    #[serde(default)]
+    pub latency_ms: Option<f64>,
+    #[serde(default)]
+    pub ttft_ms: Option<f64>,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    #[serde(default)]
+    pub span_id: Option<String>,
+}
+
+fn default_ingest_kind() -> String {
+    "orchestrator_pulse".to_string()
+}
+
+impl HiveEventIngestRequest {
+    /// Normalizes a flexible external ingest JSON payload into a strongly-typed `HiveEvent`.
+    pub fn into_event(self, now_ms: i64, fallback_req_id: &str) -> Result<HiveEvent, String> {
+        let ts_ms = self.ts_ms.unwrap_or(now_ms);
+        let kind_norm = self.kind.trim().to_ascii_lowercase();
+        match kind_norm.as_str() {
+            "orchestrator_pulse" | "pulse" | "orchestrator" => Ok(HiveEvent::OrchestratorPulse {
+                ts_ms,
+                orchestrator: clean_opt(self.orchestrator)
+                    .unwrap_or_else(|| "Orchestrator".to_string()),
+                goal: clean_opt(self.goal),
+                status: clean_opt(self.status).unwrap_or_else(|| "active".to_string()),
+                active_task: clean_opt(self.active_task),
+                detail: clean_opt(self.detail),
+                session_id: clean_opt(self.session_id),
+            }),
+            "dispatch" | "start" => {
+                let model = clean_opt(self.model).unwrap_or_else(|| "unknown".to_string());
+                let asked_model = clean_opt(self.asked_model).unwrap_or_else(|| model.clone());
+                let request_id =
+                    clean_opt(self.request_id).unwrap_or_else(|| fallback_req_id.to_string());
+                let node = clean_opt(self.node).unwrap_or_else(|| "local".to_string());
+                Ok(HiveEvent::Dispatch {
+                    ts_ms,
+                    request_id,
+                    correlation_id: clean_opt(self.correlation_id),
+                    parent_request_id: clean_opt(self.parent_request_id),
+                    orchestrator: clean_opt(self.orchestrator)
+                        .unwrap_or_else(|| "Orchestrator".to_string()),
+                    agent_name: clean_opt(self.agent_name),
+                    node,
+                    backend: self.backend.unwrap_or(BackendKind::Remote),
+                    model,
+                    asked_model,
+                    task_type: clean_opt(self.task_type),
+                    route_reason: clean_opt(self.route_reason),
+                    attempt: self.attempt,
+                    prompt_preview: truncate_utf8(
+                        &self.prompt_preview.unwrap_or_default(),
+                        8192,
+                    ),
+                    system_preview: clean_opt(self.system_preview)
+                        .map(|s| truncate_utf8(&s, 2048)),
+                    stream: self.stream.unwrap_or(true),
+                    trace_id: clean_opt(self.trace_id),
+                    span_id: clean_opt(self.span_id),
+                })
+            }
+            "token" | "chunk" => {
+                let request_id = clean_opt(self.request_id)
+                    .ok_or_else(|| "token event requires request_id".to_string())?;
+                Ok(HiveEvent::Token {
+                    ts_ms,
+                    request_id,
+                    correlation_id: clean_opt(self.correlation_id),
+                    node: clean_opt(self.node).unwrap_or_else(|| "local".to_string()),
+                    model: clean_opt(self.model).unwrap_or_else(|| "unknown".to_string()),
+                    token_kind: self.token_kind.unwrap_or(HiveTokenKind::Output),
+                    text: truncate_utf8(&self.text.unwrap_or_default(), 4096),
+                    decode_tps: self.decode_tps.unwrap_or(0.0).max(0.0),
+                })
+            }
+            "complete" | "finish" | "done" | "error" => {
+                let request_id = clean_opt(self.request_id)
+                    .ok_or_else(|| "complete event requires request_id".to_string())?;
+                let is_err_kind = kind_norm == "error";
+                let ok = self.ok.unwrap_or(!is_err_kind && self.error.is_none());
+                Ok(HiveEvent::Complete {
+                    ts_ms,
+                    request_id,
+                    correlation_id: clean_opt(self.correlation_id),
+                    node: clean_opt(self.node).unwrap_or_else(|| "local".to_string()),
+                    model: clean_opt(self.model).unwrap_or_else(|| "unknown".to_string()),
+                    ok,
+                    status_code: self.status_code.unwrap_or(if ok { 200 } else { 500 }),
+                    latency_ms: self.latency_ms.unwrap_or(0.0).max(0.0),
+                    ttft_ms: self.ttft_ms,
+                    decode_tps: self.decode_tps.unwrap_or(0.0).max(0.0),
+                    prompt_tokens: self.prompt_tokens.unwrap_or(0),
+                    completion_tokens: self.completion_tokens.unwrap_or(0),
+                    reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
+                    error: clean_opt(self.error).map(|s| truncate_utf8(&s, 1024)),
+                    trace_id: clean_opt(self.trace_id),
+                })
+            }
+            other => Err(format!("unsupported hive event kind '{other}'")),
+        }
+    }
+}
+
+/// Response returned by `POST /api/v1/hive/events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiveEventIngestResponse {
+    pub ok: bool,
+    pub kind: String,
+}
+
+fn clean_opt(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// UTF-8-safe byte truncation helper shared across daemon and GUI.
+pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::StreamEvent;
+
+    #[test]
+    fn hive_events_round_trip_through_stream_event_json() {
+        let ev = HiveEvent::Dispatch {
+            ts_ms: 1_700_000_000_000,
+            request_id: "req-42".to_string(),
+            correlation_id: Some("corr-abc".to_string()),
+            parent_request_id: Some("req-root".to_string()),
+            orchestrator: "Antigravity".to_string(),
+            agent_name: Some("coder-1".to_string()),
+            node: "colab".to_string(),
+            backend: BackendKind::Remote,
+            model: "Qwen3.8-27B-Coder390".to_string(),
+            asked_model: "colab/Qwen3.8-27B-Coder390".to_string(),
+            task_type: Some("fix".to_string()),
+            route_reason: Some("highest pass@1 on fix".to_string()),
+            attempt: Some(1),
+            prompt_preview: "Fix off-by-one in parser.rs".to_string(),
+            system_preview: Some("You are a Rust expert.".to_string()),
+            stream: true,
+            trace_id: Some("trace-1".to_string()),
+            span_id: Some("span-1".to_string()),
+        };
+        let wrapped = StreamEvent::Hive { event: ev.clone() };
+        let json = serde_json::to_string(&wrapped).expect("serialize");
+        let parsed: StreamEvent = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, wrapped);
+        assert_eq!(ev.correlation_id(), Some("corr-abc"));
+    }
+
+    #[test]
+    fn ingest_request_normalizes_minimal_pulse_and_rewrites_peer_node() {
+        let req: HiveEventIngestRequest = serde_json::from_str(
+            r#"{"orchestrator":"Claude Code","goal":"Refactor auth","active_task":"auth.rs"}"#,
+        )
+        .expect("parse pulse");
+        let ev = req.into_event(12345, "fallback").expect("normalize");
+        match ev {
+            HiveEvent::OrchestratorPulse {
+                ts_ms,
+                orchestrator,
+                goal,
+                status,
+                active_task,
+                ..
+            } => {
+                assert_eq!(ts_ms, 12345);
+                assert_eq!(orchestrator, "Claude Code");
+                assert_eq!(goal.as_deref(), Some("Refactor auth"));
+                assert_eq!(status, "active");
+                assert_eq!(active_task.as_deref(), Some("auth.rs"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let d_req: HiveEventIngestRequest = serde_json::from_str(
+            r#"{"kind":"dispatch","model":"gemma-4","prompt_preview":"hello"}"#,
+        )
+        .expect("parse dispatch");
+        let d_ev = d_req
+            .into_event(999, "auto-1")
+            .expect("normalize")
+            .with_peer_node("NYX");
+        match d_ev {
+            HiveEvent::Dispatch {
+                request_id, node, ..
+            } => {
+                assert_eq!(request_id, "auto-1");
+                assert_eq!(node, "NYX");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_respects_multibyte_boundaries() {
+        let s = "hello ✨ world";
+        let t = truncate_utf8(s, 7);
+        assert!(t.is_ascii() || t.len() <= 7);
+        assert_eq!(t, "hello ");
+    }
+}

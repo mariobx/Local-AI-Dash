@@ -14,20 +14,27 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use local_ai_core::{
-    AliasEntryInfo, AliasesResponse, BackendHealth, BackendKind, HealthResponse,
-    ModelsListResponse, OpenAiErrorBody, OpenAiErrorResponse, RouteDecision, scan_folder_readiness,
+    AliasEntryInfo, AliasesResponse, BackendHealth, BackendKind, HIVE_HDR_AGENT, HIVE_HDR_ATTEMPT,
+    HIVE_HDR_CORRELATION, HIVE_HDR_GOAL, HIVE_HDR_ORCHESTRATOR, HIVE_HDR_PARENT, HIVE_HDR_REASON,
+    HIVE_HDR_TASK, HealthResponse, HiveEvent, HiveTokenKind, ModelsListResponse, OpenAiErrorBody,
+    OpenAiErrorResponse, RemoteNode, RemoteProtocol, RouteDecision, scan_folder_readiness,
+    truncate_utf8,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::backends::{REMOTE_PROBE_HEADER, backend_base_url, build_remote_unified_models};
-use crate::otlp::{LlmTraceCollector, parse_incoming_trace_context};
-use crate::state::{ActiveRequestGuard, DaemonState, now_epoch};
+use crate::otlp::{LlmTraceCollector, parse_incoming_trace_context, split_inline_think};
+use crate::state::{ActiveRequestGuard, DaemonState, now_epoch, now_epoch_ms};
 use crate::wakelock::InferenceGuard;
 
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 const MAX_NON_STREAM_PEEK_BYTES: usize = 256 * 1024;
+const HIVE_PROMPT_PREVIEW_BYTES: usize = 4096;
+const HIVE_SYSTEM_PREVIEW_BYTES: usize = 1024;
+const HIVE_TOKEN_CHUNK_BYTES: usize = 4096;
+const HIVE_ERROR_PREVIEW_BYTES: usize = 1024;
 
 pub fn router() -> Router<Arc<DaemonState>> {
     Router::new()
@@ -41,6 +48,18 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/v1/completions", post(proxy_completions))
         .route("/v1/embeddings", post(proxy_embeddings))
         .route("/v1/images/generations", post(proxy_images_generations))
+        .route(
+            "/v1/messages",
+            post(crate::sdk_bridge::anthropic_messages_handler),
+        )
+        .route(
+            "/v1/responses",
+            post(crate::sdk_bridge::openai_responses_handler),
+        )
+        .route(
+            "/v1beta/models/{*model_action}",
+            post(crate::sdk_bridge::gemini_models_handler),
+        )
 }
 
 async fn health_handler(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
@@ -128,7 +147,7 @@ async fn aliases_handler(State(state): State<Arc<DaemonState>>) -> Json<AliasesR
     Json(AliasesResponse { aliases })
 }
 
-struct OptionalClientIp(Option<SocketAddr>);
+pub struct OptionalClientIp(pub(crate) Option<SocketAddr>);
 
 impl<S: Send + Sync> FromRequestParts<S> for OptionalClientIp {
     type Rejection = std::convert::Infallible;
@@ -142,7 +161,11 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalClientIp {
     }
 }
 
-fn format_stream_label(model: &str, req_seq: u64, client_ip: Option<SocketAddr>) -> String {
+pub(crate) fn format_stream_label(
+    model: &str,
+    req_seq: u64,
+    client_ip: Option<SocketAddr>,
+) -> String {
     let short = model.split('/').next().unwrap_or(model);
     let short = short.chars().take(14).collect::<String>();
     match client_ip.map(|a| a.ip()) {
@@ -231,7 +254,7 @@ async fn proxy_images_generations(
     .await
 }
 
-fn is_hop_by_hop(name: &str) -> bool {
+pub(crate) fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "host"
@@ -259,10 +282,10 @@ fn invalid_json_response(message: impl Into<String>) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-fn resolve_remote_node<'a>(
-    remote_nodes: &'a [local_ai_core::RemoteNode],
+pub(crate) fn resolve_remote_node<'a>(
+    remote_nodes: &'a [RemoteNode],
     asked_model: &'a str,
-) -> Option<(&'a local_ai_core::RemoteNode, &'a str)> {
+) -> Option<(&'a RemoteNode, &'a str)> {
     let (prefix, rest) = asked_model.split_once('/')?;
     let prefix = prefix.trim();
     let rest = rest.trim();
@@ -282,12 +305,439 @@ enum ProxyTarget {
         base_url: String,
     },
     Remote {
-        node_name: String,
-        ephemeral: bool,
-        api_key_env: Option<String>,
+        node: RemoteNode,
         target_model: String,
-        base_url: String,
     },
+}
+
+pub(crate) fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn infer_orchestrator(headers: &HeaderMap, client_ip: Option<SocketAddr>) -> String {
+    if let Some(explicit) = header_str(headers, HIVE_HDR_ORCHESTRATOR) {
+        return truncate_utf8(&explicit, 128);
+    }
+    if let Some(ua) = header_str(headers, "user-agent") {
+        let ua_l = ua.to_ascii_lowercase();
+        if ua_l.contains("dspy") {
+            return "DSPy".to_string();
+        }
+        if ua_l.contains("litellm") {
+            return "LiteLLM".to_string();
+        }
+        if ua_l.contains("langchain") {
+            return "LangChain".to_string();
+        }
+        if ua_l.contains("python-urllib")
+            || ua_l.contains("python-httpx")
+            || ua_l.contains("python-requests")
+            || ua_l.contains("openai/python")
+        {
+            return "Local Client".to_string();
+        }
+        if ua_l.contains("curl") {
+            return "curl".to_string();
+        }
+        if ua_l.contains("claude") {
+            return "Claude Code".to_string();
+        }
+        if ua_l.contains("anthropic") {
+            return "Anthropic SDK".to_string();
+        }
+        if ua_l.contains("google-genai") {
+            return "Google GenAI".to_string();
+        }
+        if ua_l.contains("codex") {
+            return "Codex".to_string();
+        }
+        if ua_l.contains("hermes") {
+            return "Hermes".to_string();
+        }
+        if ua_l.contains("antigravity") {
+            return "Antigravity".to_string();
+        }
+    }
+    if let Some(addr) = client_ip {
+        let ip = addr.ip();
+        if !ip.is_loopback() {
+            return ip.to_string();
+        }
+    }
+    "Orchestrator".to_string()
+}
+
+fn extract_message_content(value: &Value, max_bytes: usize) -> String {
+    match value {
+        Value::String(s) => truncate_utf8(s, max_bytes),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(text);
+                    if out.len() >= max_bytes {
+                        return truncate_utf8(&out, max_bytes);
+                    }
+                } else if part.get("type").and_then(Value::as_str) == Some("image_url") {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str("[image]");
+                }
+            }
+            truncate_utf8(&out, max_bytes)
+        }
+        Value::Null => String::new(),
+        other => truncate_utf8(&other.to_string(), max_bytes),
+    }
+}
+
+pub(crate) fn extract_hive_previews(payload: &Value) -> (String, Option<String>) {
+    let mut prompt_preview = String::new();
+    let mut system_preview = None;
+
+    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
+        for msg in msgs {
+            let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+            let content = msg
+                .get("content")
+                .map(|v| {
+                    let cap = if role == "system" || role == "developer" {
+                        HIVE_SYSTEM_PREVIEW_BYTES
+                    } else {
+                        HIVE_PROMPT_PREVIEW_BYTES
+                    };
+                    extract_message_content(v, cap)
+                })
+                .unwrap_or_default();
+            if (role == "system" || role == "developer")
+                && system_preview.is_none()
+                && !content.trim().is_empty()
+            {
+                system_preview = Some(truncate_utf8(&content, HIVE_SYSTEM_PREVIEW_BYTES));
+            }
+            if role == "user" && !content.trim().is_empty() {
+                prompt_preview = truncate_utf8(&content, HIVE_PROMPT_PREVIEW_BYTES);
+            }
+        }
+        if prompt_preview.is_empty()
+            && let Some(last) = msgs.last()
+            && let Some(content) = last.get("content")
+        {
+            prompt_preview = extract_message_content(content, HIVE_PROMPT_PREVIEW_BYTES);
+        }
+    } else if let Some(prompt) = payload.get("prompt") {
+        prompt_preview = extract_message_content(prompt, HIVE_PROMPT_PREVIEW_BYTES);
+    }
+
+    (prompt_preview, system_preview)
+}
+
+pub(crate) struct HiveHeaders {
+    pub(crate) orchestrator: String,
+    pub(crate) explicit_orchestrator: Option<String>,
+    pub(crate) agent_name: Option<String>,
+    pub(crate) parent_request_id: Option<String>,
+    pub(crate) task_type: Option<String>,
+    pub(crate) goal: Option<String>,
+    pub(crate) route_reason: Option<String>,
+    pub(crate) attempt: Option<u32>,
+    pub(crate) correlation_id: String,
+}
+
+impl HiveHeaders {
+    pub(crate) fn from_request(
+        headers: &HeaderMap,
+        client_ip: Option<SocketAddr>,
+        parent_span_id: Option<&str>,
+        now_ms: i64,
+        req_seq: u64,
+    ) -> Self {
+        let explicit_orchestrator = header_str(headers, HIVE_HDR_ORCHESTRATOR);
+        let orchestrator = infer_orchestrator(headers, client_ip);
+        let parent_request_id = header_str(headers, HIVE_HDR_PARENT)
+            .or_else(|| parent_span_id.map(str::to_string));
+        let correlation_id = header_str(headers, HIVE_HDR_CORRELATION)
+            .unwrap_or_else(|| format!("hive-{now_ms}-{req_seq}"));
+        Self {
+            orchestrator,
+            explicit_orchestrator,
+            agent_name: header_str(headers, HIVE_HDR_AGENT),
+            parent_request_id,
+            task_type: header_str(headers, HIVE_HDR_TASK),
+            goal: header_str(headers, HIVE_HDR_GOAL),
+            route_reason: header_str(headers, HIVE_HDR_REASON),
+            attempt: header_str(headers, HIVE_HDR_ATTEMPT).and_then(|s| s.parse::<u32>().ok()),
+            correlation_id,
+        }
+    }
+
+    pub(crate) fn emit_goal_pulse_if_set(&self, state: &DaemonState, now_ms: i64) {
+        if let Some(ref goal) = self.goal {
+            state.record_hive_event(HiveEvent::OrchestratorPulse {
+                ts_ms: now_ms,
+                orchestrator: self.orchestrator.clone(),
+                goal: Some(truncate_utf8(goal, 512)),
+                status: "active".to_string(),
+                active_task: self.task_type.clone(),
+                detail: self.route_reason.clone(),
+                session_id: None,
+            });
+        }
+    }
+}
+
+/// RAII guard guaranteeing `HiveEvent::Complete` is always emitted once per dispatched
+/// LLM request (whether on normal EOF, non-2xx error, connection error, or client drop).
+pub(crate) struct HiveRunGuard {
+    state: Arc<DaemonState>,
+    request_id: String,
+    correlation_id: String,
+    node: String,
+    model: String,
+    trace_id: Option<String>,
+    started: Instant,
+    first_token: Option<Instant>,
+    token_chunks: u64,
+    last_decode_tps: f64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    reasoning_chars: u64,
+    status_code: u16,
+    error: Option<String>,
+    emitted: bool,
+}
+
+impl HiveRunGuard {
+    pub(crate) fn new(
+        state: Arc<DaemonState>,
+        request_id: String,
+        correlation_id: String,
+        node: String,
+        model: String,
+        trace_id: Option<String>,
+        started: Instant,
+    ) -> Self {
+        Self {
+            state,
+            request_id,
+            correlation_id,
+            node,
+            model,
+            trace_id,
+            started,
+            first_token: None,
+            token_chunks: 0,
+            last_decode_tps: 0.0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            reasoning_chars: 0,
+            status_code: 0,
+            error: None,
+            emitted: false,
+        }
+    }
+
+    pub(crate) fn set_status(&mut self, status_code: u16) {
+        self.status_code = status_code;
+    }
+
+    pub(crate) fn set_error(&mut self, status_code: Option<u16>, message: impl Into<String>) {
+        if let Some(code) = status_code {
+            self.status_code = code;
+        }
+        self.error = Some(truncate_utf8(&message.into(), HIVE_ERROR_PREVIEW_BYTES));
+    }
+
+    pub(crate) fn set_usage(
+        &mut self,
+        prompt: Option<u64>,
+        completion: Option<u64>,
+        reasoning: Option<u64>,
+    ) {
+        if let Some(p) = prompt {
+            self.prompt_tokens = p;
+        }
+        if let Some(c) = completion {
+            self.completion_tokens = c;
+        }
+        if let Some(r) = reasoning {
+            self.reasoning_tokens = r;
+        }
+    }
+
+    pub(crate) fn set_decode_tps(&mut self, decode_tps: f64) {
+        if decode_tps.is_finite() && decode_tps > 0.0 {
+            self.last_decode_tps = decode_tps;
+        }
+    }
+
+    pub(crate) fn last_decode_tps(&self) -> f64 {
+        self.last_decode_tps
+    }
+
+    pub(crate) fn record_usage_and_timings(&mut self, json: &Value) {
+        if let Some(usage) = json.get("usage") {
+            if let Some(p) = usage
+                .get("prompt_tokens")
+                .or_else(|| usage.get("input_tokens"))
+                .and_then(Value::as_u64)
+            {
+                self.prompt_tokens = p;
+            }
+            if let Some(c) = usage
+                .get("completion_tokens")
+                .or_else(|| usage.get("output_tokens"))
+                .and_then(Value::as_u64)
+            {
+                self.completion_tokens = c;
+            }
+            if let Some(r) = usage
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .or_else(|| usage.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+            {
+                self.reasoning_tokens = r;
+            }
+        }
+        if let Some(tps) = json
+            .get("timings")
+            .and_then(|t| t.get("predicted_per_second"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            self.last_decode_tps = tps;
+        }
+    }
+
+    pub(crate) fn record_token(&mut self, token_kind: HiveTokenKind, text: &str, decode_tps: f64) {
+        if text.is_empty() {
+            return;
+        }
+        if self.first_token.is_none() {
+            self.first_token = Some(Instant::now());
+        }
+        self.token_chunks = self.token_chunks.saturating_add(1);
+        if token_kind == HiveTokenKind::Thinking {
+            self.reasoning_chars = self
+                .reasoning_chars
+                .saturating_add(text.chars().count() as u64);
+        }
+        if decode_tps.is_finite() && decode_tps > 0.0 {
+            self.last_decode_tps = decode_tps;
+        }
+        self.state.record_hive_event(HiveEvent::Token {
+            ts_ms: now_epoch_ms(),
+            request_id: self.request_id.clone(),
+            correlation_id: Some(self.correlation_id.clone()),
+            node: self.node.clone(),
+            model: self.model.clone(),
+            token_kind,
+            text: truncate_utf8(text, HIVE_TOKEN_CHUNK_BYTES),
+            decode_tps: self.last_decode_tps,
+        });
+    }
+
+    pub(crate) fn finish(&mut self) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+
+        let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        let latency_ms = if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+            elapsed_ms
+        } else {
+            0.0
+        };
+        let ttft_ms = self
+            .first_token
+            .map(|ft| ft.saturating_duration_since(self.started).as_secs_f64() * 1000.0);
+
+        let completion_tokens = if self.completion_tokens > 0 {
+            self.completion_tokens
+        } else {
+            self.token_chunks
+        };
+        let reasoning_tokens = if self.reasoning_tokens > 0 {
+            self.reasoning_tokens
+        } else if self.reasoning_chars > 0 {
+            let est = self.reasoning_chars.div_ceil(4);
+            if completion_tokens > 0 {
+                est.min(completion_tokens)
+            } else {
+                est
+            }
+        } else {
+            0
+        };
+        let decode_tps = if self.last_decode_tps.is_finite() && self.last_decode_tps > 0.0 {
+            self.last_decode_tps
+        } else {
+            let decode_secs = match self.first_token {
+                Some(ft) => ft.elapsed().as_secs_f64(),
+                None => self.started.elapsed().as_secs_f64(),
+            };
+            if completion_tokens > 0 && decode_secs > 0.005 {
+                ((completion_tokens as f64) / decode_secs).min(2000.0)
+            } else {
+                0.0
+            }
+        };
+
+        let ok = self.error.is_none() && (200..400).contains(&self.status_code);
+        let error = if ok {
+            None
+        } else {
+            self.error.clone().or_else(|| {
+                Some(if self.status_code > 0 {
+                    format!("HTTP {}", self.status_code)
+                } else {
+                    "request failed".to_string()
+                })
+            })
+        };
+
+        self.state.record_hive_event(HiveEvent::Complete {
+            ts_ms: now_epoch_ms(),
+            request_id: self.request_id.clone(),
+            correlation_id: Some(self.correlation_id.clone()),
+            node: self.node.clone(),
+            model: self.model.clone(),
+            ok,
+            status_code: self.status_code,
+            latency_ms,
+            ttft_ms,
+            decode_tps,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            error,
+            trace_id: self.trace_id.clone(),
+        });
+    }
+}
+
+impl Drop for HiveRunGuard {
+    fn drop(&mut self) {
+        if !self.emitted {
+            if self.status_code == 0 && self.error.is_none() {
+                self.error = Some("request cancelled".to_string());
+            }
+            self.finish();
+        }
+    }
 }
 
 async fn proxy_openai_request(
@@ -303,26 +753,45 @@ async fn proxy_openai_request(
         Ok(v) => v,
         Err(_) => return invalid_json_response("Request body must be valid JSON."),
     };
-    let Some(obj) = payload.as_object_mut() else {
-        return invalid_json_response("Request body must be a JSON object.");
+    let is_llm_endpoint = matches!(path, "/v1/chat/completions" | "/v1/completions");
+    let wants_stream = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (prompt_preview, system_preview) = if is_llm_endpoint {
+        extract_hive_previews(&payload)
+    } else {
+        (String::new(), None)
     };
+    if !payload.is_object() {
+        return invalid_json_response("Request body must be a JSON object.");
+    }
 
-    let asked_model = obj
+    let asked_model = payload
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+
+    let parent_ctx = parse_incoming_trace_context(
+        incoming_headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok()),
+        incoming_headers
+            .get("x-trace-id")
+            .and_then(|v| v.to_str().ok()),
+        incoming_headers
+            .get("x-parent-span-id")
+            .and_then(|v| v.to_str().ok()),
+    );
 
     let effective_nodes = state.config.effective_remote_nodes();
     let target = if let Some((node, stripped_model)) =
         resolve_remote_node(&effective_nodes, &asked_model)
     {
         ProxyTarget::Remote {
-            node_name: node.name.clone(),
-            ephemeral: node.ephemeral,
-            api_key_env: node.api_key_env.clone(),
+            node: node.clone(),
             target_model: stripped_model.to_string(),
-            base_url: node.api_base_url(),
         }
     } else {
         let probe = state.prober.probe_all(&state.config, false).await;
@@ -350,6 +819,56 @@ async fn proxy_openai_request(
             .trim_end_matches('/')
             .to_string();
         if !backend_online {
+            if is_llm_endpoint {
+                let now_ms = now_epoch_ms();
+                let req_seq = state.next_request_id();
+                let req_id = format!("{target_model}#{req_seq}");
+                let hive_hdrs = HiveHeaders::from_request(
+                    &incoming_headers,
+                    client_ip,
+                    parent_ctx.as_ref().and_then(|(_, p)| p.as_deref()),
+                    now_ms,
+                    req_seq,
+                );
+                hive_hdrs.emit_goal_pulse_if_set(&state, now_ms);
+                state.record_hive_event(HiveEvent::Dispatch {
+                    ts_ms: now_ms,
+                    request_id: req_id.clone(),
+                    correlation_id: Some(hive_hdrs.correlation_id.clone()),
+                    parent_request_id: hive_hdrs.parent_request_id,
+                    orchestrator: hive_hdrs.orchestrator,
+                    agent_name: hive_hdrs.agent_name,
+                    node: "local".to_string(),
+                    backend,
+                    model: target_model.clone(),
+                    asked_model: asked_model.clone(),
+                    task_type: hive_hdrs.task_type,
+                    route_reason: hive_hdrs.route_reason,
+                    attempt: hive_hdrs.attempt,
+                    prompt_preview,
+                    system_preview,
+                    stream: wants_stream,
+                    trace_id: None,
+                    span_id: None,
+                });
+                state.record_hive_event(HiveEvent::Complete {
+                    ts_ms: now_epoch_ms(),
+                    request_id: req_id,
+                    correlation_id: Some(hive_hdrs.correlation_id),
+                    node: "local".to_string(),
+                    model: target_model,
+                    ok: false,
+                    status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    latency_ms: 0.0,
+                    ttft_ms: None,
+                    decode_tps: 0.0,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    reasoning_tokens: 0,
+                    error: Some("backend is offline".to_string()),
+                    trace_id: None,
+                });
+            }
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(OpenAiErrorResponse::backend_unavailable(
@@ -367,53 +886,149 @@ async fn proxy_openai_request(
         }
     };
 
-    let (target_model, base_url, provider_label, local_target, remote_info) = match target {
-        ProxyTarget::Local {
-            backend,
-            target_model,
-            base_url,
-        } => {
-            let label = backend.to_string();
-            (target_model, base_url, label, Some(backend), None)
-        }
-        ProxyTarget::Remote {
-            node_name,
-            ephemeral,
-            api_key_env,
-            target_model,
-            base_url,
-        } => {
-            let label = format!("remote:{node_name}");
-            (
+    let (target_model, base_url, target_endpoint, provider_label, local_target, remote_info) =
+        match target {
+            ProxyTarget::Local {
+                backend,
                 target_model,
                 base_url,
-                label,
-                None,
-                Some((node_name, ephemeral, api_key_env)),
-            )
-        }
-    };
+            } => {
+                let label = backend.to_string();
+                let endpoint = format!("{base_url}{path}");
+                (target_model, base_url, endpoint, label, Some(backend), None)
+            }
+            ProxyTarget::Remote { node, target_model } => {
+                if path == "/v1/chat/completions" {
+                    match node.effective_protocol() {
+                        RemoteProtocol::Anthropic => {
+                            return crate::sdk_bridge::proxy_openai_to_anthropic(
+                                state,
+                                node,
+                                target_model,
+                                asked_model,
+                                payload,
+                                client_ip,
+                                incoming_headers,
+                                parent_ctx,
+                            )
+                            .await;
+                        }
+                        RemoteProtocol::Gemini => {
+                            return crate::sdk_bridge::proxy_openai_to_gemini(
+                                state,
+                                node,
+                                target_model,
+                                asked_model,
+                                payload,
+                                client_ip,
+                                incoming_headers,
+                                parent_ctx,
+                            )
+                            .await;
+                        }
+                        RemoteProtocol::OpenAi => {}
+                    }
+                }
+                let sub_path = path.strip_prefix("/v1").unwrap_or(path);
+                let endpoint = node.openai_endpoint_url(sub_path);
+                let base_url = node.api_base_url();
+                let label = format!("remote:{}", node.name);
+                (
+                    target_model,
+                    base_url,
+                    endpoint,
+                    label,
+                    None,
+                    Some((node.name, node.ephemeral, node.api_key_env)),
+                )
+            }
+        };
 
-    obj.insert("model".to_string(), Value::String(target_model.clone()));
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("model".to_string(), Value::String(target_model.clone()));
+    }
     let rewritten_body = match serde_json::to_vec(&payload) {
         Ok(b) => b,
         Err(_) => return invalid_json_response("Failed to serialize request payload."),
     };
 
     let target_url = match uri.query() {
-        Some(q) if !q.is_empty() => format!("{base_url}{path}?{q}"),
-        _ => format!("{base_url}{path}"),
+        Some(q) if !q.is_empty() => format!("{target_endpoint}?{q}"),
+        _ => target_endpoint,
+    };
+
+    let req_seq = state.next_request_id();
+    let dispatch_now_ms = now_epoch_ms();
+    let hive_hdrs = if is_llm_endpoint {
+        Some(HiveHeaders::from_request(
+            &incoming_headers,
+            client_ip,
+            parent_ctx.as_ref().and_then(|(_, p)| p.as_deref()),
+            dispatch_now_ms,
+            req_seq,
+        ))
+    } else {
+        None
     };
 
     let mut req_builder = state.client.post(&target_url);
     for (name, value) in &incoming_headers {
         let lower = name.as_str().to_ascii_lowercase();
-        if is_hop_by_hop(&lower) || lower == "authorization" || lower == "content-type" {
+        if is_hop_by_hop(&lower)
+            || lower == "authorization"
+            || lower == "content-type"
+            || (is_llm_endpoint && lower.starts_with("x-hive-"))
+        {
             continue;
         }
         req_builder = req_builder.header(name.clone(), value.clone());
     }
     req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+
+    // Propagate Hive correlation & metadata headers to remote HTTP peer Local-AI-Dash nodes
+    // so both daemons share the exact same correlation_id for cross-PC deduplication, while
+    // never sending custom internal headers to external HTTPS cloud providers.
+    if remote_info.is_some()
+        && target_url.to_ascii_lowercase().starts_with("http://")
+        && let Some(ref hdrs) = hive_hdrs
+    {
+        req_builder = req_builder.header(
+            HeaderName::from_static(HIVE_HDR_CORRELATION),
+            hdrs.correlation_id.as_str(),
+        );
+        if let Some(ref orch) = hdrs.explicit_orchestrator {
+            req_builder = req_builder.header(
+                HeaderName::from_static(HIVE_HDR_ORCHESTRATOR),
+                orch.as_str(),
+            );
+        } else if hdrs.orchestrator != "Orchestrator" {
+            req_builder = req_builder.header(
+                HeaderName::from_static(HIVE_HDR_ORCHESTRATOR),
+                hdrs.orchestrator.as_str(),
+            );
+        }
+        if let Some(ref agent) = hdrs.agent_name {
+            req_builder = req_builder.header(HeaderName::from_static(HIVE_HDR_AGENT), agent.as_str());
+        }
+        if let Some(ref parent) = hdrs.parent_request_id {
+            req_builder = req_builder.header(HeaderName::from_static(HIVE_HDR_PARENT), parent.as_str());
+        }
+        if let Some(ref task) = hdrs.task_type {
+            req_builder = req_builder.header(HeaderName::from_static(HIVE_HDR_TASK), task.as_str());
+        }
+        if let Some(ref goal) = hdrs.goal {
+            req_builder = req_builder.header(HeaderName::from_static(HIVE_HDR_GOAL), goal.as_str());
+        }
+        if let Some(ref reason) = hdrs.route_reason {
+            req_builder = req_builder.header(HeaderName::from_static(HIVE_HDR_REASON), reason.as_str());
+        }
+        if let Some(attempt) = hdrs.attempt {
+            req_builder = req_builder.header(
+                HeaderName::from_static(HIVE_HDR_ATTEMPT),
+                attempt.to_string(),
+            );
+        }
+    }
 
     if local_target == Some(BackendKind::Unsloth)
         && let Some(api_key) = state.config.resolve_unsloth_api_key()
@@ -437,9 +1052,8 @@ async fn proxy_openai_request(
     // Hold wake lock and track live Slots + Token Peek metadata for BOTH local AND remote/ephemeral targets.
     let wake_guard = state.wake_lock.acquire_inference().await;
     let stream_meta = if let Some(backend) = local_target {
-        let seq = state.next_request_id();
-        let req_id = format!("{target_model}#{seq}");
-        let label = format_stream_label(&target_model, seq, client_ip);
+        let req_id = format!("{target_model}#{req_seq}");
+        let label = format_stream_label(&target_model, req_seq, client_ip);
         Some(StreamPeekMeta {
             backend,
             slot_key: target_model.clone(),
@@ -448,12 +1062,11 @@ async fn proxy_openai_request(
             source_label: label,
         })
     } else if let Some((ref node_name, _, _)) = remote_info {
-        let seq = state.next_request_id();
         let slot_key = format!("{node_name}/{target_model}");
-        let req_id = format!("{slot_key}#{seq}");
+        let req_id = format!("{slot_key}#{req_seq}");
         let label = format!(
             "[{node_name}] {}",
-            format_stream_label(&target_model, seq, client_ip)
+            format_stream_label(&target_model, req_seq, client_ip)
         );
         Some(StreamPeekMeta {
             backend: BackendKind::Remote,
@@ -469,24 +1082,13 @@ async fn proxy_openai_request(
         state.enter_request_with_id(m.backend, &m.slot_key, Some(m.request_id.clone()))
     });
 
-    let parent_ctx = parse_incoming_trace_context(
-        incoming_headers
-            .get("traceparent")
-            .and_then(|v| v.to_str().ok()),
-        incoming_headers
-            .get("x-trace-id")
-            .and_then(|v| v.to_str().ok()),
-        incoming_headers
-            .get("x-parent-span-id")
-            .and_then(|v| v.to_str().ok()),
-    );
     let trace_node = remote_info
         .as_ref()
         .map(|(n, _, _)| n.clone())
         .unwrap_or_else(|| "local".to_string());
 
     // Always capture and persist spans locally into SQLite; external OTLP export is optional.
-    let mut tracer = if matches!(path, "/v1/chat/completions" | "/v1/completions") {
+    let mut tracer = if is_llm_endpoint {
         payload.as_object().map(|map| {
             LlmTraceCollector::new(
                 state.config.otlp_traces_endpoint.clone(),
@@ -496,7 +1098,7 @@ async fn proxy_openai_request(
                 path,
                 &asked_model,
                 &target_model,
-                trace_node,
+                trace_node.clone(),
                 provider_label.clone(),
                 parent_ctx,
                 map,
@@ -507,6 +1109,43 @@ async fn proxy_openai_request(
     };
 
     let req_started = Instant::now();
+    let mut hive_guard = if let (Some(hdrs), Some(meta)) = (hive_hdrs, stream_meta.as_ref()) {
+        let trace_id = tracer.as_ref().map(LlmTraceCollector::trace_id_hex);
+        let span_id = tracer.as_ref().map(LlmTraceCollector::span_id_hex);
+        hdrs.emit_goal_pulse_if_set(&state, dispatch_now_ms);
+        state.record_hive_event(HiveEvent::Dispatch {
+            ts_ms: dispatch_now_ms,
+            request_id: meta.request_id.clone(),
+            correlation_id: Some(hdrs.correlation_id.clone()),
+            parent_request_id: hdrs.parent_request_id,
+            orchestrator: hdrs.orchestrator,
+            agent_name: hdrs.agent_name,
+            node: trace_node.clone(),
+            backend: meta.backend,
+            model: target_model.clone(),
+            asked_model: asked_model.clone(),
+            task_type: hdrs.task_type,
+            route_reason: hdrs.route_reason,
+            attempt: hdrs.attempt,
+            prompt_preview,
+            system_preview,
+            stream: wants_stream,
+            trace_id: trace_id.clone(),
+            span_id,
+        });
+        Some(HiveRunGuard::new(
+            Arc::clone(&state),
+            meta.request_id.clone(),
+            hdrs.correlation_id,
+            trace_node,
+            target_model.clone(),
+            trace_id,
+            req_started,
+        ))
+    } else {
+        None
+    };
+
     let upstream_resp = match req_builder.body(rewritten_body).send().await {
         Ok(resp) => resp,
         Err(err) => {
@@ -523,6 +1162,10 @@ async fn proxy_openai_request(
             } else {
                 StatusCode::BAD_GATEWAY
             };
+            if let Some(ref mut hg) = hive_guard {
+                hg.set_error(Some(err_status.as_u16()), &reason);
+                hg.finish();
+            }
             if let Some(ref mut t) = tracer {
                 t.record_error(Some(err_status.as_u16()), &reason);
                 t.finish();
@@ -568,6 +1211,9 @@ async fn proxy_openai_request(
     };
 
     let status = upstream_resp.status();
+    if let Some(ref mut hg) = hive_guard {
+        hg.set_status(status.as_u16());
+    }
     if let Some(ref mut t) = tracer {
         t.set_status(status.as_u16());
     }
@@ -588,10 +1234,9 @@ async fn proxy_openai_request(
         resp_headers.insert(HeaderName::from_static("x-local-ai-backend"), val);
     }
 
-    let capture_non_stream_peek = !is_sse
-        && stream_meta.is_some()
-        && status.is_success()
-        && matches!(path, "/v1/chat/completions" | "/v1/completions");
+    let capture_non_stream_body = !is_sse
+        && is_llm_endpoint
+        && (stream_meta.is_some() || hive_guard.is_some());
 
     let upstream_stream = upstream_resp.bytes_stream();
     let stream_state = PassThroughState {
@@ -599,12 +1244,14 @@ async fn proxy_openai_request(
         state: Arc::clone(&state),
         stream_meta,
         is_sse,
-        capture_non_stream_peek,
+        upstream_status: status,
+        capture_non_stream_body,
         non_stream_buf: Vec::new(),
         non_stream_truncated: false,
         req_started,
         line_buf: Vec::new(),
         tracer,
+        hive_guard,
         _wake_guard: wake_guard,
         _active_guard: active_guard,
     };
@@ -619,9 +1266,10 @@ async fn proxy_openai_request(
                         &st.state,
                         st.stream_meta.as_ref(),
                         st.tracer.as_mut(),
+                        st.hive_guard.as_mut(),
                     );
                 } else {
-                    if st.capture_non_stream_peek && !st.non_stream_truncated {
+                    if st.capture_non_stream_body && !st.non_stream_truncated {
                         if st.non_stream_buf.len() + chunk.len() <= MAX_NON_STREAM_PEEK_BYTES {
                             st.non_stream_buf.extend_from_slice(&chunk);
                         } else {
@@ -637,6 +1285,10 @@ async fn proxy_openai_request(
             }
             Some(Err(err)) => {
                 let err = err.without_url();
+                if let Some(ref mut hg) = st.hive_guard {
+                    hg.set_error(None, err.to_string());
+                    hg.finish();
+                }
                 if let Some(ref mut t) = st.tracer {
                     t.record_error(None, err.to_string());
                     t.finish();
@@ -650,20 +1302,32 @@ async fn proxy_openai_request(
                         &st.state,
                         st.stream_meta.as_ref(),
                         st.tracer.as_mut(),
+                        st.hive_guard.as_mut(),
                     );
                     st.line_buf.clear();
-                } else if st.capture_non_stream_peek
+                } else if st.capture_non_stream_body
                     && !st.non_stream_truncated
                     && !st.non_stream_buf.is_empty()
-                    && let Some(meta) = st.stream_meta.as_ref()
                 {
-                    process_non_stream_peek(
-                        &st.non_stream_buf,
-                        &st.state,
-                        meta,
-                        st.req_started.elapsed(),
-                    );
+                    if st.upstream_status.is_success() {
+                        if let Some(meta) = st.stream_meta.as_ref() {
+                            process_non_stream_peek(
+                                &st.non_stream_buf,
+                                &st.state,
+                                meta,
+                                st.req_started.elapsed(),
+                                st.hive_guard.as_mut(),
+                            );
+                        }
+                    } else if let Some(ref mut hg) = st.hive_guard
+                        && let Some(err_msg) = extract_error_message_from_body(&st.non_stream_buf)
+                    {
+                        hg.set_error(Some(st.upstream_status.as_u16()), err_msg);
+                    }
                     st.non_stream_buf.clear();
+                }
+                if let Some(ref mut hg) = st.hive_guard {
+                    hg.finish();
                 }
                 if let Some(ref mut t) = st.tracer {
                     t.finish();
@@ -679,12 +1343,12 @@ async fn proxy_openai_request(
     response
 }
 
-struct StreamPeekMeta {
-    backend: BackendKind,
-    slot_key: String,
-    node: Option<String>,
-    request_id: String,
-    source_label: String,
+pub(crate) struct StreamPeekMeta {
+    pub(crate) backend: BackendKind,
+    pub(crate) slot_key: String,
+    pub(crate) node: Option<String>,
+    pub(crate) request_id: String,
+    pub(crate) source_label: String,
 }
 
 struct PassThroughState<S> {
@@ -692,12 +1356,14 @@ struct PassThroughState<S> {
     state: Arc<DaemonState>,
     stream_meta: Option<StreamPeekMeta>,
     is_sse: bool,
-    capture_non_stream_peek: bool,
+    upstream_status: StatusCode,
+    capture_non_stream_body: bool,
     non_stream_buf: Vec<u8>,
     non_stream_truncated: bool,
     req_started: Instant,
     line_buf: Vec<u8>,
     tracer: Option<LlmTraceCollector>,
+    hive_guard: Option<HiveRunGuard>,
     _wake_guard: InferenceGuard,
     _active_guard: Option<ActiveRequestGuard>,
 }
@@ -708,14 +1374,115 @@ fn tap_sse_chunk(
     state: &DaemonState,
     stream_meta: Option<&StreamPeekMeta>,
     mut tracer: Option<&mut LlmTraceCollector>,
+    mut hive_guard: Option<&mut HiveRunGuard>,
 ) {
     for &b in chunk {
         if b == b'\n' {
-            process_sse_line(line_buf, state, stream_meta, tracer.as_deref_mut());
+            process_sse_line(
+                line_buf,
+                state,
+                stream_meta,
+                tracer.as_deref_mut(),
+                hive_guard.as_deref_mut(),
+            );
             line_buf.clear();
         } else if b != b'\r' && line_buf.len() < MAX_SSE_LINE_BYTES {
             line_buf.push(b);
         }
+    }
+}
+
+fn extract_hive_sse_tokens(json: &Value) -> Vec<(HiveTokenKind, String)> {
+    let mut out = Vec::new();
+    let Some(choice) = json
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return out;
+    };
+
+    if let Some(delta) = choice.get("delta") {
+        if let Some(rc) = delta
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                delta
+                    .get("reasoning")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            out.push((HiveTokenKind::Thinking, rc.to_string()));
+        }
+        if let Some(content) = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HiveTokenKind::Output, content.to_string()));
+        }
+        if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                let mut piece = String::new();
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        piece.push_str(name);
+                        piece.push('(');
+                    }
+                    if let Some(args) = func.get("arguments").and_then(Value::as_str)
+                        && !args.is_empty()
+                    {
+                        piece.push_str(args);
+                    }
+                }
+                if !piece.is_empty() {
+                    out.push((HiveTokenKind::ToolCall, piece));
+                }
+            }
+        }
+    }
+
+    if out.is_empty()
+        && let Some(text) = choice
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        out.push((HiveTokenKind::Output, text.to_string()));
+    }
+    out
+}
+
+pub(crate) fn extract_error_message_from_body(body: &[u8]) -> Option<String> {
+    if let Ok(json) = serde_json::from_slice::<Value>(body) {
+        if let Some(msg) = json
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(truncate_utf8(msg, HIVE_ERROR_PREVIEW_BYTES));
+        }
+        if let Some(detail) = json
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(truncate_utf8(detail, HIVE_ERROR_PREVIEW_BYTES));
+        }
+    }
+    let raw = String::from_utf8_lossy(body);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8(trimmed, HIVE_ERROR_PREVIEW_BYTES))
     }
 }
 
@@ -787,24 +1554,103 @@ fn process_non_stream_peek(
     state: &DaemonState,
     meta: &StreamPeekMeta,
     elapsed: Duration,
+    hive_guard: Option<&mut HiveRunGuard>,
 ) {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
         return;
     };
-    let Some(text) = extract_non_stream_text(&json) else {
-        return;
-    };
     let (decode_tps, prefill_tps) = extract_non_stream_timings(&json, elapsed);
-    state.record_completed_response_for_request(
-        meta.backend,
-        &meta.slot_key,
-        meta.node.as_deref(),
-        Some(&meta.request_id),
-        Some(&meta.source_label),
-        text,
-        decode_tps,
-        prefill_tps,
-    );
+    if let Some(text) = extract_non_stream_text(&json) {
+        state.record_completed_response_for_request(
+            meta.backend,
+            &meta.slot_key,
+            meta.node.as_deref(),
+            Some(&meta.request_id),
+            Some(&meta.source_label),
+            text,
+            decode_tps,
+            prefill_tps,
+        );
+    }
+
+    if let Some(hg) = hive_guard {
+        hg.record_usage_and_timings(&json);
+        if decode_tps.is_finite() && decode_tps > 0.0 {
+            hg.last_decode_tps = decode_tps;
+        }
+        if let Some(choice) = json
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if let Some(msg) = choice.get("message") {
+                let explicit_reasoning = msg
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        msg.get("reasoning")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(rc) = explicit_reasoning {
+                    hg.record_token(HiveTokenKind::Thinking, rc, decode_tps);
+                }
+
+                if let Some(content) = msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if explicit_reasoning.is_none() && content.contains("<think>") {
+                        let (thought, cleaned) = split_inline_think(content);
+                        if let Some(t) = thought {
+                            hg.record_token(HiveTokenKind::Thinking, &t, decode_tps);
+                        }
+                        if !cleaned.is_empty() {
+                            hg.record_token(HiveTokenKind::Output, &cleaned, decode_tps);
+                        }
+                    } else {
+                        hg.record_token(HiveTokenKind::Output, content, decode_tps);
+                    }
+                }
+
+                if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+                    let mut tool_summary = String::new();
+                    for tc in tcs {
+                        if let Some(func) = tc.get("function") {
+                            let name = func
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let args = func
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !name.is_empty() || !args.is_empty() {
+                                if !tool_summary.is_empty() {
+                                    tool_summary.push('\n');
+                                }
+                                tool_summary.push_str(name);
+                                tool_summary.push('(');
+                                tool_summary.push_str(args);
+                                tool_summary.push(')');
+                            }
+                        }
+                    }
+                    if !tool_summary.is_empty() {
+                        hg.record_token(HiveTokenKind::ToolCall, &tool_summary, decode_tps);
+                    }
+                }
+            } else if let Some(text) = choice
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                hg.record_token(HiveTokenKind::Output, text, decode_tps);
+            }
+        }
+    }
 }
 
 fn process_sse_line(
@@ -812,6 +1658,7 @@ fn process_sse_line(
     state: &DaemonState,
     stream_meta: Option<&StreamPeekMeta>,
     tracer: Option<&mut LlmTraceCollector>,
+    hive_guard: Option<&mut HiveRunGuard>,
 ) {
     let Ok(line) = std::str::from_utf8(line_bytes) else {
         return;
@@ -826,7 +1673,7 @@ fn process_sse_line(
     }
     if data == "[DONE]" {
         if let Some(meta) = stream_meta {
-            state.record_token_peek_for_request(
+            let _ = state.record_token_peek_for_request(
                 meta.backend,
                 &meta.slot_key,
                 meta.node.as_deref(),
@@ -844,10 +1691,11 @@ fn process_sse_line(
     if let Some(t) = tracer {
         t.record_sse_json(&json);
     }
-    if let Some(meta) = stream_meta
+
+    let peek_tps = if let Some(meta) = stream_meta
         && let Some(tok) = extract_sse_token(&json)
     {
-        state.record_token_peek_for_request(
+        Some(state.record_token_peek_for_request(
             meta.backend,
             &meta.slot_key,
             meta.node.as_deref(),
@@ -855,7 +1703,26 @@ fn process_sse_line(
             Some(&meta.source_label),
             tok,
             false,
-        );
+        ))
+    } else {
+        None
+    };
+
+    if let Some(hg) = hive_guard {
+        hg.record_usage_and_timings(&json);
+        let hive_tokens = extract_hive_sse_tokens(&json);
+        if !hive_tokens.is_empty() {
+            let tps = peek_tps.unwrap_or_else(|| {
+                if let Some(meta) = stream_meta {
+                    state.record_request_token_tps(meta.backend, &meta.slot_key, &meta.request_id)
+                } else {
+                    hg.last_decode_tps
+                }
+            });
+            for (kind, text) in hive_tokens {
+                hg.record_token(kind, &text, tps);
+            }
+        }
     }
 }
 
@@ -929,12 +1796,14 @@ mod tests {
                 url: "http://100.64.0.99:11435".to_string(),
                 ephemeral: false,
                 api_key_env: None,
+                protocol: local_ai_core::RemoteProtocol::OpenAi,
             },
             local_ai_core::RemoteNode {
                 name: "EmptyUrl".to_string(),
                 url: String::new(),
                 ephemeral: false,
                 api_key_env: None,
+                protocol: local_ai_core::RemoteProtocol::OpenAi,
             },
         ];
 
@@ -990,5 +1859,69 @@ mod tests {
             "choices": [{ "text": "completed text" }]
         });
         assert_eq!(extract_non_stream_text(&j3), Some("completed text"));
+    }
+
+    #[test]
+    fn extract_hive_sse_tokens_distinguishes_thinking_output_and_tool_calls() {
+        let j = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "reasoning_content": "plan step",
+                    "content": "answer chunk",
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": {"name": "search", "arguments": "{\"q\":\"rust\"}"}
+                    }]
+                }
+            }]
+        });
+        let toks = extract_hive_sse_tokens(&j);
+        assert_eq!(
+            toks,
+            vec![
+                (HiveTokenKind::Thinking, "plan step".to_string()),
+                (HiveTokenKind::Output, "answer chunk".to_string()),
+                (HiveTokenKind::ToolCall, "search({\"q\":\"rust\"}".to_string()),
+            ]
+        );
+
+        let j_completion = serde_json::json!({
+            "choices": [{ "text": "raw completion" }]
+        });
+        assert_eq!(
+            extract_hive_sse_tokens(&j_completion),
+            vec![(HiveTokenKind::Output, "raw completion".to_string())]
+        );
+    }
+
+    #[test]
+    fn extract_hive_previews_and_infer_orchestrator_zero_config() {
+        let payload = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "System instructions."},
+                {"role": "user", "content": "First question"},
+                {"role": "assistant", "content": "First reply"},
+                {"role": "user", "content": "Latest user prompt"}
+            ]
+        });
+        let (prompt, sys) = extract_hive_previews(&payload);
+        assert_eq!(prompt, "Latest user prompt");
+        assert_eq!(sys.as_deref(), Some("System instructions."));
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("user-agent", HeaderValue::from_static("python-urllib/3.12"));
+        assert_eq!(infer_orchestrator(&hdrs, None), "Local Client");
+
+        hdrs.insert("user-agent", HeaderValue::from_static("dspy-client/2.5"));
+        assert_eq!(infer_orchestrator(&hdrs, None), "DSPy");
+
+        hdrs.insert("user-agent", HeaderValue::from_static("curl/8.7.1"));
+        assert_eq!(infer_orchestrator(&hdrs, None), "curl");
+
+        hdrs.insert(
+            HeaderName::from_static(HIVE_HDR_ORCHESTRATOR),
+            HeaderValue::from_static("CustomBoss"),
+        );
+        assert_eq!(infer_orchestrator(&hdrs, None), "CustomBoss");
     }
 }

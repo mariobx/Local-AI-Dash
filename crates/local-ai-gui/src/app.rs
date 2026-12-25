@@ -16,6 +16,7 @@ use rust_glass::prelude::*;
 
 use crate::client::{ClientCommand, DaemonClientHandle, LiveDataState, NodeTarget};
 use crate::tabs::benchmarks::{BenchTabState, show_benchmarks_tab};
+use crate::tabs::hive_mind::{HiveAction, HiveMindState, show_hive_mind_fullscreen};
 use crate::tabs::models_settings::{
     ModelsSettingsState, NodeEditAction, UiAppearanceState, show_models_settings_tab,
 };
@@ -48,6 +49,8 @@ pub struct DashApp {
     perf_state: PerfTabState,
     slots_state: SlotsTabState,
     peek_state: TokenPeekTabState,
+    hive_state: HiveMindState,
+    peek_hive_mode: bool,
     models_state: ModelsSettingsState,
     bench_state: BenchTabState,
     traces_state: TracesTabState,
@@ -90,6 +93,8 @@ impl DashApp {
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
             peek_state: TokenPeekTabState::default(),
+            hive_state: HiveMindState::default(),
+            peek_hive_mode: true,
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
             traces_state: TracesTabState::default(),
@@ -113,6 +118,8 @@ impl DashApp {
                 base_url: "http://100.64.0.10:11435".to_string(),
             },
         ];
+        let mut hive_state = HiveMindState::default();
+        hive_state.seed_demo_burst();
         Self {
             config,
             nodes,
@@ -122,6 +129,8 @@ impl DashApp {
             perf_state: PerfTabState::default(),
             slots_state: SlotsTabState::default(),
             peek_state: TokenPeekTabState::default(),
+            hive_state,
+            peek_hive_mode: false,
             models_state: ModelsSettingsState::default(),
             bench_state: BenchTabState::default(),
             traces_state: TracesTabState::default(),
@@ -129,6 +138,30 @@ impl DashApp {
             demo_state: Some(build_demo_live_state()),
             waker_registered: true,
         }
+    }
+
+    pub fn set_peek_hive_mode(&mut self, hive: bool) {
+        self.peek_hive_mode = hive;
+    }
+
+    pub fn hive_reset_idle(&mut self) {
+        self.hive_state = HiveMindState::default();
+    }
+
+    pub fn hive_seed_demo_burst(&mut self) {
+        self.hive_state.seed_demo_burst();
+    }
+
+    pub fn hive_select_core(&mut self) {
+        self.hive_state.select_core();
+    }
+
+    pub fn hive_select_first_wire(&mut self) {
+        self.hive_state.select_first_wire();
+    }
+
+    pub fn hive_select_first_pod(&mut self) {
+        self.hive_state.select_first_pod();
     }
 
     pub fn set_accent_preset(&mut self, preset: AccentPreset) {
@@ -270,7 +303,7 @@ impl App for DashApp {
             self.appearance.reduce_transparency,
         );
 
-        // 2. Main workspace — Peek takes the full viewport; other tabs use ScrollArea.
+        // 2. Main workspace — Peek (Hive Mind / Reader) takes the full viewport; other tabs use ScrollArea.
         if self.selected_tab == 1 {
             let peek_rect = rect(
                 pad_x,
@@ -278,7 +311,43 @@ impl App for DashApp {
                 screen.width() - pad_x * 2.0,
                 (screen.height() - header_h - 30.0).max(200.0),
             );
-            show_token_peek_fullscreen(ctx, peek_rect, header_mat, &mut self.peek_state, &live);
+            if self.peek_hive_mode {
+                match show_hive_mind_fullscreen(
+                    ctx,
+                    peek_rect,
+                    header_mat,
+                    self.appearance.accent_preset,
+                    &mut self.hive_state,
+                    &live,
+                ) {
+                    HiveAction::None => {}
+                    HiveAction::SwitchToReader { pinned_stream } => {
+                        self.peek_hive_mode = false;
+                        if let Some(stream) = pinned_stream {
+                            self.peek_state.selected_source_model = Some(stream);
+                            self.peek_state.paused = false;
+                            self.peek_state.scroll_from_bottom = 0.0;
+                        }
+                    }
+                    HiveAction::JumpToTrace { trace_id } => {
+                        self.selected_tab = 5;
+                        self.traces_state.selected_trace_id = Some(trace_id.clone());
+                        pending_cmds.push(ClientCommand::FetchTraceDetail(trace_id));
+                    }
+                }
+            } else {
+                show_token_peek_fullscreen(
+                    ctx,
+                    peek_rect,
+                    header_mat,
+                    &mut self.peek_state,
+                    &live,
+                );
+                if self.peek_state.switch_to_hive_requested {
+                    self.peek_state.switch_to_hive_requested = false;
+                    self.peek_hive_mode = true;
+                }
+            }
         } else {
             let scroll_id = match self.selected_tab {
                 0 => "main_scroll_slots",
@@ -670,6 +739,8 @@ impl App for DashApp {
                     name,
                     url,
                     ephemeral,
+                    api_key_env,
+                    protocol,
                 } => {
                     let valid_scheme =
                         url.starts_with("http://") || url.starts_with("https://");
@@ -693,7 +764,8 @@ impl App for DashApp {
                             name: name.clone(),
                             url: url.clone(),
                             ephemeral,
-                            api_key_env: None,
+                            api_key_env,
+                            protocol,
                         });
                         if !ephemeral {
                             self.nodes.push(NodeTarget {
@@ -704,6 +776,8 @@ impl App for DashApp {
                         self.models_state.new_node_name.clear();
                         self.models_state.new_node_url.clear();
                         self.models_state.new_node_ephemeral = false;
+                        self.models_state.new_node_api_key_env.clear();
+                        self.models_state.new_node_protocol_idx = 0;
                         if self.client.is_some() {
                             let path = AppConfig::default_config_path();
                             if let Err(err) = self.config.save(&path) {
@@ -1994,5 +2068,6 @@ Verification passed across **all 11 local models** with zero memory growth and l
         status_toast: None,
         active_node_name: "Local".to_string(),
         active_node_url: "http://127.0.0.1:11435".to_string(),
+        ..Default::default()
     }
 }

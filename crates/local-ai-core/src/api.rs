@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WakeLockMode;
 use crate::fit::MemoryHeadroom;
+use crate::hive::HiveEvent;
 use crate::models::{BackendKind, UnifiedModelInfo};
 use crate::store::{BenchmarkRecord, CodingEvalSummary, HistoryBucket};
 use crate::telemetry::{HardwareSnapshot, HostProfile, InferenceMetrics};
@@ -175,6 +176,7 @@ pub struct BenchmarkRunResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum StreamEvent {
     Snapshot {
         snapshot: Box<DashboardSnapshot>,
@@ -203,6 +205,9 @@ pub enum StreamEvent {
     Alert {
         level: String,
         message: String,
+    },
+    Hive {
+        event: HiveEvent,
     },
 }
 

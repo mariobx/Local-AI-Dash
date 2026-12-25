@@ -53,6 +53,8 @@ pub struct TokenPeekTabState {
     /// Distance scrolled up from the live bottom frontier (`0.0` = pinned to latest output).
     pub scroll_from_bottom: f32,
     pub scroll_grab_offset: f32,
+    /// Set to `true` when the user clicks the `Hive` segment in the Reader toolbar.
+    pub switch_to_hive_requested: bool,
 }
 
 impl Default for TokenPeekTabState {
@@ -70,6 +72,7 @@ impl Default for TokenPeekTabState {
             selected_node_filter: None,
             scroll_from_bottom: 0.0,
             scroll_grab_offset: 0.0,
+            switch_to_hive_requested: false,
         }
     }
 }
@@ -378,11 +381,15 @@ pub fn show_token_peek_fullscreen(
 
             ui.row_in_rect("peek_glass_left", left_rect, |ui| {
                 ui.spacing = 0.0;
-                ui.styled_text(
-                    "Token Peek",
-                    TextStyle::new(13.5).weight(Weight::Semibold),
-                    TEXT_PRIMARY,
-                );
+                let mut mode_idx: usize = 1; // 0 = Hive, 1 = Reader
+                if ui.add(
+                    Segmented::new(&mut mode_idx, &["Hive", "Reader"])
+                        .width(114.0)
+                        .scale(0.84),
+                ).changed() && mode_idx == 0
+                {
+                    state.switch_to_hive_requested = true;
+                }
                 ui.space(10.0);
 
                 if ComboBox::new(&mut state.selected_source_idx, &label_refs)

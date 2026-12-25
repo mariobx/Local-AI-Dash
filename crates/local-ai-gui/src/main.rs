@@ -20,6 +20,40 @@ fn main() -> Result<(), String> {
         }
     };
 
+    let mut app = DashApp::new(cfg);
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let tab_val = if let Some(rest) = arg.strip_prefix("--tab=") {
+            Some(rest)
+        } else if arg == "--tab" && i + 1 < args.len() {
+            i += 1;
+            Some(args[i].as_str())
+        } else {
+            None
+        };
+        if let Some(tab) = tab_val {
+            match tab.trim().to_ascii_lowercase().as_str() {
+                "slots" | "0" => app.set_tab(0),
+                "hive" | "hivemind" | "hive-mind" | "peek" | "1" => {
+                    app.set_tab(1);
+                    app.set_peek_hive_mode(true);
+                }
+                "reader" | "peek-reader" => {
+                    app.set_tab(1);
+                    app.set_peek_hive_mode(false);
+                }
+                "performance" | "perf" | "2" => app.set_tab(2),
+                "models" | "settings" | "providers" | "3" => app.set_tab(3),
+                "benchmarks" | "bench" | "4" => app.set_tab(4),
+                "traces" | "5" => app.set_tab(5),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
     let options = Options {
         title: "Local AI Dash".into(),
         size: (1280.0, 820.0),
@@ -27,5 +61,5 @@ fn main() -> Result<(), String> {
         ..Default::default()
     };
 
-    run(options, DashApp::new(cfg))
+    run(options, app)
 }

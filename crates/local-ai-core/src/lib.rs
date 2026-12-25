@@ -4,7 +4,9 @@ pub mod api;
 pub mod config;
 pub mod error;
 pub mod fit;
+pub mod hive;
 pub mod models;
+pub mod providers;
 pub mod store;
 pub mod telemetry;
 pub mod traces;
@@ -17,18 +19,28 @@ pub use api::{
     SlotResidencyStatus, StreamEvent, WakeLockStatus,
 };
 pub use config::{
-    AppConfig, BackendConfig, RemoteNode, SecretString, StorageConfig, UiConfig, WakeLockMode,
-    load_dynamic_nodes,
+    AppConfig, BackendConfig, RemoteNode, RemoteProtocol, SecretString, StorageConfig, UiConfig,
+    WakeLockMode, load_dynamic_nodes,
 };
 pub use error::{CoreError, CoreResult};
 pub use fit::{
     DEFAULT_KV_OVERHEAD_FACTOR, FITS_MARGIN_RATIO, FitEvaluation, MemoryFitStatus, MemoryHeadroom,
     evaluate_model_fit,
 };
+pub use hive::{
+    HIVE_HDR_AGENT, HIVE_HDR_ATTEMPT, HIVE_HDR_CORRELATION, HIVE_HDR_GOAL, HIVE_HDR_ORCHESTRATOR,
+    HIVE_HDR_PARENT, HIVE_HDR_REASON, HIVE_HDR_TASK, HiveEvent, HiveEventIngestRequest,
+    HiveEventIngestResponse, HiveOrchestratorState, HivePhase, HiveRunSummary,
+    HiveSnapshotResponse, HiveTokenKind, truncate_utf8,
+};
 pub use models::{
     BackendKind, BackendProbeState, BackendProbes, FolderReadiness, ModelRegistry,
     ModelRegistryEntry, ModelType, RouteDecision, UnifiedModelInfo, default_registry,
     scan_folder_readiness, scan_folder_readiness_with_threshold,
+};
+pub use providers::{
+    ProviderPreset, ProviderStatusEntry, ProvidersResponse, SdkConnectSnippet,
+    default_provider_presets, default_sdk_snippets, evaluate_provider_statuses,
 };
 pub use store::{
     BenchmarkRecord, CodingEvalRecord, CodingEvalSummary, CodingTaskBreakdown, HistoryBucket,

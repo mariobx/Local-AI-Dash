@@ -5,6 +5,7 @@ pub mod backends;
 pub mod benchmark;
 pub mod otlp;
 pub mod router;
+pub mod sdk_bridge;
 pub mod state;
 pub mod wakelock;
 

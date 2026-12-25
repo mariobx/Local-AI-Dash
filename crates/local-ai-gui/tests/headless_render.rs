@@ -621,3 +621,115 @@ fn render_benchmarks_expanded_task_drawer() {
         "Runaway repaint detected on tab_4_benchmarks_drawer.png"
     );
 }
+
+#[test]
+fn render_hive_mind_all_states_and_inspectors() {
+    let (out_dir, _tmp_guard) = screenshot_output_dir();
+
+    // 1. Active multi-node + subagent petals Hive Mind at 1280x800 & 960x640
+    for (name, w, h) in [
+        ("hive_active_1280x800.png", 1280u32, 800u32),
+        ("hive_active_960x640.png", 960u32, 640u32),
+    ] {
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = DashApp::with_demo_data(1);
+        app.set_peek_hive_mode(true);
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..24 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let rgba = host.pixels();
+        assert_oled_black_gutters(name, &rgba, w, h);
+        let out_path = out_dir.join(name);
+        let (mean, std, min_l, max_l, distinct) = save_and_verify_png(&out_path, w, h, &rgba);
+        println!(
+            "RENDERED {name} ({w}x{h}): mean={mean:.2} std={std:.2} range=[{min_l},{max_l}] distinct>={distinct}"
+        );
+    }
+
+    // 2. Idle living breathing Liquid Glass Core
+    {
+        let (w, h) = (1280u32, 800u32);
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = DashApp::with_demo_data(1);
+        app.set_peek_hive_mode(true);
+        app.hive_reset_idle();
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..16 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let rgba = host.pixels();
+        assert_oled_black_gutters("hive_idle_core.png", &rgba, w, h);
+        let out_path = out_dir.join("hive_idle_core.png");
+        let (mean, std, min_l, max_l, distinct) = save_and_verify_png(&out_path, w, h, &rgba);
+        println!(
+            "RENDERED hive_idle_core.png ({w}x{h}): mean={mean:.2} std={std:.2} range=[{min_l},{max_l}] distinct>={distinct}"
+        );
+    }
+
+    // 3. All 3 Click-Everywhere Right-Side Liquid Glass Inspectors (Core, Wire, Pod)
+    type SelectFn = fn(&mut DashApp);
+    let inspector_cases: [(&str, SelectFn); 3] = [
+        ("hive_inspector_core.png", DashApp::hive_select_core),
+        ("hive_inspector_wire.png", DashApp::hive_select_first_wire),
+        ("hive_inspector_pod.png", DashApp::hive_select_first_pod),
+    ];
+    let mut prev_pixels: Option<Vec<u8>> = None;
+    for (name, select_fn) in inspector_cases {
+        let (w, h) = (1280u32, 800u32);
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = DashApp::with_demo_data(1);
+        app.set_peek_hive_mode(true);
+        select_fn(&mut app);
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..30 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let rgba = host.pixels();
+        assert_oled_black_gutters(name, &rgba, w, h);
+        let out_path = out_dir.join(name);
+        let (mean, std, min_l, max_l, distinct) = save_and_verify_png(&out_path, w, h, &rgba);
+        println!(
+            "RENDERED {name} ({w}x{h}): mean={mean:.2} std={std:.2} range=[{min_l},{max_l}] distinct>={distinct}"
+        );
+        if let Some(ref prev) = prev_pixels {
+            let d = diff_fraction(prev, &rgba);
+            assert!(
+                d > 0.01,
+                "Expected distinct inspector content on {name} (diff={d:.4})"
+            );
+        }
+        prev_pixels = Some(rgba);
+    }
+
+    // 4. Interactive pan & zoom camera check on Hive canvas
+    {
+        let (w, h) = (1280u32, 800u32);
+        let mut host = Headless::new(w, h, 1.0).expect("headless GPU host");
+        let mut app = DashApp::with_demo_data(1);
+        app.set_peek_hive_mode(true);
+        app.set_accent_preset(AccentPreset::ProMonochrome);
+        app.setup(&mut host.ctx);
+        for _ in 0..16 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let before = host.pixels();
+        // Scroll-zoom in at canvas center and drag pan.
+        host.step(&mut app, 1.0 / 60.0, &[Event::PointerMoved(vec2(640.0, 440.0))]);
+        for _ in 0..4 {
+            host.step(&mut app, 1.0 / 60.0, &[Event::Scroll(vec2(0.0, 120.0))]);
+        }
+        for _ in 0..16 {
+            host.step(&mut app, 1.0 / 60.0, &[]);
+        }
+        let after = host.pixels();
+        let d = diff_fraction(&before, &after);
+        assert!(
+            d > 0.02,
+            "Expected scroll zoom on Hive canvas to visibly transform graph (diff={d:.4})"
+        );
+    }
+}

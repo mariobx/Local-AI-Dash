@@ -15,10 +15,13 @@ use futures_util::StreamExt;
 use local_ai_core::{
     AliasesResponse, AppConfig, BackendConfig, BackendKind, BenchmarkRunResponse,
     BenchmarksResponse, CodingEvalAppendResponse, CodingEvalRecord, CodingEvalsResponse,
-    DashboardSnapshot, HealthResponse, HistoryResponse, ModelActionResponse, ModelsListResponse,
-    SlotResidencyStatus, StreamEvent, TelemetryCollector, TelemetrySample, TelemetryStore,
-    TraceAnalyticsResponse, TraceDetailResponse, TracePruneResponse, TracesListResponse,
-    WakeLockMode, append_coding_eval,
+    DashboardSnapshot, HIVE_HDR_AGENT, HIVE_HDR_ATTEMPT, HIVE_HDR_CORRELATION, HIVE_HDR_GOAL,
+    HIVE_HDR_ORCHESTRATOR, HIVE_HDR_PARENT, HIVE_HDR_REASON, HIVE_HDR_TASK, HealthResponse,
+    HistoryResponse, HiveEvent, HiveEventIngestResponse, HivePhase, HiveSnapshotResponse,
+    HiveTokenKind, ModelActionResponse, ModelsListResponse, ProvidersResponse, RemoteNode,
+    RemoteProtocol, SlotResidencyStatus, StreamEvent, TelemetryCollector, TelemetrySample,
+    TelemetryStore, TraceAnalyticsResponse, TraceDetailResponse, TracePruneResponse,
+    TracesListResponse, WakeLockMode, append_coding_eval,
 };
 use local_ai_daemon::{DaemonState, build_router};
 use serde_json::{Value, json};
@@ -1079,6 +1082,7 @@ async fn remote_node_prefix_routes_and_emits_otlp_protobuf() {
             url: mock_remote_url,
             ephemeral: false,
             api_key_env: None,
+            protocol: RemoteProtocol::OpenAi,
         }],
         ..Default::default()
     };
@@ -1203,12 +1207,14 @@ async fn non_streaming_chat_completion_emits_token_peek_and_updates_tps() {
         "```python\nprint('dspy ok')\n```"
     );
 
-    let ev = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
-        .await
-        .expect("TokenPeek event emitted")
-        .expect("channel ok");
-    match ev {
-        StreamEvent::TokenPeek {
+    let mut saw_peek = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let ev = tokio::time::timeout(Duration::from_millis(500), events_rx.recv())
+            .await
+            .expect("TokenPeek event emitted")
+            .expect("channel ok");
+        if let StreamEvent::TokenPeek {
             model,
             backend,
             token,
@@ -1217,7 +1223,8 @@ async fn non_streaming_chat_completion_emits_token_peek_and_updates_tps() {
             request_id,
             source_label,
             node,
-        } => {
+        } = ev
+        {
             assert_eq!(backend, BackendKind::Unsloth);
             assert_eq!(model, "Ornith-1.5-35B-A3B/UD-Q4_K_XL");
             assert!(token.contains("print('dspy ok')"));
@@ -1226,9 +1233,11 @@ async fn non_streaming_chat_completion_emits_token_peek_and_updates_tps() {
             assert!(request_id.as_deref().is_some_and(|id| id.contains('#')));
             assert!(source_label.as_deref().is_some_and(|l| l.contains('#')));
             assert_eq!(node, None);
+            saw_peek = true;
+            break;
         }
-        other => panic!("expected TokenPeek event, got {other:?}"),
     }
+    assert!(saw_peek, "expected TokenPeek event on events_rx");
 
     let rt = state.runtime.lock().expect("runtime lock");
     assert!((rt.decode_tps - 99.5).abs() < 0.01);
@@ -2205,6 +2214,7 @@ async fn mutual_remote_peer_probe_does_not_amplify_or_reexport_remote_models() {
             url: mock_peer_url,
             ephemeral: false,
             api_key_env: None,
+            protocol: RemoteProtocol::OpenAi,
         }],
         storage: local_ai_core::StorageConfig {
             benchmarks_path: tmp_dir.path().join("bench.json"),
@@ -2278,4 +2288,1873 @@ async fn mutual_remote_peer_probe_does_not_amplify_or_reexport_remote_models() {
         .filter(|m| m.get("node").and_then(Value::as_str).is_some())
         .count();
     assert_eq!(local_remote_count, 0);
+}
+
+#[tokio::test]
+async fn hive_ingest_endpoints_broadcast_and_hydrate_state() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        models_dir: None,
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // Connect WebSocket to verify live StreamEvent::Hive delivery.
+    let ws_url = format!(
+        "{}/api/v1/stream",
+        daemon_url.replacen("http://", "ws://", 1)
+    );
+    let (mut ws_stream, _) = connect_async(&ws_url).await.expect("ws connect");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("initial snapshot");
+
+    // 1. Publish OrchestratorPulse
+    let pulse_resp: HiveEventIngestResponse = client
+        .post(format!("{daemon_url}/api/v1/hive/events"))
+        .json(&json!({
+            "kind": "orchestrator_pulse",
+            "orchestrator": "CoordinatorX",
+            "goal": "Ship Hive Mind visualizer",
+            "active_task": "daemon-protocol",
+            "detail": "dispatching workers",
+            "session_id": "sess-99"
+        }))
+        .send()
+        .await
+        .expect("pulse")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(pulse_resp.ok);
+    assert_eq!(pulse_resp.kind, "orchestrator_pulse");
+
+    // 2. Publish Dispatch -> Token (thinking + output) -> Complete
+    let dispatch_resp: HiveEventIngestResponse = client
+        .post(format!("{daemon_url}/api/v1/hive/events"))
+        .json(&json!({
+            "kind": "dispatch",
+            "request_id": "ext-req-1",
+            "correlation_id": "ext-corr-1",
+            "orchestrator": "CoordinatorX",
+            "agent_name": "worker-alpha",
+            "node": "remote-a",
+            "backend": "remote",
+            "model": "demo-coder",
+            "task_type": "fix",
+            "route_reason": "best pass@1",
+            "attempt": 1,
+            "prompt_preview": "Fix parser bug",
+            "system_preview": "Be precise."
+        }))
+        .send()
+        .await
+        .expect("dispatch")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(dispatch_resp.ok);
+    assert_eq!(dispatch_resp.kind, "dispatch");
+
+    let tok_think: HiveEventIngestResponse = client
+        .post(format!("{daemon_url}/api/v1/hive/events"))
+        .json(&json!({
+            "kind": "token",
+            "request_id": "ext-req-1",
+            "node": "remote-a",
+            "model": "demo-coder",
+            "token_kind": "thinking",
+            "text": "checking edge cases",
+            "decode_tps": 48.0
+        }))
+        .send()
+        .await
+        .expect("tok think")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(tok_think.ok);
+    assert_eq!(tok_think.kind, "token");
+
+    let tok_out: HiveEventIngestResponse = client
+        .post(format!("{daemon_url}/api/v1/hive/events"))
+        .json(&json!({
+            "kind": "token",
+            "request_id": "ext-req-1",
+            "node": "remote-a",
+            "model": "demo-coder",
+            "token_kind": "output",
+            "text": "patch applied",
+            "decode_tps": 52.5
+        }))
+        .send()
+        .await
+        .expect("tok out")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(tok_out.ok);
+
+    let done_resp: HiveEventIngestResponse = client
+        .post(format!("{daemon_url}/api/v1/hive/events"))
+        .json(&json!({
+            "kind": "complete",
+            "request_id": "ext-req-1",
+            "node": "remote-a",
+            "model": "demo-coder",
+            "ok": true,
+            "status_code": 200,
+            "latency_ms": 420.0,
+            "ttft_ms": 55.0,
+            "decode_tps": 52.5,
+            "prompt_tokens": 120,
+            "completion_tokens": 35,
+            "reasoning_tokens": 10
+        }))
+        .send()
+        .await
+        .expect("complete")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(done_resp.ok);
+    assert_eq!(done_resp.kind, "complete");
+
+    // 3. Invalid kind and missing request_id return 400 Bad Request.
+    let bad_kind = client
+        .post(format!("{daemon_url}/api/v1/hive/events"))
+        .json(&json!({"kind": "bogus_event_kind"}))
+        .send()
+        .await
+        .expect("bad kind");
+    assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+    let missing_rid = client
+        .post(format!("{daemon_url}/api/v1/hive/events"))
+        .json(&json!({"kind": "token", "text": "orphan"}))
+        .send()
+        .await
+        .expect("missing rid");
+    assert_eq!(missing_rid.status(), StatusCode::BAD_REQUEST);
+
+    // 4. GET /api/v1/hive/state returns hydrated orchestrator + run.
+    let snap: HiveSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/hive/state"))
+        .send()
+        .await
+        .expect("hive state")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(snap.orchestrator.name, "CoordinatorX");
+    assert_eq!(
+        snap.orchestrator.goal.as_deref(),
+        Some("Ship Hive Mind visualizer")
+    );
+    assert_eq!(
+        snap.orchestrator.active_task.as_deref(),
+        Some("daemon-protocol")
+    );
+    assert_eq!(snap.runs.len(), 1);
+    let run = &snap.runs[0];
+    assert_eq!(run.request_id, "ext-req-1");
+    assert_eq!(run.correlation_id.as_deref(), Some("ext-corr-1"));
+    assert_eq!(run.phase, HivePhase::Done);
+    assert_eq!(run.prompt_preview, "Fix parser bug");
+    assert_eq!(run.system_preview.as_deref(), Some("Be precise."));
+    assert_eq!(run.thinking_preview, "checking edge cases");
+    assert_eq!(run.output_preview, "patch applied");
+    assert_eq!(run.prompt_tokens, 120);
+    assert_eq!(run.completion_tokens, 35);
+    assert_eq!(run.reasoning_tokens, 10);
+
+    // 5. Verify WS received all 5 Hive events.
+    let mut hive_kinds = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && hive_kinds.len() < 5 {
+        if let Ok(Some(Ok(WsMessage::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws_stream.next()).await
+            && let Ok(StreamEvent::Hive { event }) = serde_json::from_str(&txt)
+        {
+            hive_kinds.push(event.kind_str());
+        }
+    }
+    assert_eq!(
+        hive_kinds,
+        vec!["orchestrator_pulse", "dispatch", "token", "token", "complete"]
+    );
+}
+
+#[tokio::test]
+async fn hive_proxy_headers_sse_tokens_remote_correlation_and_error_completion() {
+    #[derive(Default)]
+    struct CapturedPeerHeaders {
+        correlation_ids: Mutex<Vec<Option<String>>>,
+        orchestrators: Mutex<Vec<Option<String>>>,
+        agents: Mutex<Vec<Option<String>>>,
+        parents: Mutex<Vec<Option<String>>>,
+        tasks: Mutex<Vec<Option<String>>>,
+        reasons: Mutex<Vec<Option<String>>>,
+    }
+
+    let captured = Arc::new(CapturedPeerHeaders::default());
+    let cap_srv = Arc::clone(&captured);
+
+    let mock_peer = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{"id": "demo-reasoner"}]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let cap = Arc::clone(&cap_srv);
+                async move {
+                    let hdr = |k: &str| {
+                        headers
+                            .get(k)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                    };
+                    cap.correlation_ids
+                        .lock()
+                        .expect("lock")
+                        .push(hdr(HIVE_HDR_CORRELATION));
+                    cap.orchestrators
+                        .lock()
+                        .expect("lock")
+                        .push(hdr(HIVE_HDR_ORCHESTRATOR));
+                    cap.agents.lock().expect("lock").push(hdr(HIVE_HDR_AGENT));
+                    cap.parents
+                        .lock()
+                        .expect("lock")
+                        .push(hdr(HIVE_HDR_PARENT));
+                    cap.tasks.lock().expect("lock").push(hdr(HIVE_HDR_TASK));
+                    cap.reasons
+                        .lock()
+                        .expect("lock")
+                        .push(hdr(HIVE_HDR_REASON));
+
+                    let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                    if !is_stream {
+                        return Json(json!({
+                            "id": "peer-ns",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "reasoning_content": "quick thought",
+                                    "content": "non-stream answer"
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {
+                                "prompt_tokens": 18,
+                                "completion_tokens": 9,
+                                "completion_tokens_details": {"reasoning_tokens": 4}
+                            },
+                            "timings": {"predicted_per_second": 77.0}
+                        }))
+                        .into_response();
+                    }
+
+                    let chunks = vec![
+                        Ok::<Bytes, std::io::Error>(Bytes::from(
+                            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"analyzing graph\"}}]}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ready!\"}}]}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"verify\",\"arguments\":\"{}\"}}]}}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":15,\"completion_tokens_details\":{\"reasoning_tokens\":6}}}\n\n",
+                        )),
+                        Ok(Bytes::from("data: [DONE]\n\n")),
+                    ];
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                        .expect("sse")
+                }
+            }),
+        );
+    let (peer_url, _p_h) = spawn_axum(mock_peer).await;
+
+    let mock_503_peer = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": {"message": "upstream overloaded"}})),
+            )
+        }),
+    );
+    let (peer_503_url, _e_h) = spawn_axum(mock_503_peer).await;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        remote_nodes: vec![
+            local_ai_core::RemoteNode {
+                name: "PeerA".to_string(),
+                url: peer_url,
+                ephemeral: false,
+                api_key_env: None,
+                protocol: RemoteProtocol::OpenAi,
+            },
+            local_ai_core::RemoteNode {
+                name: "OfflineGpu".to_string(),
+                url: closed_local_url(),
+                ephemeral: true,
+                api_key_env: None,
+                protocol: RemoteProtocol::OpenAi,
+            },
+            local_ai_core::RemoteNode {
+                name: "BusyGpu".to_string(),
+                url: peer_503_url,
+                ephemeral: false,
+                api_key_env: None,
+                protocol: RemoteProtocol::OpenAi,
+            },
+        ],
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        models_dir: None,
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // Connect WebSocket stream before issuing requests.
+    let ws_url = format!(
+        "{}/api/v1/stream",
+        daemon_url.replacen("http://", "ws://", 1)
+    );
+    let (mut ws_stream, _) = connect_async(&ws_url).await.expect("ws connect");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_stream.next())
+        .await
+        .expect("initial snapshot");
+
+    // 1. Streaming remote call with X-Hive-* headers (no X-Hive-Correlation-Id -> auto-generated & propagated).
+    let sse_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(HIVE_HDR_ORCHESTRATOR, "BossAgent")
+        .header(HIVE_HDR_AGENT, "coder-1")
+        .header(HIVE_HDR_PARENT, "root-req-0")
+        .header(HIVE_HDR_TASK, "code")
+        .header(HIVE_HDR_GOAL, "Verify Hive SSE")
+        .header(HIVE_HDR_REASON, "highest throughput")
+        .header(HIVE_HDR_ATTEMPT, "2")
+        .json(&json!({
+            "model": "PeerA/demo-reasoner",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "You are a concise engineer."},
+                {"role": "user", "content": "Analyze the topology graph."}
+            ]
+        }))
+        .send()
+        .await
+        .expect("sse send");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let _ = sse_resp.text().await.expect("sse body");
+
+    // Peer must have received generated X-Hive-Correlation-Id and propagated X-Hive-* headers.
+    let propagated_corr = captured
+        .correlation_ids
+        .lock()
+        .expect("lock")
+        .first()
+        .cloned()
+        .flatten()
+        .expect("X-Hive-Correlation-Id propagated to remote peer");
+    assert!(propagated_corr.starts_with("hive-"));
+    assert_eq!(
+        captured.orchestrators.lock().expect("lock")[0].as_deref(),
+        Some("BossAgent")
+    );
+    assert_eq!(
+        captured.agents.lock().expect("lock")[0].as_deref(),
+        Some("coder-1")
+    );
+    assert_eq!(
+        captured.parents.lock().expect("lock")[0].as_deref(),
+        Some("root-req-0")
+    );
+    assert_eq!(
+        captured.tasks.lock().expect("lock")[0].as_deref(),
+        Some("code")
+    );
+    assert_eq!(
+        captured.reasons.lock().expect("lock")[0].as_deref(),
+        Some("highest throughput")
+    );
+
+    // Collect WS Hive events for the SSE call.
+    let mut saw_pulse = false;
+    let mut saw_dispatch = false;
+    let mut saw_thinking = false;
+    let mut saw_output = false;
+    let mut saw_tool = false;
+    let mut saw_complete = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !saw_complete {
+        if let Ok(Some(Ok(WsMessage::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws_stream.next()).await
+            && let Ok(StreamEvent::Hive { event }) = serde_json::from_str(&txt)
+        {
+            match event {
+                HiveEvent::OrchestratorPulse {
+                    orchestrator, goal, ..
+                } => {
+                    assert_eq!(orchestrator, "BossAgent");
+                    assert_eq!(goal.as_deref(), Some("Verify Hive SSE"));
+                    saw_pulse = true;
+                }
+                HiveEvent::Dispatch {
+                    correlation_id,
+                    parent_request_id,
+                    orchestrator,
+                    agent_name,
+                    node,
+                    task_type,
+                    route_reason,
+                    attempt,
+                    prompt_preview,
+                    system_preview,
+                    trace_id,
+                    ..
+                } => {
+                    assert_eq!(correlation_id.as_deref(), Some(propagated_corr.as_str()));
+                    assert_eq!(parent_request_id.as_deref(), Some("root-req-0"));
+                    assert_eq!(orchestrator, "BossAgent");
+                    assert_eq!(agent_name.as_deref(), Some("coder-1"));
+                    assert_eq!(node, "PeerA");
+                    assert_eq!(task_type.as_deref(), Some("code"));
+                    assert_eq!(route_reason.as_deref(), Some("highest throughput"));
+                    assert_eq!(attempt, Some(2));
+                    assert_eq!(prompt_preview, "Analyze the topology graph.");
+                    assert_eq!(system_preview.as_deref(), Some("You are a concise engineer."));
+                    assert!(trace_id.is_some());
+                    saw_dispatch = true;
+                }
+                HiveEvent::Token {
+                    correlation_id,
+                    token_kind,
+                    text,
+                    ..
+                } => {
+                    assert_eq!(correlation_id.as_deref(), Some(propagated_corr.as_str()));
+                    match token_kind {
+                        HiveTokenKind::Thinking if text.contains("analyzing graph") => {
+                            saw_thinking = true;
+                        }
+                        HiveTokenKind::Output if text.contains("ready!") => {
+                            saw_output = true;
+                        }
+                        HiveTokenKind::ToolCall if text.contains("verify") => {
+                            saw_tool = true;
+                        }
+                        _ => {}
+                    }
+                }
+                HiveEvent::Complete {
+                    correlation_id,
+                    ok,
+                    status_code,
+                    prompt_tokens,
+                    completion_tokens,
+                    reasoning_tokens,
+                    trace_id,
+                    ..
+                } => {
+                    assert_eq!(correlation_id.as_deref(), Some(propagated_corr.as_str()));
+                    assert!(ok);
+                    assert_eq!(status_code, 200);
+                    assert_eq!(prompt_tokens, 40);
+                    assert_eq!(completion_tokens, 15);
+                    assert_eq!(reasoning_tokens, 6);
+                    assert!(trace_id.is_some());
+                    saw_complete = true;
+                }
+            }
+        }
+    }
+    assert!(saw_pulse, "expected OrchestratorPulse from X-Hive-Goal");
+    assert!(saw_dispatch, "expected HiveEvent::Dispatch");
+    assert!(saw_thinking, "expected HiveTokenKind::Thinking");
+    assert!(saw_output, "expected HiveTokenKind::Output");
+    assert!(saw_tool, "expected HiveTokenKind::ToolCall");
+    assert!(saw_complete, "expected HiveEvent::Complete");
+
+    // 2. Non-streaming call reuses explicit X-Hive-Correlation-Id and emits Thinking + Output + Complete.
+    let ns_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(HIVE_HDR_CORRELATION, "explicit-corr-777")
+        .json(&json!({
+            "model": "PeerA/demo-reasoner",
+            "stream": false,
+            "messages": [{"role": "user", "content": "Quick check"}]
+        }))
+        .send()
+        .await
+        .expect("ns send");
+    assert_eq!(ns_resp.status(), StatusCode::OK);
+    let _ = ns_resp.text().await.expect("ns body");
+    assert_eq!(
+        captured.correlation_ids.lock().expect("lock")[1].as_deref(),
+        Some("explicit-corr-777")
+    );
+
+    // 3. Offline ephemeral remote node (503) emits HiveEvent::Complete { ok: false, status_code: 503 }.
+    let off_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(HIVE_HDR_CORRELATION, "offline-corr-503")
+        .json(&json!({
+            "model": "OfflineGpu/demo-reasoner",
+            "messages": [{"role": "user", "content": "Hello offline"}]
+        }))
+        .send()
+        .await
+        .expect("offline send");
+    assert_eq!(off_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 4. Upstream HTTP 503 JSON error emits HiveEvent::Complete { ok: false, status_code: 503, error: Some("upstream overloaded") }.
+    let busy_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(HIVE_HDR_CORRELATION, "busy-corr-503")
+        .json(&json!({
+            "model": "BusyGpu/demo-reasoner",
+            "messages": [{"role": "user", "content": "Hello busy"}]
+        }))
+        .send()
+        .await
+        .expect("busy send");
+    assert_eq!(busy_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = busy_resp.text().await.expect("busy body");
+
+    let mut saw_offline_err = false;
+    let mut saw_busy_err = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline2 && !(saw_offline_err && saw_busy_err) {
+        if let Ok(Some(Ok(WsMessage::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws_stream.next()).await
+            && let Ok(StreamEvent::Hive {
+                event:
+                    HiveEvent::Complete {
+                        correlation_id,
+                        ok,
+                        status_code,
+                        error,
+                        ..
+                    },
+            }) = serde_json::from_str(&txt)
+        {
+            if correlation_id.as_deref() == Some("offline-corr-503") {
+                assert!(!ok);
+                assert_eq!(status_code, 503);
+                assert!(error.is_some());
+                saw_offline_err = true;
+            } else if correlation_id.as_deref() == Some("busy-corr-503") {
+                assert!(!ok);
+                assert_eq!(status_code, 503);
+                assert_eq!(error.as_deref(), Some("upstream overloaded"));
+                saw_busy_err = true;
+            }
+        }
+    }
+    assert!(saw_offline_err, "expected HiveEvent::Complete(ok=false) for offline 503");
+    assert!(saw_busy_err, "expected HiveEvent::Complete(ok=false) for upstream 503");
+
+    // Verify GET /api/v1/hive/state has all 4 runs with exact final phases (none stuck in Prompting!).
+    let hive_snap: HiveSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/hive/state"))
+        .send()
+        .await
+        .expect("hive state")
+        .json()
+        .await
+        .expect("hive json");
+    assert!(hive_snap.runs.iter().all(|r| r.phase.is_terminal()));
+    let ns_run = hive_snap
+        .runs
+        .iter()
+        .find(|r| r.correlation_id.as_deref() == Some("explicit-corr-777"))
+        .expect("non-streaming run in snapshot");
+    assert_eq!(ns_run.phase, HivePhase::Done);
+    assert_eq!(ns_run.thinking_preview, "quick thought");
+    assert_eq!(ns_run.output_preview, "non-stream answer");
+    assert_eq!(ns_run.reasoning_tokens, 4);
+}
+
+#[tokio::test]
+async fn otlp_traces_ingest_emits_linked_parent_child_hive_events() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let config = AppConfig {
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        models_dir: None,
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let mut events_rx = state.events_tx.subscribe();
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let otlp_json = json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [
+                    {"key": "openinference.project.name", "value": {"stringValue": "dspy-tree"}}
+                ]
+            },
+            "scopeSpans": [{
+                "spans": [
+                    {
+                        "traceId": "1111aaaa2222bbbb3333cccc4444dddd",
+                        "spanId": "aaaa000011110000",
+                        "name": "DSPy.Planner",
+                        "startTimeUnixNano": (now_ns - 1_500_000_000).to_string(),
+                        "endTimeUnixNano": (now_ns - 400_000_000).to_string(),
+                        "status": {"code": 1},
+                        "attributes": [
+                            {"key": "openinference.span.kind", "value": {"stringValue": "CHAIN"}},
+                            {"key": "llm.model_name", "value": {"stringValue": "planner-model"}},
+                            {"key": "input.value", "value": {"stringValue": "Plan module split"}}
+                        ]
+                    },
+                    {
+                        "traceId": "1111aaaa2222bbbb3333cccc4444dddd",
+                        "spanId": "bbbb000022220000",
+                        "parentSpanId": "aaaa000011110000",
+                        "name": "DSPy.Worker",
+                        "startTimeUnixNano": (now_ns - 1_000_000_000).to_string(),
+                        "endTimeUnixNano": (now_ns - 500_000_000).to_string(),
+                        "status": {"code": 2, "message": "compile error"},
+                        "attributes": [
+                            {"key": "openinference.span.kind", "value": {"stringValue": "LLM"}},
+                            {"key": "llm.model_name", "value": {"stringValue": "worker-model"}},
+                            {"key": "input.value", "value": {"stringValue": "Implement submodule"}},
+                            {"key": "local_ai.node", "value": {"stringValue": "node-b"}}
+                        ]
+                    }
+                ]
+            }]
+        }]
+    });
+
+    let resp = client
+        .post(format!("{daemon_url}/v1/traces"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .json(&otlp_json)
+        .send()
+        .await
+        .expect("post /v1/traces");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Collect the 4 emitted Hive events (Dispatch + Complete for parent and child).
+    let mut hive_events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && hive_events.len() < 4 {
+        if let Ok(Ok(StreamEvent::Hive { event })) =
+            tokio::time::timeout(Duration::from_millis(300), events_rx.recv()).await
+        {
+            hive_events.push(event);
+        }
+    }
+    assert_eq!(hive_events.len(), 4);
+
+    let snap: HiveSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/hive/state"))
+        .send()
+        .await
+        .expect("hive state")
+        .json()
+        .await
+        .expect("hive json");
+    assert_eq!(snap.orchestrator.name, "dspy-tree");
+    assert_eq!(snap.runs.len(), 2);
+
+    let parent = snap
+        .runs
+        .iter()
+        .find(|r| r.request_id == "aaaa000011110000")
+        .expect("parent span run");
+    assert_eq!(parent.parent_request_id, None);
+    assert_eq!(parent.orchestrator, "dspy-tree");
+    assert_eq!(parent.agent_name.as_deref(), Some("DSPy.Planner"));
+    assert_eq!(parent.phase, HivePhase::Done);
+
+    let child = snap
+        .runs
+        .iter()
+        .find(|r| r.request_id == "bbbb000022220000")
+        .expect("child span run");
+    assert_eq!(child.parent_request_id.as_deref(), Some("aaaa000011110000"));
+    assert_eq!(child.orchestrator, "dspy-tree");
+    assert_eq!(child.agent_name.as_deref(), Some("DSPy.Worker"));
+    assert_eq!(child.node, "node-b");
+    assert_eq!(child.phase, HivePhase::Error);
+    assert_eq!(child.error.as_deref(), Some("compile error"));
+}
+
+async fn wait_for_trace_count(
+    client: &reqwest::Client,
+    daemon_url: &str,
+    min_count: usize,
+) -> TracesListResponse {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let resp: TracesListResponse = client
+            .get(format!("{daemon_url}/api/v1/traces?limit=50"))
+            .send()
+            .await
+            .expect("get traces")
+            .error_for_status()
+            .expect("200")
+            .json()
+            .await
+            .expect("traces json");
+        if resp.spans.len() >= min_count || tokio::time::Instant::now() >= deadline {
+            return resp;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn mock_reasoning_openai_router() -> Router {
+    Router::new()
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "Qwen4-35B-A3B/UD-Q4_K_XL",
+                            "loaded": true,
+                            "size_gb": 19.5,
+                            "vram_gb": 19.5,
+                            "context_length": 65536
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                let model = body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("qwen4")
+                    .to_string();
+                let wants_stream = body
+                    .get("stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !wants_stream {
+                    return Json(json!({
+                        "id": "chatcmpl-reason-ns",
+                        "object": "chat.completion",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "careful analysis",
+                                "content": "final answer"
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 15,
+                            "completion_tokens": 7,
+                            "total_tokens": 22,
+                            "completion_tokens_details": { "reasoning_tokens": 3 }
+                        }
+                    }))
+                    .into_response();
+                }
+
+                let chunks = vec![
+                    Ok::<Bytes, std::io::Error>(Bytes::from(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"stream thought\"}}]}\n\n",
+                    )),
+                    Ok(Bytes::from(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"}}]}\n\n",
+                    )),
+                    Ok(Bytes::from(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":10,\"completion_tokens_details\":{\"reasoning_tokens\":4}}}\n\n",
+                    )),
+                    Ok(Bytes::from("data: [DONE]\n\n")),
+                ];
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                    .expect("sse response")
+            }),
+        )
+}
+
+#[tokio::test]
+async fn providers_endpoint_detects_hermes_env_keys_without_leaking_secrets() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let env_file = dir.path().join(".env");
+    let kimi_secret = "sk-kimi-super-secret-do-not-leak";
+    let anth_secret = "sk-ant-super-secret-do-not-leak";
+    let gem_secret = "dummy-gemini-placeholder-do-not-leak";
+    fs::write(
+        &env_file,
+        format!(
+            "KIMI_API_KEY={kimi_secret}\nANTHROPIC_API_KEY={anth_secret}\nGEMINI_API_KEY={gem_secret}\n"
+        ),
+    )
+    .expect("write env");
+
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: 11435,
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        hermes_env_path: env_file,
+        remote_nodes: vec![RemoteNode {
+            name: "anthropic".to_string(),
+            url: "https://api.anthropic.com".to_string(),
+            ephemeral: false,
+            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+            protocol: RemoteProtocol::Anthropic,
+        }],
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+
+    let client = reqwest::Client::new();
+    let raw = client
+        .get(format!("{daemon_url}/api/v1/providers"))
+        .send()
+        .await
+        .expect("get providers")
+        .error_for_status()
+        .expect("200")
+        .text()
+        .await
+        .expect("text");
+
+    assert!(!raw.contains(kimi_secret), "KIMI secret must never leak");
+    assert!(!raw.contains(anth_secret), "Anthropic secret must never leak");
+    assert!(!raw.contains(gem_secret), "Gemini secret must never leak");
+
+    let resp: ProvidersResponse = serde_json::from_str(&raw).expect("parse ProvidersResponse");
+    assert_eq!(resp.gateway_base_url, "http://127.0.0.1:11435");
+    assert!(resp.sdk_snippets.len() >= 4);
+
+    let kimi = resp
+        .providers
+        .iter()
+        .find(|p| p.preset.id == "kimi")
+        .expect("kimi");
+    assert!(kimi.key_detected);
+    assert_eq!(kimi.detected_env_key.as_deref(), Some("KIMI_API_KEY"));
+    assert!(!kimi.configured);
+
+    let anth = resp
+        .providers
+        .iter()
+        .find(|p| p.preset.id == "anthropic")
+        .expect("anthropic");
+    assert!(anth.key_detected);
+    assert_eq!(anth.detected_env_key.as_deref(), Some("ANTHROPIC_API_KEY"));
+    assert!(anth.configured);
+
+    let gem = resp
+        .providers
+        .iter()
+        .find(|p| p.preset.id == "gemini")
+        .expect("gemini");
+    assert!(gem.key_detected);
+    assert_eq!(gem.detected_env_key.as_deref(), Some("GEMINI_API_KEY"));
+}
+
+#[tokio::test]
+async fn anthropic_messages_endpoint_routes_to_local_openai_json_and_sse_with_hive_and_traces() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (unsloth_url, _u_h) = spawn_axum(mock_reasoning_openai_router()).await;
+    let state = build_test_daemon(
+        unsloth_url,
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("missing.env"),
+    );
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Non-streaming POST /v1/messages -> local OpenAI backend
+    let ns_resp = client
+        .post(format!("{daemon_url}/v1/messages"))
+        .header("x-api-key", "local")
+        .header("anthropic-version", "2023-06-01")
+        .header(HIVE_HDR_ORCHESTRATOR, "Claude Code")
+        .json(&json!({
+            "model": "qwen4",
+            "max_tokens": 256,
+            "system": [{"type": "text", "text": "You are terse."}],
+            "messages": [{"role": "user", "content": "Explain KV cache"}]
+        }))
+        .send()
+        .await
+        .expect("anthropic ns");
+    assert_eq!(ns_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ns_resp
+            .headers()
+            .get("x-local-ai-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("unsloth")
+    );
+    let ns_json: Value = ns_resp.json().await.expect("ns json");
+    assert_eq!(ns_json["type"], "message");
+    assert_eq!(ns_json["role"], "assistant");
+    assert_eq!(ns_json["stop_reason"], "end_turn");
+    assert_eq!(ns_json["usage"]["input_tokens"], 15);
+    assert_eq!(ns_json["usage"]["output_tokens"], 7);
+    let blocks = ns_json["content"].as_array().expect("content array");
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["type"] == "thinking" && b["thinking"] == "careful analysis")
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "final answer")
+    );
+
+    // 2. Streaming POST /v1/messages -> local OpenAI backend (Anthropic SSE)
+    let sse_resp = client
+        .post(format!("{daemon_url}/v1/messages"))
+        .header("x-api-key", "local")
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "qwen4",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "Stream a greeting"}]
+        }))
+        .send()
+        .await
+        .expect("anthropic sse");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(
+        sse_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"))
+    );
+    let sse_text = sse_resp.text().await.expect("sse text");
+    assert!(sse_text.contains("event: message_start"), "got: {sse_text}");
+    assert!(
+        sse_text.contains("event: content_block_start"),
+        "got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"type\":\"thinking_delta\"") && sse_text.contains("stream thought"),
+        "got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"type\":\"text_delta\"") && sse_text.contains("hello "),
+        "got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("event: content_block_stop"),
+        "got: {sse_text}"
+    );
+    assert!(sse_text.contains("event: message_delta"), "got: {sse_text}");
+    assert!(sse_text.contains("event: message_stop"), "got: {sse_text}");
+
+    // 3. Verify Hive Mind captured both runs with Thinking + Output + Done phase
+    let hive_snap: HiveSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/hive/state"))
+        .send()
+        .await
+        .expect("hive state")
+        .json()
+        .await
+        .expect("hive json");
+    assert_eq!(hive_snap.runs.len(), 2);
+    assert!(hive_snap.runs.iter().all(|r| r.phase == HivePhase::Done));
+    assert!(
+        hive_snap
+            .runs
+            .iter()
+            .any(|r| r.thinking_preview.contains("stream thought")
+                && r.output_preview.contains("hello world"))
+    );
+
+    // 4. Verify SQLite Traces persisted both spans
+    let traces = wait_for_trace_count(&client, &daemon_url, 2).await;
+    assert_eq!(traces.spans.len(), 2);
+    let detail: TraceDetailResponse = client
+        .get(format!(
+            "{daemon_url}/api/v1/traces/{}",
+            traces.spans[0].trace_id
+        ))
+        .send()
+        .await
+        .expect("trace detail")
+        .json()
+        .await
+        .expect("detail json");
+    assert!(!detail.spans.is_empty());
+    assert!(detail.spans[0].status_ok);
+    assert!(
+        detail.spans[0].output_content.contains("hello world")
+            || detail.spans[0].output_content.contains("final answer")
+    );
+}
+
+#[tokio::test]
+async fn openai_to_anthropic_remote_and_native_anthropic_passthrough() {
+    type CapturedHeaderQuad = (Option<String>, Option<String>, Option<String>, Option<String>);
+
+    #[derive(Default)]
+    struct AnthropicMockLog {
+        models_headers: Mutex<Vec<CapturedHeaderQuad>>,
+        messages_headers: Mutex<Vec<CapturedHeaderQuad>>,
+        received_models: Mutex<Vec<String>>,
+    }
+
+    let log = Arc::new(AnthropicMockLog::default());
+    let log_m = Arc::clone(&log);
+    let log_c = Arc::clone(&log);
+
+    let mock_anthropic = Router::new()
+        .route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let log = Arc::clone(&log_m);
+                async move {
+                    let h = |k: &str| {
+                        headers
+                            .get(k)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                    };
+                    log.models_headers.lock().expect("lock").push((
+                        h("x-api-key"),
+                        h("anthropic-version"),
+                        h("authorization"),
+                        h("x-local-ai-dash-probe"),
+                    ));
+                    Json(json!({
+                        "data": [
+                            {"id": "claude-sonnet-4-20250514", "type": "model"}
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/messages",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let log = Arc::clone(&log_c);
+                async move {
+                    let h = |k: &str| {
+                        headers
+                            .get(k)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string)
+                    };
+                    log.messages_headers.lock().expect("lock").push((
+                        h("x-api-key"),
+                        h("anthropic-version"),
+                        h("authorization"),
+                        h("x-local-ai-dash-probe"),
+                    ));
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    log.received_models.lock().expect("lock").push(model.clone());
+
+                    let wants_stream = body
+                        .get("stream")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !wants_stream {
+                        return Json(json!({
+                            "id": "msg_upstream_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": model,
+                            "content": [
+                                {"type": "thinking", "thinking": "claude thought"},
+                                {"type": "text", "text": "claude reply"}
+                            ],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 21, "output_tokens": 9}
+                        }))
+                        .into_response();
+                    }
+
+                    let chunks = vec![
+                        Ok::<Bytes, std::io::Error>(Bytes::from(
+                            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"type\":\"message\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":30,\"output_tokens\":0}}}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"deep thought\"}}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"streamed claude\"}}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":14}}\n\n",
+                        )),
+                        Ok(Bytes::from(
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                        )),
+                    ];
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                        .expect("anth sse")
+                }
+            }),
+        );
+
+    let (anth_url, _a_h) = spawn_axum(mock_anthropic).await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let env_file = dir.path().join(".env");
+    fs::write(&env_file, "ANTHROPIC_API_KEY=sk-ant-env-secret\n").expect("write env");
+
+    let config = AppConfig {
+        backends: BackendConfig {
+            unsloth_url: closed_local_url(),
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        hermes_env_path: env_file,
+        remote_nodes: vec![RemoteNode {
+            name: "anthropic".to_string(),
+            url: anth_url,
+            ephemeral: false,
+            api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+            protocol: RemoteProtocol::Anthropic,
+        }],
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // 1. RemoteNodeProber probes Anthropic with x-api-key + anthropic-version (never Bearer or Probe header)
+    let models: ModelsListResponse = client
+        .get(format!("{daemon_url}/v1/models"))
+        .send()
+        .await
+        .expect("models")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        models
+            .data
+            .iter()
+            .any(|m| m.id == "anthropic/claude-sonnet-4-20250514")
+    );
+    {
+        let mh = log.models_headers.lock().expect("lock");
+        assert_eq!(mh.len(), 1);
+        assert_eq!(mh[0].0.as_deref(), Some("sk-ant-env-secret"));
+        assert_eq!(mh[0].1.as_deref(), Some("2023-06-01"));
+        assert_eq!(mh[0].2, None, "Anthropic probe must never send Authorization");
+        assert_eq!(mh[0].3, None, "Anthropic probe must never send X-Local-AI-Dash-Probe");
+    }
+
+    // 2. Outbound POST /v1/chat/completions -> RemoteProtocol::Anthropic (non-stream)
+    let oa_ns = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "anthropic/claude-sonnet-4-20250514",
+            "messages": [
+                {"role": "system", "content": "Be brief"},
+                {"role": "user", "content": "Hi Claude"}
+            ]
+        }))
+        .send()
+        .await
+        .expect("oa->anth ns");
+    assert_eq!(oa_ns.status(), StatusCode::OK);
+    assert_eq!(
+        oa_ns
+            .headers()
+            .get("x-local-ai-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("remote:anthropic")
+    );
+    let oa_ns_json: Value = oa_ns.json().await.expect("oa json");
+    assert_eq!(oa_ns_json["object"], "chat.completion");
+    assert_eq!(oa_ns_json["choices"][0]["message"]["content"], "claude reply");
+    assert_eq!(
+        oa_ns_json["choices"][0]["message"]["reasoning_content"],
+        "claude thought"
+    );
+    assert_eq!(oa_ns_json["usage"]["prompt_tokens"], 21);
+    assert_eq!(oa_ns_json["usage"]["completion_tokens"], 9);
+
+    // 3. Outbound POST /v1/chat/completions -> RemoteProtocol::Anthropic (streaming SSE)
+    let oa_sse = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "anthropic/claude-sonnet-4-20250514",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Stream Claude"}]
+        }))
+        .send()
+        .await
+        .expect("oa->anth sse");
+    assert_eq!(oa_sse.status(), StatusCode::OK);
+    let oa_sse_text = oa_sse.text().await.expect("sse text");
+    assert!(oa_sse_text.contains("\"reasoning_content\":\"deep thought\""));
+    assert!(oa_sse_text.contains("\"content\":\"streamed claude\""));
+    assert!(oa_sse_text.contains("data: [DONE]"));
+
+    // 4. Native POST /v1/messages with implicit `claude-*` routing + `x-api-key: local` fallback
+    let native_sse = client
+        .post(format!("{daemon_url}/v1/messages"))
+        .header("x-api-key", "local")
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [{"role": "user", "content": "Native stream"}]
+        }))
+        .send()
+        .await
+        .expect("native anth sse");
+    assert_eq!(native_sse.status(), StatusCode::OK);
+    let native_sse_text = native_sse.text().await.expect("native sse");
+    assert!(native_sse_text.contains("thinking_delta"));
+    assert!(native_sse_text.contains("streamed claude"));
+
+    // 5. Native POST /v1/messages with explicit BYOK `x-api-key` overrides env fallback
+    let byok_ns = client
+        .post(format!("{daemon_url}/v1/messages"))
+        .header("x-api-key", "sk-ant-byok-override")
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "BYOK key check"}]
+        }))
+        .send()
+        .await
+        .expect("byok anth");
+    assert_eq!(byok_ns.status(), StatusCode::OK);
+
+    {
+        let hdrs = log.messages_headers.lock().expect("lock");
+        assert_eq!(hdrs.len(), 4);
+        for (i, (api_key, version, auth, _)) in hdrs.iter().enumerate() {
+            assert_eq!(
+                version.as_deref(),
+                Some("2023-06-01"),
+                "call {i} must send anthropic-version"
+            );
+            assert_eq!(*auth, None, "call {i} must NEVER send Authorization Bearer");
+            if i < 3 {
+                assert_eq!(api_key.as_deref(), Some("sk-ant-env-secret"));
+            } else {
+                assert_eq!(api_key.as_deref(), Some("sk-ant-byok-override"));
+            }
+        }
+        let models_seen = log.received_models.lock().expect("lock");
+        assert!(
+            models_seen
+                .iter()
+                .all(|m| m == "claude-sonnet-4-20250514")
+        );
+    }
+
+    // Verify Hive Mind & SQLite Traces recorded all 4 calls
+    let hive_snap: HiveSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/hive/state"))
+        .send()
+        .await
+        .expect("hive")
+        .json()
+        .await
+        .expect("hive json");
+    assert_eq!(hive_snap.runs.len(), 4);
+    assert!(hive_snap.runs.iter().all(|r| r.phase == HivePhase::Done));
+    assert!(
+        hive_snap
+            .runs
+            .iter()
+            .any(|r| r.thinking_preview.contains("deep thought")
+                && r.output_preview.contains("streamed claude")
+                && r.prompt_tokens == 30
+                && r.completion_tokens == 14)
+    );
+
+    let traces = wait_for_trace_count(&client, &daemon_url, 4).await;
+    assert_eq!(traces.spans.len(), 4);
+}
+
+#[tokio::test]
+async fn openai_responses_endpoint_json_and_sse_with_hive_and_traces() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (unsloth_url, _u_h) = spawn_axum(mock_reasoning_openai_router()).await;
+    let state = build_test_daemon(
+        unsloth_url,
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("missing.env"),
+    );
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Non-stream POST /v1/responses
+    let ns_resp = client
+        .post(format!("{daemon_url}/v1/responses"))
+        .header(HIVE_HDR_ORCHESTRATOR, "Codex")
+        .json(&json!({
+            "model": "qwen4",
+            "instructions": "Respond concisely.",
+            "input": "Summarize the patch.",
+            "max_output_tokens": 128
+        }))
+        .send()
+        .await
+        .expect("responses ns");
+    assert_eq!(ns_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ns_resp
+            .headers()
+            .get("x-local-ai-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("unsloth")
+    );
+    let ns_json: Value = ns_resp.json().await.expect("ns json");
+    assert_eq!(ns_json["object"], "response");
+    assert_eq!(ns_json["status"], "completed");
+    assert_eq!(ns_json["model"], "qwen4");
+    assert_eq!(ns_json["usage"]["input_tokens"], 15);
+    assert_eq!(ns_json["usage"]["output_tokens"], 7);
+    let output_arr = ns_json["output"].as_array().expect("output array");
+    let msg_item = output_arr
+        .iter()
+        .find(|item| item["type"] == "message")
+        .expect("message output item");
+    assert_eq!(msg_item["role"], "assistant");
+    assert_eq!(msg_item["content"][0]["type"], "output_text");
+    assert_eq!(msg_item["content"][0]["text"], "final answer");
+
+    // 2. Streaming POST /v1/responses
+    let sse_resp = client
+        .post(format!("{daemon_url}/v1/responses"))
+        .json(&json!({
+            "model": "qwen4",
+            "stream": true,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "Write code"}]}]
+        }))
+        .send()
+        .await
+        .expect("responses sse");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = sse_resp.text().await.expect("sse text");
+    assert!(
+        sse_text.contains("event: response.created"),
+        "got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("event: response.reasoning_summary_text.delta")
+            && sse_text.contains("stream thought"),
+        "got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("event: response.output_text.delta") && sse_text.contains("hello "),
+        "got: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("event: response.completed"),
+        "got: {sse_text}"
+    );
+
+    // 3. Hive + SQLite Traces verified
+    let hive_snap: HiveSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/hive/state"))
+        .send()
+        .await
+        .expect("hive")
+        .json()
+        .await
+        .expect("hive json");
+    assert_eq!(hive_snap.runs.len(), 2);
+    assert!(hive_snap.runs.iter().all(|r| r.phase == HivePhase::Done));
+
+    let traces = wait_for_trace_count(&client, &daemon_url, 2).await;
+    assert_eq!(traces.spans.len(), 2);
+}
+
+#[tokio::test]
+async fn gemini_native_and_openai_compat_routing_json_and_sse() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (unsloth_url, _u_h) = spawn_axum(mock_reasoning_openai_router()).await;
+
+    // Mock Gemini OpenAI-compatible server mounted under `/v1beta/openai/*`
+    let oa_compat_hits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let oa_compat_hits_c = Arc::clone(&oa_compat_hits);
+    let mock_gemini_oa = Router::new()
+        .route(
+            "/v1beta/openai/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "models/gemini-2.5-flash", "object": "model"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1beta/openai/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let hits = Arc::clone(&oa_compat_hits_c);
+                async move {
+                    let m = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    hits.lock().expect("lock").push(m.clone());
+                    Json(json!({
+                        "id": "chatcmpl-gem-oa",
+                        "object": "chat.completion",
+                        "model": m,
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "from gemini openai compat"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 4}
+                    }))
+                }
+            }),
+        );
+    let (gem_oa_root, _goa_h) = spawn_axum(mock_gemini_oa).await;
+
+    // Mock Native Gemini server mounted at `/v1beta/models` and `/v1beta/models/{*action}`
+    let gem_native_keys = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>)>::new()));
+    let gem_keys_m = Arc::clone(&gem_native_keys);
+    let gem_keys_p = Arc::clone(&gem_native_keys);
+    let mock_gemini_native = Router::new()
+        .route(
+            "/v1beta/models",
+            get(move |headers: HeaderMap| {
+                let keys = Arc::clone(&gem_keys_m);
+                async move {
+                    keys.lock().expect("lock").push((
+                        "GET /v1beta/models".to_string(),
+                        headers
+                            .get("x-goog-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string),
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string),
+                    ));
+                    Json(json!({
+                        "models": [
+                            {"name": "models/gemini-2.5-pro"}
+                        ]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1beta/models/{*action}",
+            post(
+                move |axum::extract::Path(action): axum::extract::Path<String>,
+                      uri: axum::extract::OriginalUri,
+                      headers: HeaderMap| {
+                    let keys = Arc::clone(&gem_keys_p);
+                    async move {
+                        let tag = match uri.query() {
+                            Some(q) => format!("POST /v1beta/models/{action}?{q}"),
+                            None => format!("POST /v1beta/models/{action}"),
+                        };
+                        keys.lock().expect("lock").push((
+                            tag,
+                            headers
+                                .get("x-goog-api-key")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                            headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string),
+                        ));
+                        if action.ends_with(":streamGenerateContent") {
+                            let chunks = vec![
+                                Ok::<Bytes, std::io::Error>(Bytes::from(
+                                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem thought\",\"thought\":true}]},\"index\":0}]}\n\n",
+                                )),
+                                Ok(Bytes::from(
+                                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"gem answer\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":6,\"thoughtsTokenCount\":2,\"totalTokenCount\":17}}\n\n",
+                                )),
+                            ];
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                                .expect("gem sse");
+                        }
+                        Json(json!({
+                            "candidates": [{
+                                "content": {
+                                    "role": "model",
+                                    "parts": [
+                                        {"text": "native gem reply"}
+                                    ]
+                                },
+                                "finishReason": "STOP",
+                                "index": 0
+                            }],
+                            "usageMetadata": {
+                                "promptTokenCount": 9,
+                                "candidatesTokenCount": 3,
+                                "totalTokenCount": 12
+                            }
+                        }))
+                        .into_response()
+                    }
+                },
+            ),
+        );
+    let (gem_native_url, _gn_h) = spawn_axum(mock_gemini_native).await;
+
+    let env_file = dir.path().join(".env");
+    fs::write(&env_file, "GEMINI_API_KEY=dummy-test-gemini-key\n").expect("write env");
+
+    let config = AppConfig {
+        backends: BackendConfig {
+            unsloth_url,
+            llama_server_url: closed_local_url(),
+            strata_url: closed_local_url(),
+            ollama_url: closed_local_url(),
+        },
+        hermes_env_path: env_file,
+        remote_nodes: vec![
+            RemoteNode {
+                name: "gemini-oa".to_string(),
+                url: format!("{gem_oa_root}/v1beta/openai"),
+                ephemeral: false,
+                api_key_env: Some("GEMINI_API_KEY".to_string()),
+                protocol: RemoteProtocol::OpenAi,
+            },
+            RemoteNode {
+                name: "gemini-native".to_string(),
+                url: gem_native_url,
+                ephemeral: false,
+                api_key_env: Some("GEMINI_API_KEY".to_string()),
+                protocol: RemoteProtocol::Gemini,
+            },
+        ],
+        storage: local_ai_core::StorageConfig {
+            benchmarks_path: dir.path().join("bench.json"),
+            dynamic_nodes_path: dir.path().join("nodes.json"),
+            coding_evals_path: dir.path().join("evals.jsonl"),
+            model_profiles_path: dir.path().join("profiles.json"),
+            ..Default::default()
+        },
+        wake_lock: Some(WakeLockMode::Off),
+        ..Default::default()
+    };
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // 1. GET /v1/models probes BOTH `/v1beta/openai/models` and native `/v1beta/models`, stripping `models/` prefix
+    let models: ModelsListResponse = client
+        .get(format!("{daemon_url}/v1/models"))
+        .send()
+        .await
+        .expect("models")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        models
+            .data
+            .iter()
+            .any(|m| m.id == "gemini-oa/gemini-2.5-flash"),
+        "expected models/ stripped from OpenAI-compat Gemini probe: {:?}",
+        models.data.iter().map(|m| &m.id).collect::<Vec<_>>()
+    );
+    assert!(
+        models
+            .data
+            .iter()
+            .any(|m| m.id == "gemini-native/gemini-2.5-pro"),
+        "expected models/ stripped from native Gemini probe"
+    );
+
+    // 2. POST /v1/chat/completions -> Gemini OpenAI-compat `/v1beta/openai/chat/completions`
+    let compat_resp = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "gemini-oa/gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "Hello compat"}]
+        }))
+        .send()
+        .await
+        .expect("compat chat");
+    assert_eq!(compat_resp.status(), StatusCode::OK);
+    let compat_json: Value = compat_resp.json().await.expect("compat json");
+    assert_eq!(
+        compat_json["choices"][0]["message"]["content"],
+        "from gemini openai compat"
+    );
+    assert_eq!(
+        *oa_compat_hits.lock().expect("lock"),
+        vec!["gemini-2.5-flash".to_string()]
+    );
+
+    // 3. POST /v1beta/models/qwen4:generateContent -> local Unsloth backend
+    let loc_gem = client
+        .post(format!("{daemon_url}/v1beta/models/qwen4:generateContent"))
+        .json(&json!({
+            "systemInstruction": {"parts": [{"text": "Be concise"}]},
+            "contents": [{"role": "user", "parts": [{"text": "Say hi"}]}]
+        }))
+        .send()
+        .await
+        .expect("local gemini ns");
+    assert_eq!(loc_gem.status(), StatusCode::OK);
+    let loc_gem_json: Value = loc_gem.json().await.expect("json");
+    assert_eq!(loc_gem_json["candidates"][0]["content"]["role"], "model");
+    assert_eq!(loc_gem_json["candidates"][0]["finishReason"], "STOP");
+    assert_eq!(loc_gem_json["usageMetadata"]["promptTokenCount"], 15);
+    let parts = loc_gem_json["candidates"][0]["content"]["parts"]
+        .as_array()
+        .expect("parts");
+    assert!(
+        parts
+            .iter()
+            .any(|p| p["text"] == "careful analysis" && p["thought"] == true)
+    );
+    assert!(parts.iter().any(|p| p["text"] == "final answer"));
+
+    // 4. POST /v1beta/models/qwen4:streamGenerateContent?alt=sse -> local Unsloth backend
+    let loc_gem_sse = client
+        .post(format!(
+            "{daemon_url}/v1beta/models/qwen4:streamGenerateContent?alt=sse"
+        ))
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "Stream hi"}]}]
+        }))
+        .send()
+        .await
+        .expect("local gemini sse");
+    assert_eq!(loc_gem_sse.status(), StatusCode::OK);
+    let loc_gem_sse_text = loc_gem_sse.text().await.expect("sse text");
+    assert!(
+        loc_gem_sse_text.contains("\"thought\":true")
+            && loc_gem_sse_text.contains("stream thought"),
+        "got: {loc_gem_sse_text}"
+    );
+    assert!(
+        loc_gem_sse_text.contains("\"text\":\"hello \"")
+            && loc_gem_sse_text.contains("\"finishReason\":\"STOP\""),
+        "got: {loc_gem_sse_text}"
+    );
+
+    // 5. Outbound POST /v1/chat/completions -> RemoteProtocol::Gemini
+    let oa_to_gem = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .json(&json!({
+            "model": "gemini-native/gemini-2.5-pro",
+            "messages": [{"role": "user", "content": "Outbound gemini"}]
+        }))
+        .send()
+        .await
+        .expect("oa->gem");
+    assert_eq!(oa_to_gem.status(), StatusCode::OK);
+    let oa_to_gem_json: Value = oa_to_gem.json().await.expect("json");
+    assert_eq!(
+        oa_to_gem_json["choices"][0]["message"]["content"],
+        "native gem reply"
+    );
+
+    // 6. Native Gemini passthrough POST /v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse
+    let nat_gem_sse = client
+        .post(format!(
+            "{daemon_url}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ))
+        .json(&json!({
+            "contents": [{"role": "user", "parts": [{"text": "Native stream"}]}]
+        }))
+        .send()
+        .await
+        .expect("native gem sse");
+    assert_eq!(nat_gem_sse.status(), StatusCode::OK);
+    let nat_gem_text = nat_gem_sse.text().await.expect("text");
+    assert!(nat_gem_text.contains("gem thought"));
+    assert!(nat_gem_text.contains("gem answer"));
+
+    {
+        let keys = gem_native_keys.lock().expect("lock");
+        assert!(keys.len() >= 3);
+        for (tag, goog_key, auth) in keys.iter() {
+            assert_eq!(
+                goog_key.as_deref(),
+                Some("dummy-test-gemini-key"),
+                "{tag} must send x-goog-api-key"
+            );
+            assert_eq!(
+                *auth, None,
+                "{tag} must NEVER send Authorization Bearer"
+            );
+        }
+        assert!(
+            keys.iter()
+                .any(|(tag, _, _)| tag == "POST /v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+            "expected ?alt=sse preserved on native Gemini stream: {keys:?}"
+        );
+    }
+
+    // Verify Hive Mind & SQLite Traces captured Gemini thoughts + outputs
+    let hive_snap: HiveSnapshotResponse = client
+        .get(format!("{daemon_url}/api/v1/hive/state"))
+        .send()
+        .await
+        .expect("hive")
+        .json()
+        .await
+        .expect("hive json");
+    assert!(
+        hive_snap
+            .runs
+            .iter()
+            .any(|r| r.thinking_preview.contains("gem thought")
+                && r.output_preview.contains("gem answer")
+                && r.prompt_tokens == 11
+                && r.completion_tokens == 6
+                && r.reasoning_tokens == 2)
+    );
+
+    let traces = wait_for_trace_count(&client, &daemon_url, 5).await;
+    assert!(traces.spans.len() >= 5);
 }

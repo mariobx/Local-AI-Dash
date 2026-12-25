@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use local_ai_core::{
     BackendKind, BenchmarkRecord, BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse,
     CodingEvalSummary, CodingEvalsResponse, DashboardSnapshot, HistoryBucket, HistoryResponse,
-    ModelActionRequest, ModelActionResponse, StreamEvent, TraceAnalyticsResponse,
+    HiveEvent, HiveOrchestratorState, HiveRunSummary, HiveSnapshotResponse, ModelActionRequest,
+    ModelActionResponse, RemoteNodeStatus, StreamEvent, TraceAnalyticsResponse,
     TraceDetailResponse, TraceFilter, TracePruneResponse, TracesListResponse,
 };
 use rust_glass::Waker;
@@ -18,6 +20,22 @@ use tokio_tungstenite::tungstenite::Message;
 const MAX_PEEK_CHARS: usize = 8000;
 const MAX_TRACKED_PEEK_MODELS: usize = 16;
 const MAX_QUICK_OUTPUT_CHARS: usize = 8000;
+const MAX_HIVE_EVENTS: usize = 1024;
+const MAX_HIVE_HYDRATED_RUNS: usize = 256;
+const PRIMARY_CORR_TTL: Duration = Duration::from_secs(120);
+const MAX_PRIMARY_CORRS: usize = 512;
+const PEER_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const PEER_WS_HANDSHAKE_BACKOFF_MIN_SECS: u64 = 15;
+const PEER_WS_HANDSHAKE_BACKOFF_MAX_SECS: u64 = 30;
+const PEER_WS_DISCONNECT_BACKOFF_MIN_SECS: u64 = 3;
+const PEER_WS_DISCONNECT_BACKOFF_MAX_SECS: u64 = 30;
+
+/// Monotonically-sequenced Hive Mind event entry for lossless per-frame GUI ingestion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequencedHiveEvent {
+    pub seq: u64,
+    pub event: HiveEvent,
+}
 
 /// Configured target daemon node (e.g. Local or a remote GPU box).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +74,18 @@ pub struct LiveDataState {
     pub status_toast: Option<String>,
     pub active_node_name: String,
     pub active_node_url: String,
+    /// Hydrated orchestrator snapshot from `GET /api/v1/hive/state` (plus live pulse updates).
+    pub hive_orchestrator: HiveOrchestratorState,
+    /// Hydrated initial active/recent runs from `GET /api/v1/hive/state`.
+    pub hive_hydrated_runs: Vec<HiveRunSummary>,
+    /// Monotonic hydration generation (increments whenever a fresh `/api/v1/hive/state` arrives).
+    pub hive_hydration_gen: u64,
+    /// Bounded rolling log of sequenced live Hive events (primary WS + peer-aggregated WS, deduplicated by correlation_id).
+    pub hive_events: VecDeque<SequencedHiveEvent>,
+    /// Latest monotonic sequence number assigned in `hive_events`.
+    pub hive_last_seq: u64,
+    /// Active peer daemon names whose WebSockets are currently aggregated into the Hive.
+    pub hive_connected_peers: Vec<String>,
 }
 
 impl Default for LiveDataState {
@@ -86,6 +116,12 @@ impl Default for LiveDataState {
             status_toast: None,
             active_node_name: "Local".to_string(),
             active_node_url: "http://127.0.0.1:11435".to_string(),
+            hive_orchestrator: HiveOrchestratorState::default(),
+            hive_hydrated_runs: Vec::new(),
+            hive_hydration_gen: 0,
+            hive_events: VecDeque::new(),
+            hive_last_seq: 0,
+            hive_connected_peers: Vec::new(),
         }
     }
 }
@@ -247,7 +283,63 @@ fn wake_ui(waker: &Arc<Mutex<Option<Waker>>>) {
 }
 
 fn normalize_base_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_string()
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some(stripped) = trimmed.strip_suffix("/v1") {
+        stripped.trim_end_matches('/').to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn split_scheme_host_port_path(raw: &str) -> (String, String, Option<u16>, String) {
+    let norm = normalize_base_url(raw);
+    let (scheme, rest) = if let Some((s, r)) = norm.split_once("://") {
+        (s.to_ascii_lowercase(), r)
+    } else {
+        ("http".to_string(), norm.as_str())
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+        None => (rest, String::new()),
+    };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        if let Some((v6, rem)) = after_open.split_once(']') {
+            let p = rem.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+            (v6.to_ascii_lowercase(), p)
+        } else {
+            (authority.to_ascii_lowercase(), None)
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':')
+        && let Ok(p) = p_str.parse::<u16>()
+    {
+        (h.to_ascii_lowercase(), Some(p))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    let effective_port = port.or(match scheme.as_str() {
+        "https" | "wss" => Some(443),
+        _ => Some(80),
+    });
+    (scheme, host, effective_port, path)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
+}
+
+fn urls_match_same_daemon(a: &str, b: &str) -> bool {
+    let (sa, ha, pa, path_a) = split_scheme_host_port_path(a);
+    let (sb, hb, pb, path_b) = split_scheme_host_port_path(b);
+    if ha.is_empty() || hb.is_empty() {
+        return false;
+    }
+    let same_scheme = sa == sb
+        || (matches!(sa.as_str(), "http" | "ws") && matches!(sb.as_str(), "http" | "ws"))
+        || (matches!(sa.as_str(), "https" | "wss") && matches!(sb.as_str(), "https" | "wss"));
+    if !same_scheme || pa != pb || path_a != path_b {
+        return false;
+    }
+    ha == hb || (is_loopback_host(&ha) && is_loopback_host(&hb))
 }
 
 fn ws_stream_url(base_url: &str) -> String {
@@ -858,14 +950,607 @@ async fn run_quick_prompt_task(
     wake_ui(&waker);
 }
 
+#[derive(Clone)]
+struct HiveSharedContext {
+    http: reqwest::Client,
+    primary_epoch: Arc<AtomicU64>,
+    state: Arc<Mutex<LiveDataState>>,
+    seen_primary_corrs: Arc<Mutex<HashMap<String, Instant>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+fn record_primary_corr(seen: &mut HashMap<String, Instant>, corr: &str, now: Instant) {
+    seen.insert(corr.to_string(), now);
+    if seen.len() > MAX_PRIMARY_CORRS {
+        prune_seen_primary_corrs(seen, now);
+    }
+}
+
+fn is_primary_corr_seen(seen: &mut HashMap<String, Instant>, corr: &str, now: Instant) -> bool {
+    match seen.get(corr).copied() {
+        Some(ts) if now.saturating_duration_since(ts) <= PRIMARY_CORR_TTL => true,
+        Some(_) => {
+            seen.remove(corr);
+            false
+        }
+        None => false,
+    }
+}
+
+fn prune_seen_primary_corrs(seen: &mut HashMap<String, Instant>, now: Instant) {
+    seen.retain(|_, ts| now.saturating_duration_since(*ts) <= PRIMARY_CORR_TTL);
+    if seen.len() > MAX_PRIMARY_CORRS {
+        let excess = seen.len() - MAX_PRIMARY_CORRS;
+        let mut entries: Vec<(String, Instant)> =
+            seen.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        entries.sort_by_key(|(_, ts)| *ts);
+        for (k, _) in entries.into_iter().take(excess) {
+            seen.remove(&k);
+        }
+    }
+}
+
+fn apply_orchestrator_pulse(orch: &mut HiveOrchestratorState, event: &HiveEvent) {
+    let HiveEvent::OrchestratorPulse {
+        ts_ms,
+        orchestrator,
+        goal,
+        status,
+        active_task,
+        detail,
+        session_id,
+    } = event
+    else {
+        return;
+    };
+
+    let session_changed =
+        session_id.is_some() && orch.session_id.is_some() && orch.session_id != *session_id;
+    if !orchestrator.trim().is_empty() {
+        orch.name = orchestrator.trim().to_string();
+    }
+    if let Some(g) = goal {
+        orch.goal = Some(g.clone());
+    } else if session_changed {
+        orch.goal = None;
+    }
+    if !status.trim().is_empty() {
+        orch.status = status.trim().to_string();
+    }
+    let is_idle = orch.status.eq_ignore_ascii_case("idle");
+    if let Some(t) = active_task {
+        orch.active_task = Some(t.clone());
+    } else if is_idle || session_changed {
+        orch.active_task = None;
+    }
+    if let Some(d) = detail {
+        orch.detail = Some(d.clone());
+    } else if is_idle || session_changed {
+        orch.detail = None;
+    }
+    if let Some(sid) = session_id {
+        orch.session_id = Some(sid.clone());
+    }
+    orch.updated_at_ms = orch.updated_at_ms.max(*ts_ms);
+}
+
+fn prefix_peer_request_id(id: &str, peer_name: &str) -> String {
+    if id.starts_with("peer:") {
+        id.to_string()
+    } else {
+        format!("peer:{peer_name}:{id}")
+    }
+}
+
+fn rewrite_peer_event(event: HiveEvent, peer_name: &str) -> HiveEvent {
+    let mut rewritten = event.with_peer_node(peer_name);
+    match &mut rewritten {
+        HiveEvent::OrchestratorPulse { .. } => {}
+        HiveEvent::Dispatch {
+            request_id,
+            parent_request_id,
+            ..
+        } => {
+            *request_id = prefix_peer_request_id(request_id, peer_name);
+            if let Some(parent) = parent_request_id.as_mut()
+                && !parent.trim().is_empty()
+            {
+                *parent = prefix_peer_request_id(parent, peer_name);
+            }
+        }
+        HiveEvent::Token { request_id, .. } | HiveEvent::Complete { request_id, .. } => {
+            *request_id = prefix_peer_request_id(request_id, peer_name);
+        }
+    }
+    rewritten
+}
+
+fn rewrite_peer_run(mut run: HiveRunSummary, peer_name: &str) -> HiveRunSummary {
+    if run.node.trim().is_empty() || run.node.eq_ignore_ascii_case("local") {
+        run.node = peer_name.to_string();
+    }
+    run.request_id = prefix_peer_request_id(&run.request_id, peer_name);
+    if let Some(parent) = run.parent_request_id.as_mut()
+        && !parent.trim().is_empty()
+    {
+        *parent = prefix_peer_request_id(parent, peer_name);
+    }
+    run
+}
+
+fn push_hive_event(
+    guard: &mut LiveDataState,
+    event: HiveEvent,
+    from_peer: Option<&str>,
+    seen_primary_corrs: &mut HashMap<String, Instant>,
+) -> bool {
+    let now = Instant::now();
+    let final_event = match from_peer {
+        None => {
+            if let Some(corr) = event
+                .correlation_id()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                record_primary_corr(seen_primary_corrs, corr, now);
+            }
+            if matches!(event, HiveEvent::OrchestratorPulse { .. }) {
+                apply_orchestrator_pulse(&mut guard.hive_orchestrator, &event);
+            }
+            event
+        }
+        Some(peer_name) => {
+            // Only accept peer Dispatch/Token/Complete so peer heartbeats never overwrite
+            // the primary orchestrator's name, goal, or active status.
+            if matches!(event, HiveEvent::OrchestratorPulse { .. }) {
+                return false;
+            }
+            // Drop cross-host proxied duplicates already observed from the primary daemon.
+            if let Some(corr) = event
+                .correlation_id()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && is_primary_corr_seen(seen_primary_corrs, corr, now)
+            {
+                return false;
+            }
+            rewrite_peer_event(event, peer_name)
+        }
+    };
+
+    guard.hive_last_seq = guard.hive_last_seq.saturating_add(1);
+    let seq = guard.hive_last_seq;
+    while guard.hive_events.len() >= MAX_HIVE_EVENTS {
+        guard.hive_events.pop_front();
+    }
+    guard.hive_events.push_back(SequencedHiveEvent {
+        seq,
+        event: final_event,
+    });
+    true
+}
+
+fn cap_hydrated_runs(runs: &mut Vec<HiveRunSummary>) {
+    if runs.len() > MAX_HIVE_HYDRATED_RUNS {
+        runs.sort_by(|a, b| {
+            a.phase
+                .is_terminal()
+                .cmp(&b.phase.is_terminal())
+                .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
+        });
+        runs.truncate(MAX_HIVE_HYDRATED_RUNS);
+    }
+}
+
+fn apply_primary_hive_hydration(
+    guard: &mut LiveDataState,
+    snap: HiveSnapshotResponse,
+    seen_primary_corrs: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
+    if snap.orchestrator.updated_at_ms >= guard.hive_orchestrator.updated_at_ms
+        || guard.hive_orchestrator.updated_at_ms == 0
+    {
+        guard.hive_orchestrator = snap.orchestrator;
+    }
+
+    let mut primary_corrs: HashSet<String> = HashSet::new();
+    for run in &snap.runs {
+        if let Some(corr) = run
+            .correlation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            record_primary_corr(seen_primary_corrs, corr, now);
+            primary_corrs.insert(corr.to_string());
+        }
+    }
+
+    let mut merged: Vec<HiveRunSummary> = snap.runs;
+    for existing in guard.hive_hydrated_runs.drain(..) {
+        if existing.request_id.starts_with("peer:") {
+            let is_dup = existing
+                .correlation_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|c| !c.is_empty() && primary_corrs.contains(c));
+            if !is_dup {
+                merged.push(existing);
+            }
+        }
+    }
+    cap_hydrated_runs(&mut merged);
+    guard.hive_hydrated_runs = merged;
+    guard.hive_hydration_gen = guard.hive_hydration_gen.saturating_add(1);
+}
+
+fn apply_peer_hive_hydration(
+    guard: &mut LiveDataState,
+    peer_name: &str,
+    snap: HiveSnapshotResponse,
+    seen_primary_corrs: &mut HashMap<String, Instant>,
+    now: Instant,
+) -> bool {
+    let primary_hydrated_corrs: HashSet<String> = guard
+        .hive_hydrated_runs
+        .iter()
+        .filter(|r| !r.request_id.starts_with("peer:"))
+        .filter_map(|r| r.correlation_id.as_deref().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let peer_prefix = format!("peer:{peer_name}:");
+    let mut new_peer_runs: Vec<HiveRunSummary> = Vec::new();
+    for run in snap.runs {
+        let is_dup = run
+            .correlation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|corr| {
+                primary_hydrated_corrs.contains(corr)
+                    || is_primary_corr_seen(seen_primary_corrs, corr, now)
+            });
+        if !is_dup {
+            new_peer_runs.push(rewrite_peer_run(run, peer_name));
+        }
+    }
+
+    let had_prev_for_peer = guard
+        .hive_hydrated_runs
+        .iter()
+        .any(|r| r.request_id.starts_with(&peer_prefix));
+    if new_peer_runs.is_empty() && !had_prev_for_peer {
+        return false;
+    }
+
+    guard
+        .hive_hydrated_runs
+        .retain(|r| !r.request_id.starts_with(&peer_prefix));
+    guard.hive_hydrated_runs.extend(new_peer_runs);
+    cap_hydrated_runs(&mut guard.hive_hydrated_runs);
+    guard.hive_hydration_gen = guard.hive_hydration_gen.saturating_add(1);
+    true
+}
+
+async fn hydrate_primary_hive_state(ctx: HiveSharedContext, base_url: String, epoch: u64) {
+    let url = format!("{base_url}/api/v1/hive/state");
+    let Ok(resp) = ctx.http.get(&url).send().await else {
+        return;
+    };
+    if !resp.status().is_success() {
+        // Gracefully ignore 404 (older daemons) and transient non-2xx responses.
+        return;
+    }
+    let Ok(snap) = resp.json::<HiveSnapshotResponse>().await else {
+        return;
+    };
+    if ctx.primary_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
+    let now = Instant::now();
+    let updated = if let Ok(mut g) = ctx.state.lock()
+        && let Ok(mut seen) = ctx.seen_primary_corrs.lock()
+    {
+        if ctx.primary_epoch.load(Ordering::Acquire) != epoch {
+            false
+        } else {
+            apply_primary_hive_hydration(&mut g, snap, &mut seen, now);
+            true
+        }
+    } else {
+        false
+    };
+    if updated {
+        wake_ui(&ctx.waker);
+    }
+}
+
+async fn hydrate_peer_hive_state(
+    ctx: HiveSharedContext,
+    peer_name: String,
+    peer_url: String,
+    epoch: u64,
+) {
+    let url = format!("{peer_url}/api/v1/hive/state");
+    let Ok(resp) = ctx.http.get(&url).send().await else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(snap) = resp.json::<HiveSnapshotResponse>().await else {
+        return;
+    };
+    if ctx.primary_epoch.load(Ordering::Acquire) != epoch {
+        return;
+    }
+    let now = Instant::now();
+    let updated = if let Ok(mut g) = ctx.state.lock()
+        && let Ok(mut seen) = ctx.seen_primary_corrs.lock()
+    {
+        if ctx.primary_epoch.load(Ordering::Acquire) != epoch {
+            false
+        } else {
+            apply_peer_hive_hydration(&mut g, &peer_name, snap, &mut seen, now)
+        }
+    } else {
+        false
+    };
+    if updated {
+        wake_ui(&ctx.waker);
+    }
+}
+
+struct PeerConnectionGuard {
+    peer_name: String,
+    epoch: u64,
+    ctx: HiveSharedContext,
+    connected: bool,
+}
+
+impl PeerConnectionGuard {
+    fn mark_connected(&mut self) {
+        if self.connected {
+            return;
+        }
+        if self.ctx.primary_epoch.load(Ordering::Acquire) != self.epoch {
+            return;
+        }
+        self.connected = true;
+        let mut changed = false;
+        if let Ok(mut g) = self.ctx.state.lock()
+            && !g.hive_connected_peers.iter().any(|p| p == &self.peer_name)
+        {
+            g.hive_connected_peers.push(self.peer_name.clone());
+            g.hive_connected_peers.sort();
+            g.hive_connected_peers.dedup();
+            changed = true;
+        }
+        if changed {
+            wake_ui(&self.ctx.waker);
+        }
+    }
+
+    fn mark_disconnected(&mut self) {
+        if !self.connected {
+            return;
+        }
+        self.connected = false;
+        if self.ctx.primary_epoch.load(Ordering::Acquire) != self.epoch {
+            return;
+        }
+        let mut changed = false;
+        if let Ok(mut g) = self.ctx.state.lock() {
+            let prev_len = g.hive_connected_peers.len();
+            g.hive_connected_peers.retain(|p| p != &self.peer_name);
+            changed = g.hive_connected_peers.len() != prev_len;
+        }
+        if changed {
+            wake_ui(&self.ctx.waker);
+        }
+    }
+}
+
+impl Drop for PeerConnectionGuard {
+    fn drop(&mut self) {
+        self.mark_disconnected();
+    }
+}
+
+async fn run_peer_aggregator_task(
+    ctx: HiveSharedContext,
+    peer_name: String,
+    peer_url: String,
+    epoch: u64,
+) {
+    let ws_url = ws_stream_url(&peer_url);
+    let mut handshake_backoff_secs = PEER_WS_HANDSHAKE_BACKOFF_MIN_SECS;
+    let mut disconnect_backoff_secs = PEER_WS_DISCONNECT_BACKOFF_MIN_SECS;
+    let mut conn_guard = PeerConnectionGuard {
+        peer_name: peer_name.clone(),
+        epoch,
+        ctx: ctx.clone(),
+        connected: false,
+    };
+
+    loop {
+        if ctx.primary_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+
+        match tokio::time::timeout(
+            PEER_WS_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        {
+            Ok(Ok((mut ws, _))) => {
+                let connected_at = Instant::now();
+                handshake_backoff_secs = PEER_WS_HANDSHAKE_BACKOFF_MIN_SECS;
+                conn_guard.mark_connected();
+
+                tokio::spawn(hydrate_peer_hive_state(
+                    ctx.clone(),
+                    peer_name.clone(),
+                    peer_url.clone(),
+                    epoch,
+                ));
+
+                while let Some(msg) = ws.next().await {
+                    if ctx.primary_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    match msg {
+                        Ok(Message::Text(text)) => {
+                            if let Ok(StreamEvent::Hive { event }) =
+                                serde_json::from_str::<StreamEvent>(&text)
+                            {
+                                let accepted = if let Ok(mut g) = ctx.state.lock()
+                                    && let Ok(mut seen) = ctx.seen_primary_corrs.lock()
+                                {
+                                    if ctx.primary_epoch.load(Ordering::Acquire) != epoch {
+                                        return;
+                                    }
+                                    push_hive_event(&mut g, event, Some(&peer_name), &mut seen)
+                                } else {
+                                    false
+                                };
+                                if accepted {
+                                    wake_ui(&ctx.waker);
+                                }
+                            }
+                        }
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => {}
+                    }
+                }
+
+                conn_guard.mark_disconnected();
+                if connected_at.elapsed() >= Duration::from_secs(15) {
+                    disconnect_backoff_secs = PEER_WS_DISCONNECT_BACKOFF_MIN_SECS;
+                }
+                let delay = Duration::from_secs(disconnect_backoff_secs);
+                disconnect_backoff_secs =
+                    (disconnect_backoff_secs * 2).min(PEER_WS_DISCONNECT_BACKOFF_MAX_SECS);
+                tokio::time::sleep(delay).await;
+            }
+            Ok(Err(_)) | Err(_) => {
+                // Non-Local-AI-Dash HTTP server (e.g. 404 / plain HTTP) or unreachable peer:
+                // back off quietly (15–30s) without spamming logs or blocking primary UI.
+                conn_guard.mark_disconnected();
+                let delay = Duration::from_secs(handshake_backoff_secs);
+                handshake_backoff_secs =
+                    (handshake_backoff_secs * 2).min(PEER_WS_HANDSHAKE_BACKOFF_MAX_SECS);
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
+struct PeerTaskHandle {
+    peer_url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct PeerAggregatorManager {
+    tasks: HashMap<String, PeerTaskHandle>,
+}
+
+impl PeerAggregatorManager {
+    fn reconcile(
+        &mut self,
+        remote_nodes: &[RemoteNodeStatus],
+        primary_base_url: &str,
+        epoch: u64,
+        ctx: &HiveSharedContext,
+    ) {
+        let mut desired: HashMap<String, String> = HashMap::new();
+        let mut claimed_urls: Vec<String> = Vec::new();
+        for node in remote_nodes {
+            if !node.online || node.ephemeral {
+                continue;
+            }
+            let peer_name = node.name.trim();
+            let peer_url = normalize_base_url(&node.url);
+            if peer_name.is_empty() || peer_url.is_empty() {
+                continue;
+            }
+            if urls_match_same_daemon(&peer_url, primary_base_url) {
+                continue;
+            }
+            if claimed_urls
+                .iter()
+                .any(|u| urls_match_same_daemon(u, &peer_url))
+            {
+                continue;
+            }
+            claimed_urls.push(peer_url.clone());
+            desired.insert(peer_name.to_string(), peer_url);
+        }
+
+        // Stop tasks for peers that went offline, were removed, or changed URL.
+        let to_stop: Vec<String> = self
+            .tasks
+            .iter()
+            .filter_map(|(name, handle)| match desired.get(name) {
+                Some(url) if url == &handle.peer_url => None,
+                _ => Some(name.clone()),
+            })
+            .collect();
+        for name in to_stop {
+            if let Some(handle) = self.tasks.remove(&name) {
+                handle.task.abort();
+            }
+        }
+
+        // Spawn aggregator tasks for newly online eligible peers.
+        for (peer_name, peer_url) in desired {
+            self.tasks.entry(peer_name.clone()).or_insert_with(|| {
+                let task = tokio::spawn(run_peer_aggregator_task(
+                    ctx.clone(),
+                    peer_name,
+                    peer_url.clone(),
+                    epoch,
+                ));
+                PeerTaskHandle { peer_url, task }
+            });
+        }
+    }
+
+    fn sync_from_state(&mut self, primary_base_url: &str, epoch: u64, ctx: &HiveSharedContext) {
+        let remote_nodes = ctx
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| g.snapshot.as_ref().map(|s| s.remote_nodes.clone()));
+        if let Some(nodes) = remote_nodes {
+            self.reconcile(&nodes, primary_base_url, epoch, ctx);
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for (_, handle) in self.tasks.drain() {
+            handle.task.abort();
+        }
+    }
+}
+
 fn handle_stream_event(
     ev: StreamEvent,
     state: &Arc<Mutex<LiveDataState>>,
+    seen_primary_corrs: &Arc<Mutex<HashMap<String, Instant>>>,
     waker: &Arc<Mutex<Option<Waker>>>,
-) {
+) -> Option<Vec<RemoteNodeStatus>> {
+    let mut updated_remote_nodes = None;
+    let mut should_wake = true;
     if let Ok(mut g) = state.lock() {
         match ev {
             StreamEvent::Snapshot { snapshot } => {
+                updated_remote_nodes = Some(snapshot.remote_nodes.clone());
                 g.snapshot = Some(*snapshot);
                 g.connected = true;
                 g.last_error = None;
@@ -906,9 +1591,19 @@ fn handle_stream_event(
             StreamEvent::Alert { level: _, message } => {
                 g.status_toast = Some(message);
             }
+            StreamEvent::Hive { event } => {
+                if let Ok(mut seen) = seen_primary_corrs.lock() {
+                    should_wake = push_hive_event(&mut g, event, None, &mut seen);
+                } else {
+                    should_wake = false;
+                }
+            }
         }
     }
-    wake_ui(waker);
+    if should_wake {
+        wake_ui(waker);
+    }
+    updated_remote_nodes
 }
 
 async fn worker_loop(
@@ -923,6 +1618,18 @@ async fn worker_loop(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
+    let seen_primary_corrs: Arc<Mutex<HashMap<String, Instant>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let primary_epoch = Arc::new(AtomicU64::new(0));
+    let hive_ctx = HiveSharedContext {
+        http: http.clone(),
+        primary_epoch: Arc::clone(&primary_epoch),
+        state: Arc::clone(&state),
+        seen_primary_corrs: Arc::clone(&seen_primary_corrs),
+        waker: Arc::clone(&waker),
+    };
+    let mut peer_mgr = PeerAggregatorManager::default();
+
     let mut base_url = normalize_base_url(&initial_node.base_url);
     let mut window = "15m".to_string();
     let mut trace_filter = TraceFilter::default();
@@ -934,18 +1641,37 @@ async fn worker_loop(
     evals_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let current_epoch = primary_epoch.load(Ordering::Acquire);
         let online = fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
         if online {
             backoff_secs = 1;
+            peer_mgr.sync_from_state(&base_url, current_epoch, &hive_ctx);
             let ws_url = ws_stream_url(&base_url);
             if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
+                tokio::spawn(hydrate_primary_hive_state(
+                    hive_ctx.clone(),
+                    base_url.clone(),
+                    current_epoch,
+                ));
                 loop {
                     tokio::select! {
                         msg = ws.next() => {
                             match msg {
                                 Some(Ok(Message::Text(text))) => {
-                                    if let Ok(ev) = serde_json::from_str::<StreamEvent>(&text) {
-                                        handle_stream_event(ev, &state, &waker);
+                                    if let Ok(ev) = serde_json::from_str::<StreamEvent>(&text)
+                                        && let Some(remote_nodes) = handle_stream_event(
+                                            ev,
+                                            &state,
+                                            &seen_primary_corrs,
+                                            &waker,
+                                        )
+                                    {
+                                        peer_mgr.reconcile(
+                                            &remote_nodes,
+                                            &base_url,
+                                            current_epoch,
+                                            &hive_ctx,
+                                        );
                                     }
                                 }
                                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
@@ -976,10 +1702,22 @@ async fn worker_loop(
                         }
                         cmd = rx.recv() => {
                             match cmd {
-                                Some(ClientCommand::Shutdown) | None => return,
+                                Some(ClientCommand::Shutdown) | None => {
+                                    primary_epoch.fetch_add(1, Ordering::AcqRel);
+                                    peer_mgr.stop_all();
+                                    return;
+                                }
                                 Some(ClientCommand::SwitchNode { name, base_url: next_url }) => {
+                                    primary_epoch.fetch_add(1, Ordering::AcqRel);
+                                    peer_mgr.stop_all();
                                     base_url = normalize_base_url(&next_url);
-                                    reset_for_node(&state, &waker, name, base_url.clone());
+                                    reset_for_node(
+                                        &state,
+                                        &seen_primary_corrs,
+                                        &waker,
+                                        name,
+                                        base_url.clone(),
+                                    );
                                     backoff_secs = 1;
                                     break;
                                 }
@@ -1086,6 +1824,12 @@ async fn worker_loop(
                                 }
                                 Some(ClientCommand::RefreshNow) => {
                                     fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
+                                    peer_mgr.sync_from_state(&base_url, current_epoch, &hive_ctx);
+                                    tokio::spawn(hydrate_primary_hive_state(
+                                        hive_ctx.clone(),
+                                        base_url.clone(),
+                                        current_epoch,
+                                    ));
                                 }
                             }
                         }
@@ -1101,10 +1845,22 @@ async fn worker_loop(
             _ = tokio::time::sleep(delay) => {}
             cmd = rx.recv() => {
                 match cmd {
-                    Some(ClientCommand::Shutdown) | None => return,
+                    Some(ClientCommand::Shutdown) | None => {
+                        primary_epoch.fetch_add(1, Ordering::AcqRel);
+                        peer_mgr.stop_all();
+                        return;
+                    }
                     Some(ClientCommand::SwitchNode { name, base_url: next_url }) => {
+                        primary_epoch.fetch_add(1, Ordering::AcqRel);
+                        peer_mgr.stop_all();
                         base_url = normalize_base_url(&next_url);
-                        reset_for_node(&state, &waker, name, base_url.clone());
+                        reset_for_node(
+                            &state,
+                            &seen_primary_corrs,
+                            &waker,
+                            name,
+                            base_url.clone(),
+                        );
                         backoff_secs = 1;
                     }
                     Some(ClientCommand::FetchHistory(next_win)) => {
@@ -1241,11 +1997,15 @@ fn push_peek_for_stream(
 
 fn reset_for_node(
     state: &Arc<Mutex<LiveDataState>>,
+    seen_primary_corrs: &Arc<Mutex<HashMap<String, Instant>>>,
     waker: &Arc<Mutex<Option<Waker>>>,
     name: String,
     base_url: String,
 ) {
     if let Ok(mut g) = state.lock() {
+        if let Ok(mut seen) = seen_primary_corrs.lock() {
+            seen.clear();
+        }
         g.active_node_name = name;
         g.active_node_url = base_url;
         g.snapshot = None;
@@ -1263,6 +2023,11 @@ fn reset_for_node(
         g.peek_model_tps.clear();
         g.peek_labels.clear();
         g.peek_nodes.clear();
+        g.hive_orchestrator = HiveOrchestratorState::default();
+        g.hive_hydrated_runs.clear();
+        g.hive_events.clear();
+        g.hive_connected_peers.clear();
+        g.hive_hydration_gen = g.hive_hydration_gen.saturating_add(1);
         g.connected = false;
         g.last_error = Some("Connecting…".to_string());
     }
@@ -1528,5 +2293,790 @@ mod tests {
         assert_eq!(g.peek_model_tps["Ornith-1.5#2"], 41.0);
         assert!(g.peek_buffers["Ornith-1.5#1"].ends_with("\n\n───\n\n"));
         assert!(!g.peek_buffers["Ornith-1.5#2"].contains("───"));
+    }
+
+    fn make_dispatch_event(
+        request_id: &str,
+        correlation_id: Option<&str>,
+        parent_request_id: Option<&str>,
+        node: &str,
+    ) -> HiveEvent {
+        HiveEvent::Dispatch {
+            ts_ms: 1_700_000_000_000,
+            request_id: request_id.to_string(),
+            correlation_id: correlation_id.map(ToOwned::to_owned),
+            parent_request_id: parent_request_id.map(ToOwned::to_owned),
+            orchestrator: "Antigravity".to_string(),
+            agent_name: Some("coder-1".to_string()),
+            node: node.to_string(),
+            backend: BackendKind::Unsloth,
+            model: "qwen3-coder".to_string(),
+            asked_model: "qwen3-coder".to_string(),
+            task_type: Some("code".to_string()),
+            route_reason: None,
+            attempt: Some(1),
+            prompt_preview: "write tests".to_string(),
+            system_preview: None,
+            stream: true,
+            trace_id: None,
+            span_id: None,
+        }
+    }
+
+    fn make_run_summary(
+        request_id: &str,
+        correlation_id: Option<&str>,
+        parent_request_id: Option<&str>,
+        node: &str,
+        phase: local_ai_core::HivePhase,
+        started_at_ms: i64,
+    ) -> HiveRunSummary {
+        HiveRunSummary {
+            request_id: request_id.to_string(),
+            correlation_id: correlation_id.map(ToOwned::to_owned),
+            parent_request_id: parent_request_id.map(ToOwned::to_owned),
+            orchestrator: "Antigravity".to_string(),
+            agent_name: Some("worker".to_string()),
+            node: node.to_string(),
+            backend: BackendKind::Unsloth,
+            model: "qwen3-coder".to_string(),
+            asked_model: "qwen3-coder".to_string(),
+            task_type: Some("fix".to_string()),
+            route_reason: None,
+            attempt: Some(1),
+            phase,
+            started_at_ms,
+            ended_at_ms: None,
+            prompt_preview: "fix bug".to_string(),
+            system_preview: None,
+            thinking_preview: String::new(),
+            output_preview: String::new(),
+            tool_preview: String::new(),
+            decode_tps: 42.0,
+            latency_ms: 120.0,
+            ttft_ms: Some(18.0),
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            reasoning_tokens: 0,
+            status_code: 200,
+            error: None,
+            trace_id: None,
+        }
+    }
+
+    #[test]
+    fn push_hive_event_monotonic_seq_ring_cap_and_orchestrator_pulse() {
+        let mut g = LiveDataState::default();
+        let mut seen = HashMap::new();
+
+        // Primary OrchestratorPulse updates hive_orchestrator and increments seq.
+        let pulse = HiveEvent::OrchestratorPulse {
+            ts_ms: 1_700_000_001_000,
+            orchestrator: "Antigravity".to_string(),
+            goal: Some("Build Hive Mind".to_string()),
+            status: "active".to_string(),
+            active_task: Some("client.rs".to_string()),
+            detail: Some("aggregating peers".to_string()),
+            session_id: Some("sess-1".to_string()),
+        };
+        assert!(push_hive_event(&mut g, pulse, None, &mut seen));
+        assert_eq!(g.hive_last_seq, 1);
+        assert_eq!(g.hive_events.len(), 1);
+        assert_eq!(g.hive_orchestrator.name, "Antigravity");
+        assert_eq!(g.hive_orchestrator.goal.as_deref(), Some("Build Hive Mind"));
+        assert_eq!(g.hive_orchestrator.active_task.as_deref(), Some("client.rs"));
+        assert_eq!(g.hive_orchestrator.updated_at_ms, 1_700_000_001_000);
+
+        // Peer OrchestratorPulse must be ignored so it never overwrites primary orchestrator.
+        let peer_pulse = HiveEvent::OrchestratorPulse {
+            ts_ms: 1_700_000_002_000,
+            orchestrator: "NYX-Cron".to_string(),
+            goal: Some("Unrelated".to_string()),
+            status: "idle".to_string(),
+            active_task: None,
+            detail: None,
+            session_id: Some("nyx-sess".to_string()),
+        };
+        assert!(!push_hive_event(&mut g, peer_pulse, Some("NYX"), &mut seen));
+        assert_eq!(g.hive_last_seq, 1);
+        assert_eq!(g.hive_orchestrator.name, "Antigravity");
+        assert_eq!(g.hive_orchestrator.goal.as_deref(), Some("Build Hive Mind"));
+
+        // Push beyond MAX_HIVE_EVENTS and assert exact ring cap + strict sequence monotonicity.
+        let extra = 60usize;
+        for i in 0..(MAX_HIVE_EVENTS + extra) {
+            let ev = HiveEvent::Token {
+                ts_ms: 1_700_000_003_000 + i as i64,
+                request_id: format!("req-{i}"),
+                correlation_id: None,
+                node: "local".to_string(),
+                model: "ornith".to_string(),
+                token_kind: local_ai_core::HiveTokenKind::Output,
+                text: "tok".to_string(),
+                decode_tps: 50.0,
+            };
+            assert!(push_hive_event(&mut g, ev, None, &mut seen));
+        }
+
+        let expected_last_seq = (1 + MAX_HIVE_EVENTS + extra) as u64;
+        assert_eq!(g.hive_last_seq, expected_last_seq);
+        assert_eq!(g.hive_events.len(), MAX_HIVE_EVENTS);
+        assert_eq!(
+            g.hive_events.front().expect("front").seq,
+            expected_last_seq - MAX_HIVE_EVENTS as u64 + 1
+        );
+        assert_eq!(g.hive_events.back().expect("back").seq, expected_last_seq);
+        for pair in g.hive_events.iter().zip(g.hive_events.iter().skip(1)) {
+            assert_eq!(pair.0.seq + 1, pair.1.seq);
+        }
+    }
+
+    #[test]
+    fn push_hive_event_peer_deduplication_and_id_rewriting() {
+        let mut g = LiveDataState::default();
+        let mut seen = HashMap::new();
+
+        // 1. Primary event with correlation_id is accepted and recorded.
+        let primary_dispatch =
+            make_dispatch_event("req-10", Some("corr-proxied-1"), None, "NYX");
+        assert!(push_hive_event(&mut g, primary_dispatch, None, &mut seen));
+        assert_eq!(g.hive_events.len(), 1);
+        assert_eq!(g.hive_last_seq, 1);
+
+        // 2. Matching peer Dispatch/Token/Complete with same correlation_id are all dropped.
+        let peer_dup_dispatch =
+            make_dispatch_event("req-99", Some("corr-proxied-1"), None, "local");
+        assert!(!push_hive_event(
+            &mut g,
+            peer_dup_dispatch,
+            Some("NYX"),
+            &mut seen
+        ));
+        let peer_dup_token = HiveEvent::Token {
+            ts_ms: 1_700_000_000_100,
+            request_id: "req-99".to_string(),
+            correlation_id: Some("corr-proxied-1".to_string()),
+            node: "local".to_string(),
+            model: "qwen3-coder".to_string(),
+            token_kind: local_ai_core::HiveTokenKind::Output,
+            text: "dup".to_string(),
+            decode_tps: 40.0,
+        };
+        assert!(!push_hive_event(
+            &mut g,
+            peer_dup_token,
+            Some("NYX"),
+            &mut seen
+        ));
+        let peer_dup_complete = HiveEvent::Complete {
+            ts_ms: 1_700_000_000_200,
+            request_id: "req-99".to_string(),
+            correlation_id: Some("corr-proxied-1".to_string()),
+            node: "local".to_string(),
+            model: "qwen3-coder".to_string(),
+            ok: true,
+            status_code: 200,
+            latency_ms: 200.0,
+            ttft_ms: Some(25.0),
+            decode_tps: 40.0,
+            prompt_tokens: 10,
+            completion_tokens: 20,
+            reasoning_tokens: 0,
+            error: None,
+            trace_id: None,
+        };
+        assert!(!push_hive_event(
+            &mut g,
+            peer_dup_complete,
+            Some("NYX"),
+            &mut seen
+        ));
+        assert_eq!(g.hive_events.len(), 1);
+        assert_eq!(g.hive_last_seq, 1);
+
+        // 3. Direct peer event with non-matching correlation_id is accepted, node -> "NYX",
+        //    request_id & parent_request_id prefixed with "peer:NYX:".
+        let peer_direct = make_dispatch_event(
+            "req-7",
+            Some("corr-nyx-direct"),
+            Some("req-root"),
+            "local",
+        );
+        assert!(push_hive_event(&mut g, peer_direct, Some("NYX"), &mut seen));
+        assert_eq!(g.hive_events.len(), 2);
+        assert_eq!(g.hive_last_seq, 2);
+        match &g.hive_events.back().expect("direct").event {
+            HiveEvent::Dispatch {
+                request_id,
+                parent_request_id,
+                node,
+                correlation_id,
+                ..
+            } => {
+                assert_eq!(node, "NYX");
+                assert_eq!(request_id, "peer:NYX:req-7");
+                assert_eq!(parent_request_id.as_deref(), Some("peer:NYX:req-root"));
+                assert_eq!(correlation_id.as_deref(), Some("corr-nyx-direct"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 4. Already-prefixed parent_request_id is not double-prefixed, and non-local node stays intact.
+        let peer_chained = make_dispatch_event(
+            "req-8",
+            None,
+            Some("peer:OTHER:req-0"),
+            "colab",
+        );
+        assert!(push_hive_event(&mut g, peer_chained, Some("NYX"), &mut seen));
+        match &g.hive_events.back().expect("chained").event {
+            HiveEvent::Dispatch {
+                request_id,
+                parent_request_id,
+                node,
+                ..
+            } => {
+                assert_eq!(node, "colab");
+                assert_eq!(request_id, "peer:NYX:req-8");
+                assert_eq!(parent_request_id.as_deref(), Some("peer:OTHER:req-0"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // 5. Primary correlation cache enforces MAX_PRIMARY_CORRS bound.
+        let now = Instant::now();
+        for i in 0..(MAX_PRIMARY_CORRS + 64) {
+            record_primary_corr(&mut seen, &format!("corr-cap-{i}"), now);
+        }
+        assert!(seen.len() <= MAX_PRIMARY_CORRS);
+    }
+
+    #[test]
+    fn peer_hydration_deduplicates_against_primary_in_either_order() {
+        let now = Instant::now();
+        let primary_snap = HiveSnapshotResponse {
+            orchestrator: HiveOrchestratorState {
+                name: "Antigravity".to_string(),
+                goal: Some("Ship Hive".to_string()),
+                status: "active".to_string(),
+                active_task: None,
+                detail: None,
+                session_id: None,
+                updated_at_ms: 1000,
+            },
+            runs: vec![make_run_summary(
+                "req-primary-1",
+                Some("corr-shared"),
+                None,
+                "NYX",
+                local_ai_core::HivePhase::Streaming,
+                1000,
+            )],
+        };
+        let peer_snap = HiveSnapshotResponse {
+            orchestrator: HiveOrchestratorState {
+                name: "Peer-Orch".to_string(),
+                ..Default::default()
+            },
+            runs: vec![
+                make_run_summary(
+                    "req-nyx-dup",
+                    Some("corr-shared"),
+                    None,
+                    "local",
+                    local_ai_core::HivePhase::Streaming,
+                    1001,
+                ),
+                make_run_summary(
+                    "req-nyx-direct",
+                    Some("corr-direct"),
+                    Some("req-nyx-parent"),
+                    "local",
+                    local_ai_core::HivePhase::Done,
+                    1002,
+                ),
+            ],
+        };
+
+        // Order A: primary hydrates first, then peer hydrates.
+        let mut g1 = LiveDataState::default();
+        let mut seen1 = HashMap::new();
+        apply_primary_hive_hydration(&mut g1, primary_snap.clone(), &mut seen1, now);
+        assert_eq!(g1.hive_hydration_gen, 1);
+        assert!(apply_peer_hive_hydration(
+            &mut g1,
+            "NYX",
+            peer_snap.clone(),
+            &mut seen1,
+            now
+        ));
+        assert_eq!(g1.hive_hydration_gen, 2);
+        assert_eq!(g1.hive_hydrated_runs.len(), 2);
+        assert_eq!(g1.hive_orchestrator.name, "Antigravity");
+        let direct = g1
+            .hive_hydrated_runs
+            .iter()
+            .find(|r| r.request_id == "peer:NYX:req-nyx-direct")
+            .expect("direct peer run");
+        assert_eq!(direct.node, "NYX");
+        assert_eq!(
+            direct.parent_request_id.as_deref(),
+            Some("peer:NYX:req-nyx-parent")
+        );
+
+        // Order B: peer hydrates BEFORE primary hydrates; primary hydration strips the duplicate!
+        let mut g2 = LiveDataState::default();
+        let mut seen2 = HashMap::new();
+        assert!(apply_peer_hive_hydration(
+            &mut g2,
+            "NYX",
+            peer_snap,
+            &mut seen2,
+            now
+        ));
+        assert_eq!(g2.hive_hydrated_runs.len(), 2);
+        apply_primary_hive_hydration(&mut g2, primary_snap, &mut seen2, now);
+        assert_eq!(g2.hive_hydrated_runs.len(), 2);
+        assert!(g2
+            .hive_hydrated_runs
+            .iter()
+            .any(|r| r.request_id == "req-primary-1"));
+        assert!(g2
+            .hive_hydrated_runs
+            .iter()
+            .any(|r| r.request_id == "peer:NYX:req-nyx-direct"));
+        assert!(!g2
+            .hive_hydrated_runs
+            .iter()
+            .any(|r| r.request_id == "peer:NYX:req-nyx-dup"));
+    }
+
+    #[test]
+    fn urls_match_same_daemon_detects_self_and_allows_distinct_peers() {
+        assert!(urls_match_same_daemon(
+            "http://127.0.0.1:11435",
+            "http://127.0.0.1:11435/"
+        ));
+        assert!(urls_match_same_daemon(
+            "http://127.0.0.1:11435",
+            "http://localhost:11435/v1"
+        ));
+        assert!(urls_match_same_daemon(
+            "http://127.0.0.1:11435",
+            "http://[::1]:11435"
+        ));
+        assert!(urls_match_same_daemon(
+            "http://100.115.136.49:11435",
+            "http://100.115.136.49:11435/v1/"
+        ));
+        assert!(!urls_match_same_daemon(
+            "http://127.0.0.1:11435",
+            "http://127.0.0.1:11436"
+        ));
+        assert!(!urls_match_same_daemon(
+            "http://127.0.0.1:11435",
+            "http://100.115.136.49:11435"
+        ));
+    }
+
+    #[test]
+    fn primary_and_peer_ws_aggregation_deduplicates_hydrates_and_resets_on_switch() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (primary_addr, second_primary_addr, _tasks) = rt.block_on(async {
+            let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind peer");
+            let peer_addr = peer_listener.local_addr().expect("peer addr");
+
+            let bad_peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bad peer");
+            let bad_peer_addr = bad_peer_listener.local_addr().expect("bad peer addr");
+
+            let primary_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind primary");
+            let primary_addr = primary_listener.local_addr().expect("primary addr");
+
+            let second_listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind second");
+            let second_addr = second_listener.local_addr().expect("second addr");
+
+            let mut base_snap = crate::app::build_demo_live_state()
+                .snapshot
+                .expect("demo snapshot");
+            base_snap.remote_nodes = vec![
+                RemoteNodeStatus {
+                    name: "NYX".to_string(),
+                    url: format!("http://{peer_addr}"),
+                    ephemeral: false,
+                    dynamic: false,
+                    online: true,
+                    latency_ms: 4.0,
+                    models: vec!["qwen3-coder".to_string()],
+                    active_requests: 0,
+                    decode_tps: 0.0,
+                    error: None,
+                },
+                RemoteNodeStatus {
+                    name: "plain-http-404".to_string(),
+                    url: format!("http://{bad_peer_addr}"),
+                    ephemeral: false,
+                    dynamic: false,
+                    online: true,
+                    latency_ms: 2.0,
+                    models: vec![],
+                    active_requests: 0,
+                    decode_tps: 0.0,
+                    error: None,
+                },
+                RemoteNodeStatus {
+                    name: "colab".to_string(),
+                    url: format!("http://{peer_addr}"),
+                    ephemeral: true,
+                    dynamic: true,
+                    online: true,
+                    latency_ms: 12.0,
+                    models: vec![],
+                    active_requests: 0,
+                    decode_tps: 0.0,
+                    error: None,
+                },
+                RemoteNodeStatus {
+                    name: "self-loop".to_string(),
+                    url: format!("http://{primary_addr}/"),
+                    ephemeral: false,
+                    dynamic: false,
+                    online: true,
+                    latency_ms: 1.0,
+                    models: vec![],
+                    active_requests: 0,
+                    decode_tps: 0.0,
+                    error: None,
+                },
+            ];
+            let primary_snap_body = serde_json::to_string(&base_snap).expect("primary snap");
+
+            let mut second_snap = base_snap.clone();
+            second_snap.remote_nodes.clear();
+            let second_snap_body = serde_json::to_string(&second_snap).expect("second snap");
+
+            let primary_hive_state = serde_json::to_string(&HiveSnapshotResponse {
+                orchestrator: HiveOrchestratorState {
+                    name: "Ananke-Orch".to_string(),
+                    goal: Some("Unified Hive".to_string()),
+                    status: "active".to_string(),
+                    active_task: None,
+                    detail: None,
+                    session_id: None,
+                    updated_at_ms: 5000,
+                },
+                runs: vec![make_run_summary(
+                    "hyd-p1",
+                    Some("corr-hyd-dup"),
+                    None,
+                    "NYX",
+                    local_ai_core::HivePhase::Done,
+                    5000,
+                )],
+            })
+            .expect("primary hive state");
+
+            let peer_hive_state = serde_json::to_string(&HiveSnapshotResponse {
+                orchestrator: HiveOrchestratorState {
+                    name: "NYX-Orch".to_string(),
+                    ..Default::default()
+                },
+                runs: vec![
+                    make_run_summary(
+                        "hyd-nyx-dup",
+                        Some("corr-hyd-dup"),
+                        None,
+                        "local",
+                        local_ai_core::HivePhase::Done,
+                        5001,
+                    ),
+                    make_run_summary(
+                        "hyd-nyx-direct",
+                        Some("corr-hyd-direct"),
+                        None,
+                        "local",
+                        local_ai_core::HivePhase::Done,
+                        5002,
+                    ),
+                ],
+            })
+            .expect("peer hive state");
+
+            let second_hive_state = serde_json::to_string(&HiveSnapshotResponse {
+                orchestrator: HiveOrchestratorState {
+                    name: "Second-Node-Orch".to_string(),
+                    goal: Some("Switched".to_string()),
+                    status: "active".to_string(),
+                    active_task: None,
+                    detail: None,
+                    session_id: None,
+                    updated_at_ms: 9000,
+                },
+                runs: vec![],
+            })
+            .expect("second hive state");
+
+            // Plain HTTP 404 server to ensure non-Local-AI-Dash peers do not break primary UI.
+            let t_bad = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = bad_peer_listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf).await;
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            // Peer ("NYX") server.
+            let t_peer = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = peer_listener.accept().await else {
+                        break;
+                    };
+                    let peer_hive_state = peer_hive_state.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.peek(&mut buf).await else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if head.starts_with("GET /api/v1/stream") {
+                            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                                return;
+                            };
+                            // Wait briefly so primary WS emits corr-live-proxied first.
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            let dup_ev = StreamEvent::Hive {
+                                event: make_dispatch_event(
+                                    "nyx-proxied-local",
+                                    Some("corr-live-proxied"),
+                                    None,
+                                    "local",
+                                ),
+                            };
+                            let direct_ev = StreamEvent::Hive {
+                                event: make_dispatch_event(
+                                    "nyx-direct-1",
+                                    Some("corr-live-direct"),
+                                    None,
+                                    "local",
+                                ),
+                            };
+                            for ev in [dup_ev, direct_ev] {
+                                let txt = serde_json::to_string(&ev).expect("ser peer ev");
+                                if ws.send(Message::Text(txt.into())).await.is_err() {
+                                    return;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        } else {
+                            let _ = stream.read(&mut buf).await;
+                            let body = if head.starts_with("GET /api/v1/hive/state") {
+                                peer_hive_state
+                            } else {
+                                "{}".to_string()
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            // Primary server.
+            let t_primary = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = primary_listener.accept().await else {
+                        break;
+                    };
+                    let snap_body = primary_snap_body.clone();
+                    let hive_body = primary_hive_state.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.peek(&mut buf).await else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if head.starts_with("GET /api/v1/stream") {
+                            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                                return;
+                            };
+                            let ev = StreamEvent::Hive {
+                                event: make_dispatch_event(
+                                    "ananke-proxied-1",
+                                    Some("corr-live-proxied"),
+                                    None,
+                                    "NYX",
+                                ),
+                            };
+                            let txt = serde_json::to_string(&ev).expect("ser primary ev");
+                            let _ = ws.send(Message::Text(txt.into())).await;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        } else {
+                            let _ = stream.read(&mut buf).await;
+                            let body = if head.starts_with("GET /api/v1/snapshot") {
+                                snap_body
+                            } else if head.starts_with("GET /api/v1/hive/state") {
+                                hive_body
+                            } else if head.starts_with("GET /api/v1/history") {
+                                r#"{"window":"15m","buckets":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/benchmarks") {
+                                r#"{"benchmarks":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/coding-evals") {
+                                r#"{"total_records":0,"summaries":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/traces/analytics") {
+                                r#"{"window":"24h","total_calls":0,"error_calls":0,"error_rate_pct":0.0,"prompt_tokens":0,"completion_tokens":0,"reasoning_tokens":0,"total_tokens":0,"p50_latency_ms":0.0,"p95_latency_ms":0.0,"p50_ttft_ms":0.0,"avg_decode_tps":0.0,"by_node":[],"by_model":[],"series":[],"cloud_savings":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/traces") {
+                                r#"{"total":0,"limit":100,"offset":0,"spans":[],"facets":{"nodes":[],"models":[],"projects":[]}}"#.to_string()
+                            } else {
+                                "{}".to_string()
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            // Second primary node for SwitchNode test.
+            let t_second = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = second_listener.accept().await else {
+                        break;
+                    };
+                    let snap_body = second_snap_body.clone();
+                    let hive_body = second_hive_state.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.peek(&mut buf).await else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        if head.starts_with("GET /api/v1/stream") {
+                            let Ok(_ws) = tokio_tungstenite::accept_async(stream).await else {
+                                return;
+                            };
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        } else {
+                            let _ = stream.read(&mut buf).await;
+                            let body = if head.starts_with("GET /api/v1/snapshot") {
+                                snap_body
+                            } else if head.starts_with("GET /api/v1/hive/state") {
+                                hive_body
+                            } else if head.starts_with("GET /api/v1/history") {
+                                r#"{"window":"15m","buckets":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/benchmarks") {
+                                r#"{"benchmarks":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/coding-evals") {
+                                r#"{"total_records":0,"summaries":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/traces/analytics") {
+                                r#"{"window":"24h","total_calls":0,"error_calls":0,"error_rate_pct":0.0,"prompt_tokens":0,"completion_tokens":0,"reasoning_tokens":0,"total_tokens":0,"p50_latency_ms":0.0,"p95_latency_ms":0.0,"p50_ttft_ms":0.0,"avg_decode_tps":0.0,"by_node":[],"by_model":[],"series":[],"cloud_savings":[]}"#.to_string()
+                            } else if head.starts_with("GET /api/v1/traces") {
+                                r#"{"total":0,"limit":100,"offset":0,"spans":[],"facets":{"nodes":[],"models":[],"projects":[]}}"#.to_string()
+                            } else {
+                                "{}".to_string()
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            (primary_addr, second_addr, (t_bad, t_peer, t_primary, t_second))
+        });
+
+        let client = DaemonClientHandle::spawn(NodeTarget {
+            name: "Ananke".to_string(),
+            base_url: format!("http://{primary_addr}"),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            let st = client.snapshot_state();
+            if st.connected
+                && st.hive_orchestrator.name == "Ananke-Orch"
+                && st.hive_connected_peers == vec!["NYX".to_string()]
+                && st.hive_hydrated_runs.len() == 2
+                && st.hive_events.len() == 2
+            {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let st = client.snapshot_state();
+        assert!(
+            ready,
+            "expected unified primary+peer hive state: orch={}, peers={:?}, hydrated={}, events={:?}",
+            st.hive_orchestrator.name,
+            st.hive_connected_peers,
+            st.hive_hydrated_runs.len(),
+            st.hive_events
+        );
+        // Exactly one proxied event and one rewritten direct peer event (zero duplicates!).
+        assert_eq!(st.hive_events.len(), 2);
+        assert!(st.hive_events.iter().any(|e| matches!(
+            &e.event,
+            HiveEvent::Dispatch { request_id, node, .. }
+                if request_id == "ananke-proxied-1" && node == "NYX"
+        )));
+        assert!(st.hive_events.iter().any(|e| matches!(
+            &e.event,
+            HiveEvent::Dispatch { request_id, node, .. }
+                if request_id == "peer:NYX:nyx-direct-1" && node == "NYX"
+        )));
+        assert!(st
+            .hive_hydrated_runs
+            .iter()
+            .any(|r| r.request_id == "hyd-p1"));
+        assert!(st
+            .hive_hydrated_runs
+            .iter()
+            .any(|r| r.request_id == "peer:NYX:hyd-nyx-direct" && r.node == "NYX"));
+        let prev_gen = st.hive_hydration_gen;
+
+        // SwitchNode must clear previous Hive state/peers and hydrate from the new node.
+        client.send(ClientCommand::SwitchNode {
+            name: "Second".to_string(),
+            base_url: format!("http://{second_primary_addr}"),
+        });
+
+        let switch_deadline = Instant::now() + Duration::from_secs(5);
+        let mut switched = false;
+        while Instant::now() < switch_deadline {
+            let s2 = client.snapshot_state();
+            if s2.connected
+                && s2.active_node_name == "Second"
+                && s2.hive_orchestrator.name == "Second-Node-Orch"
+                && s2.hive_hydration_gen > prev_gen
+                && s2.hive_events.is_empty()
+                && s2.hive_hydrated_runs.is_empty()
+                && s2.hive_connected_peers.is_empty()
+            {
+                switched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(switched, "SwitchNode did not reset and re-hydrate Hive state cleanly");
     }
 }

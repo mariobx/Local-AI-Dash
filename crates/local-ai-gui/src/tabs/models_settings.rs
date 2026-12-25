@@ -3,18 +3,19 @@
 use std::cmp::Ordering;
 
 use local_ai_core::{
-    AppConfig, BackendKind, DashboardSnapshot, MemoryFitStatus, ModelType, RemoteNodeStatus,
-    UnifiedModelInfo, WakeLockMode, evaluate_model_fit,
+    AppConfig, BackendKind, DashboardSnapshot, MemoryFitStatus, ModelType, ProviderStatusEntry,
+    RemoteNode, RemoteNodeStatus, RemoteProtocol, SdkConnectSnippet, UnifiedModelInfo,
+    WakeLockMode, evaluate_model_fit, evaluate_provider_statuses,
 };
-use rust_glass::prelude::*;
 use rust_glass::context::Cursor;
+use rust_glass::prelude::*;
 
 use crate::client::{ClientCommand, NodeTarget};
 use crate::theme::{
-    AccentPreset, BG_ACTIVE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG, BORDER_SUBTLE,
-    DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, backend_short_label, draw_rfc_pill, draw_rfc_pill_at, format_gb,
-    truncate_chars,
+    AccentPreset, BG_ACTIVE, BG_BLACK, BG_CODE, BG_ELEVATED, BG_SURFACE, BORDER, BORDER_STRONG,
+    BORDER_SUBTLE, DOT_BAD, DOT_IDLE, DOT_LIVE, DOT_OK, DOT_WARN, SEMANTIC_AMBER, SEMANTIC_PURPLE,
+    SEMANTIC_TEAL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, backend_short_label, draw_rfc_pill,
+    draw_rfc_pill_at, format_gb, truncate_chars,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +57,9 @@ pub struct ModelsSettingsState {
     pub new_node_name: String,
     pub new_node_url: String,
     pub new_node_ephemeral: bool,
+    pub new_node_api_key_env: String,
+    pub new_node_protocol_idx: usize,
+    pub copied_sdk_idx: Option<usize>,
     pub node_action: Option<NodeEditAction>,
 }
 
@@ -65,6 +69,8 @@ pub enum NodeEditAction {
         name: String,
         url: String,
         ephemeral: bool,
+        api_key_env: Option<String>,
+        protocol: RemoteProtocol,
     },
     Remove(String),
 }
@@ -80,6 +86,9 @@ impl Default for ModelsSettingsState {
             new_node_name: String::new(),
             new_node_url: String::new(),
             new_node_ephemeral: false,
+            new_node_api_key_env: String::new(),
+            new_node_protocol_idx: 0,
+            copied_sdk_idx: None,
             node_action: None,
         }
     }
@@ -501,21 +510,34 @@ pub fn show_models_settings_tab(
 
     ui.space(6.0);
 
-    // 2. Settings Deck (Appearance & Glass + Daemon/Backends/Nodes)
+    let _ = nodes;
+    let gateway_base_url = format!("http://127.0.0.1:{}", config.port);
+    let prov = evaluate_provider_statuses(config, &gateway_base_url);
+
+    // 2. Settings Deck (Left: Appearance + Wake-Lock & Backends | Right: Remote & Ephemeral Nodes + BYOK Presets)
     let wide = ui.available_width() >= 960.0;
     if wide {
         ui.grid(2, 14.0, |ui, col| {
             if col == 0 {
                 draw_appearance_section(ui, appearance);
+                ui.space(8.0);
+                draw_backends_section(ui, state, config, snapshot);
             } else {
-                draw_daemon_section(ui, state, config, nodes, snapshot);
+                draw_remote_nodes_section(ui, state, config, snapshot, &prov.providers);
             }
         });
     } else {
         draw_appearance_section(ui, appearance);
         ui.space(8.0);
-        draw_daemon_section(ui, state, config, nodes, snapshot);
+        draw_backends_section(ui, state, config, snapshot);
+        ui.space(8.0);
+        draw_remote_nodes_section(ui, state, config, snapshot, &prov.providers);
     }
+
+    ui.space(8.0);
+
+    // 3. Connect Any SDK & Orchestrator Card (directly below Remote & Ephemeral Nodes)
+    draw_sdk_connect_section(ui, state, &prov.gateway_base_url, &prov.sdk_snippets);
 }
 
 fn draw_setting_control_row(
@@ -619,14 +641,13 @@ fn draw_appearance_section(ui: &mut Ui, appearance: &mut UiAppearanceState) {
     });
 }
 
-fn draw_daemon_section(
+fn draw_backends_section(
     ui: &mut Ui,
     state: &mut ModelsSettingsState,
     config: &AppConfig,
-    nodes: &[NodeTarget],
     snapshot: Option<&DashboardSnapshot>,
 ) {
-    rfc_section(ui, "Wake-Lock, Backends & Nodes", |ui| {
+    rfc_section(ui, "Wake-Lock & Local Backends", |ui| {
         let wl_active = snapshot.map(|s| s.wake_lock.active).unwrap_or(false);
         let wl_mode_str = snapshot
             .map(|s| s.wake_lock.mode)
@@ -692,13 +713,23 @@ fn draw_daemon_section(
                 draw_rfc_divider(ui);
             }
         }
-        draw_rfc_divider(ui);
+    });
+}
 
-        // Live Remote & Ephemeral Nodes section (config.toml + auto-merged local-orch nodes.json)
+fn draw_remote_nodes_section(
+    ui: &mut Ui,
+    state: &mut ModelsSettingsState,
+    config: &AppConfig,
+    snapshot: Option<&DashboardSnapshot>,
+    providers: &[ProviderStatusEntry],
+) {
+    rfc_card(ui, |ui| {
+        // Live Remote & Ephemeral Nodes (config.toml + auto-merged local-orch nodes.json)
+        let effective_nodes = config.effective_remote_nodes_with_source();
         let mut display_nodes: Vec<RemoteNodeStatus> = snapshot
             .map(|s| s.remote_nodes.clone())
             .unwrap_or_default();
-        for rn in &config.remote_nodes {
+        for (rn, is_dynamic) in &effective_nodes {
             if !display_nodes
                 .iter()
                 .any(|d| d.name.eq_ignore_ascii_case(&rn.name))
@@ -707,7 +738,7 @@ fn draw_daemon_section(
                     name: rn.name.clone(),
                     url: rn.url.clone(),
                     ephemeral: rn.ephemeral,
-                    dynamic: false,
+                    dynamic: *is_dynamic,
                     online: false,
                     latency_ms: 0.0,
                     models: Vec::new(),
@@ -717,7 +748,6 @@ fn draw_daemon_section(
                 });
             }
         }
-        let _ = nodes;
 
         let online_count = display_nodes.iter().filter(|n| n.online).count();
         let node_count_label = if display_nodes.is_empty() {
@@ -726,9 +756,9 @@ fn draw_daemon_section(
             format!("{online_count}/{} online", display_nodes.len())
         };
         let hdr_w = ui.available_width();
-        let hdr_r = ui.allocate(vec2(hdr_w, 34.0));
+        let hdr_r = ui.allocate(vec2(hdr_w, 32.0));
         {
-            let st = TextStyle::new(13.0).weight(Weight::Medium);
+            let st = TextStyle::new(13.5).weight(Weight::Semibold);
             let l = ui.layout_text("Remote & Ephemeral Nodes", &st);
             let mut p = ui.painter();
             let b = Rect::from_center_size(
@@ -746,11 +776,14 @@ fn draw_daemon_section(
         }
         let pill_w = 136.0;
         let pill_area =
-            Rect::from_min_size(vec2(hdr_r.max.x - pill_w, hdr_r.min.y), vec2(pill_w, 34.0));
+            Rect::from_min_size(vec2(hdr_r.max.x - pill_w, hdr_r.min.y), vec2(pill_w, 32.0));
         ui.row_in_rect("nodes_count", pill_area, |ui| {
             let dot = if online_count > 0 { DOT_OK } else { DOT_IDLE };
             let txt_w = ui
-                .layout_text(&node_count_label, &TextStyle::new(11.0).weight(Weight::Medium).mono())
+                .layout_text(
+                    &node_count_label,
+                    &TextStyle::new(11.0).weight(Weight::Medium).mono(),
+                )
                 .size
                 .x
                 + 26.0;
@@ -761,13 +794,17 @@ fn draw_daemon_section(
             draw_rfc_pill(ui, &node_count_label, Some(dot), online_count > 0);
         });
 
+        draw_rfc_divider(ui);
+
         if display_nodes.is_empty() {
             ui.styled_text(
-                "No remote or ephemeral GPU nodes configured.",
+                "No remote or cloud BYOK nodes configured yet. Click any preset below to add one in seconds.",
                 TextStyle::new(11.5),
                 TEXT_MUTED,
             );
         } else {
+            let old_spacing = ui.spacing;
+            ui.spacing = 0.0;
             for (idx, rn) in display_nodes.iter().enumerate() {
                 let row_r = ui.allocate(vec2(ui.available_width(), 44.0));
                 let can_remove = !rn.dynamic
@@ -776,6 +813,26 @@ fn draw_daemon_section(
                         .iter()
                         .any(|c| c.name.eq_ignore_ascii_case(&rn.name));
                 let remove_reserve = if can_remove { 64.0 } else { 0.0 };
+
+                let cfg_node = effective_nodes
+                    .iter()
+                    .find(|(c, _)| c.name.eq_ignore_ascii_case(&rn.name))
+                    .map(|(c, _)| c);
+                let has_key = cfg_node
+                    .and_then(|c| c.api_key_env.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let effective_proto = cfg_node
+                    .map(RemoteNode::effective_protocol)
+                    .unwrap_or_else(|| {
+                        RemoteNode {
+                            name: rn.name.clone(),
+                            url: rn.url.clone(),
+                            ephemeral: rn.ephemeral,
+                            api_key_env: None,
+                            protocol: RemoteProtocol::OpenAi,
+                        }
+                        .effective_protocol()
+                    });
 
                 let name_st = TextStyle::new(12.0).weight(Weight::Semibold);
                 let tag_st = TextStyle::new(9.5).weight(Weight::Medium).mono();
@@ -786,21 +843,27 @@ fn draw_daemon_section(
                 let (status_txt, status_dot, status_strong) = format_remote_node_status(rn);
                 let status_lay = ui.layout_text(&status_txt, &status_st);
                 let dyn_lay = rn.dynamic.then(|| ui.layout_text("auto", &tag_st));
-                let has_key = config.remote_nodes.iter().any(|c| {
-                    c.name.eq_ignore_ascii_case(&rn.name)
-                        && c.api_key_env.as_deref().is_some_and(|s| !s.trim().is_empty())
-                });
                 let key_lay = has_key.then(|| ui.layout_text("auth", &tag_st));
+                let proto_badge = match effective_proto {
+                    RemoteProtocol::Anthropic => {
+                        Some((ui.layout_text("anthropic", &tag_st), SEMANTIC_AMBER))
+                    }
+                    RemoteProtocol::Gemini => {
+                        Some((ui.layout_text("gemini", &tag_st), SEMANTIC_PURPLE))
+                    }
+                    RemoteProtocol::OpenAi => None,
+                };
 
-                let url_short = truncate_chars(&rn.url, 30);
+                let url_max_chars = ((row_r.width() * 0.50) / 6.3) as usize;
+                let url_short = truncate_chars(&rn.url, url_max_chars.clamp(20, 46));
                 let url_lay = ui.layout_text(&url_short, &sub_st);
                 let models_summary = if rn.online && !rn.models.is_empty() {
                     if rn.models.len() == 1 {
-                        format!("serving {}", truncate_chars(&rn.models[0], 28))
+                        format!("serving {}", truncate_chars(&rn.models[0], 26))
                     } else {
                         format!(
                             "serving {} (+{})",
-                            truncate_chars(&rn.models[0], 20),
+                            truncate_chars(&rn.models[0], 18),
                             rn.models.len() - 1
                         )
                     }
@@ -815,10 +878,17 @@ fn draw_daemon_section(
 
                 {
                     let mut p = ui.painter();
-                    let line1_y = row_r.min.y + 12.0;
-                    let line2_y = row_r.min.y + 31.0;
+                    let line1_y = row_r.min.y + 13.0;
+                    let line2_y = row_r.min.y + 32.0;
 
-                    // Line 1: status dot + node name + optional auto/auth tags + right status pill
+                    let st_w = (status_lay.size.x + 24.0).min((row_r.width() * 0.42).min(200.0));
+                    let st_rect = Rect::from_min_size(
+                        vec2(row_r.max.x - remove_reserve - st_w, line1_y - 10.0),
+                        vec2(st_w, 20.0),
+                    );
+                    let right_limit = st_rect.min.x - 8.0;
+
+                    // Line 1: status dot + node name + optional auto / auth / protocol tags + right status pill
                     let dot_x = row_r.min.x + 8.0;
                     p.fill(
                         Rect::from_center_size(vec2(dot_x, line1_y), Vec2::splat(6.5)),
@@ -835,43 +905,54 @@ fn draw_daemon_section(
                     lx += name_lay.size.x + 6.0;
 
                     if let Some(ref dl) = dyn_lay {
-                        let r = Rect::from_min_size(
-                            vec2(lx, line1_y - 8.5),
-                            vec2(dl.size.x + 10.0, 17.0),
-                        );
-                        p.fill(r, 4.0, BG_ELEVATED);
-                        p.stroke(r, 4.0, 1.0, BORDER_SUBTLE);
-                        p.text_centered(r, dl, TEXT_MUTED, 1.0);
-                        lx += r.width() + 5.0;
+                        let w = dl.size.x + 10.0;
+                        if lx + w <= right_limit {
+                            let r = Rect::from_min_size(vec2(lx, line1_y - 8.5), vec2(w, 17.0));
+                            p.fill(r, 4.0, BG_ELEVATED);
+                            p.stroke(r, 4.0, 1.0, BORDER_SUBTLE);
+                            p.text_centered(r, dl, TEXT_MUTED, 1.0);
+                            lx += w + 5.0;
+                        }
                     }
                     if let Some(ref kl) = key_lay {
-                        let r = Rect::from_min_size(
-                            vec2(lx, line1_y - 8.5),
-                            vec2(kl.size.x + 10.0, 17.0),
-                        );
-                        p.fill(r, 4.0, BG_ELEVATED);
-                        p.stroke(r, 4.0, 1.0, BORDER_SUBTLE);
-                        p.text_centered(r, kl, SEMANTIC_TEAL, 1.0);
+                        let w = kl.size.x + 10.0;
+                        if lx + w <= right_limit {
+                            let r = Rect::from_min_size(vec2(lx, line1_y - 8.5), vec2(w, 17.0));
+                            p.fill(r, 4.0, BG_ELEVATED);
+                            p.stroke(r, 4.0, 1.0, BORDER_SUBTLE);
+                            p.text_centered(r, kl, SEMANTIC_TEAL, 1.0);
+                            lx += w + 5.0;
+                        }
+                    }
+                    if let Some((ref pl, p_col)) = proto_badge {
+                        let w = pl.size.x + 10.0;
+                        if lx + w <= right_limit {
+                            let r = Rect::from_min_size(vec2(lx, line1_y - 8.5), vec2(w, 17.0));
+                            p.fill(r, 4.0, BG_ELEVATED);
+                            p.stroke(r, 4.0, 1.0, BORDER_SUBTLE);
+                            p.text_centered(r, pl, p_col, 1.0);
+                        }
                     }
 
-                    let st_w = (status_lay.size.x + 24.0).min(210.0);
-                    let st_rect = Rect::from_min_size(
-                        vec2(row_r.max.x - remove_reserve - st_w, line1_y - 10.0),
-                        vec2(st_w, 20.0),
+                    draw_rfc_pill_at(
+                        &mut p,
+                        st_rect,
+                        &status_lay,
+                        Some(status_dot),
+                        status_strong,
                     );
-                    draw_rfc_pill_at(&mut p, st_rect, &status_lay, Some(status_dot), status_strong);
 
-                    // Line 2: URL left + served model(s) right
+                    // Line 2: URL left + served model(s) right (guarded against overlap)
                     p.text(
                         vec2(row_r.min.x + 19.0, line2_y - url_lay.size.y * 0.5),
                         &url_lay,
                         TEXT_MUTED,
                     );
-                    let models_x = (row_r.max.x - models_lay.size.x)
-                        .max(row_r.min.x + 19.0 + url_lay.size.x + 10.0);
-                    if models_x + 20.0 < row_r.max.x {
+                    let max_models_w = (row_r.max.x - (row_r.min.x + 19.0 + url_lay.size.x + 12.0))
+                        .max(0.0);
+                    if models_lay.size.x <= max_models_w {
                         p.text(
-                            vec2(models_x, line2_y - models_lay.size.y * 0.5),
+                            vec2(row_r.max.x - models_lay.size.x, line2_y - models_lay.size.y * 0.5),
                             &models_lay,
                             if rn.online && !rn.models.is_empty() {
                                 TEXT_SECONDARY
@@ -884,7 +965,7 @@ fn draw_daemon_section(
 
                 if can_remove {
                     let rm_rect = Rect::from_min_size(
-                        vec2(row_r.max.x - 58.0, row_r.min.y + 2.0),
+                        vec2(row_r.max.x - 58.0, row_r.min.y + 3.0),
                         vec2(58.0, 20.0),
                     );
                     ui.in_rect(("rm_node", idx), rm_rect, |ui| {
@@ -922,34 +1003,356 @@ fn draw_daemon_section(
                     draw_rfc_divider(ui);
                 }
             }
+            ui.spacing = old_spacing;
         }
 
+        // 1-Click BYOK Provider Preset Strip
+        ui.space(4.0);
+        draw_rfc_divider(ui);
+        ui.space(4.0);
+        draw_provider_preset_strip(ui, state, providers);
+
+        // 2-Row Add Remote Node Form
         ui.space(6.0);
         draw_rfc_divider(ui);
         ui.space(4.0);
+        draw_add_remote_node_form(ui, state, config, providers);
+    });
+}
+
+fn draw_provider_preset_strip(
+    ui: &mut Ui,
+    state: &mut ModelsSettingsState,
+    providers: &[ProviderStatusEntry],
+) {
+    let mut detected_keys: Vec<&str> = Vec::new();
+    for entry in providers {
+        if entry.key_detected
+            && let Some(ref key) = entry.detected_env_key
+            && !detected_keys.contains(&key.as_str())
+        {
+            detected_keys.push(key.as_str());
+        }
+    }
+    let detected_count = detected_keys.len();
+    let badge_label = if detected_count == 1 {
+        "1 key found".to_string()
+    } else if detected_count > 1 {
+        format!("{detected_count} keys found")
+    } else {
+        "Env-only keys".to_string()
+    };
+
+    let avail_w = ui.available_width();
+    let hdr_r = ui.allocate(vec2(avail_w, 22.0));
+    {
+        let title_st = TextStyle::new(11.5).weight(Weight::Semibold);
+        let title_lay = ui.layout_text("1-Click BYOK Provider Presets", &title_st);
+        let badge_st = TextStyle::new(10.0).weight(Weight::Medium).mono();
+        let badge_lay = ui.layout_text(&badge_label, &badge_st);
+        let badge_w = badge_lay.size.x + 24.0;
+        let mut p = ui.painter();
+        p.text(
+            vec2(hdr_r.min.x, hdr_r.center().y - title_lay.size.y * 0.5),
+            &title_lay,
+            TEXT_SECONDARY,
+        );
+        if hdr_r.min.x + title_lay.size.x + 12.0 + badge_w <= hdr_r.max.x {
+            let br = Rect::from_min_size(
+                vec2(hdr_r.max.x - badge_w, hdr_r.center().y - 10.0),
+                vec2(badge_w, 20.0),
+            );
+            draw_rfc_pill_at(
+                &mut p,
+                br,
+                &badge_lay,
+                Some(if detected_count > 0 { DOT_OK } else { DOT_IDLE }),
+                detected_count > 0,
+            );
+        }
+    }
+
+    // Crisp subtle subtitle noting detected unconfigured env keys (never exposing raw secret values)
+    let mut ready_env_keys: Vec<&str> = Vec::new();
+    for entry in providers {
+        if entry.key_detected
+            && !entry.configured
+            && let Some(ref key) = entry.detected_env_key
+            && !ready_env_keys.contains(&key.as_str())
+        {
+            ready_env_keys.push(key.as_str());
+        }
+    }
+
+    let old_spacing = ui.spacing;
+    ui.spacing = 4.0;
+
+    if !ready_env_keys.is_empty() {
+        let sub_txt = format!(
+            "{} detected in env — click a green preset to pre-fill",
+            ready_env_keys.join(", ")
+        );
+        let wrap_w = (avail_w - 16.0).max(120.0);
+        let sub_lay = ui.layout_text(&sub_txt, &TextStyle::new(10.5).mono().wrap(wrap_w));
+        let sub_r = ui.allocate(vec2(avail_w, sub_lay.size.y.max(15.0)));
+        let mut p = ui.painter();
+        p.fill(
+            Rect::from_center_size(vec2(sub_r.min.x + 4.0, sub_r.min.y + 7.5), Vec2::splat(5.5)),
+            Corner::Capsule,
+            DOT_OK,
+        );
+        p.text(vec2(sub_r.min.x + 13.0, sub_r.min.y), &sub_lay, TEXT_SECONDARY);
+    } else {
         ui.styled_text(
-            "Add Remote Node",
-            TextStyle::new(11.0).weight(Weight::Semibold),
+            "Click a preset to pre-fill URL, protocol, and env var name (secrets stay in ~/.hermes/.env).",
+            TextStyle::new(10.5),
             TEXT_MUTED,
         );
+    }
+
+    // Wrapping flow grid of compact OLED glass preset chips
+    let chip_h = 26.0;
+    let gap_x = 6.0;
+    let gap_y = 6.0;
+    let flow_w = ui.available_width().max(120.0);
+    let label_st = TextStyle::new(11.0).weight(Weight::Medium);
+    let added_st = TextStyle::new(9.5).weight(Weight::Medium).mono();
+    let added_lay = ui.layout_text("added", &added_st);
+
+    let mut layouts = Vec::with_capacity(providers.len());
+    let mut placements = Vec::with_capacity(providers.len());
+    let mut cur_x = 0.0_f32;
+    let mut cur_y = 0.0_f32;
+
+    for (idx, entry) in providers.iter().enumerate() {
+        let lbl = ui.layout_text(&entry.preset.label, &label_st);
+        let extra_added = if entry.configured {
+            6.0 + 10.0 + 3.0 + added_lay.size.x
+        } else {
+            0.0
+        };
+        let chip_w = (9.0 + 6.0 + 6.0 + lbl.size.x + extra_added + 9.0).min(flow_w);
+        if cur_x > 0.0 && cur_x + chip_w > flow_w {
+            cur_x = 0.0;
+            cur_y += chip_h + gap_y;
+        }
+        placements.push((idx, cur_x, cur_y, chip_w));
+        layouts.push(lbl);
+        cur_x += chip_w + gap_x;
+    }
+
+    let total_h = if placements.is_empty() {
+        0.0
+    } else {
+        cur_y + chip_h
+    };
+    let flow_rect = ui.allocate(vec2(flow_w, total_h));
+
+    for (idx, rx, ry, rw) in placements {
+        let entry = &providers[idx];
+        let lbl = &layouts[idx];
+        let chip_rect = Rect::from_min_size(
+            vec2(flow_rect.min.x + rx, flow_rect.min.y + ry),
+            vec2(rw, chip_h),
+        );
+        let chip_id = ui.make_id(("byok_preset", entry.preset.id.as_str()));
+        let resp = ui.interact(chip_id, chip_rect, Sense::Click);
+        if resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        let hov = ui
+            .ctx
+            .animate_bool(chip_id.with("hov"), resp.hovered, Tuning::SNAP);
+        let selected = !state.new_node_name.trim().is_empty()
+            && state
+                .new_node_name
+                .trim()
+                .eq_ignore_ascii_case(&entry.preset.id);
+
+        let bg = if selected {
+            BG_ACTIVE
+        } else if entry.configured {
+            BG_BLACK.lerp(BG_ELEVATED, hov)
+        } else {
+            BG_ELEVATED.lerp(BG_ACTIVE, hov)
+        };
+        let border = if selected || hov > 0.3 {
+            BORDER_STRONG
+        } else if entry.key_detected && !entry.configured {
+            DOT_OK.alpha(0.38)
+        } else if entry.configured {
+            BORDER_SUBTLE
+        } else {
+            BORDER
+        };
+        let fg = if selected || hov > 0.3 || (entry.key_detected && !entry.configured) {
+            TEXT_PRIMARY
+        } else if entry.configured {
+            TEXT_MUTED
+        } else {
+            TEXT_SECONDARY
+        };
+        let dot_col = if entry.key_detected { DOT_OK } else { DOT_IDLE };
+
+        {
+            let mut p = ui.painter();
+            let corner = Corner::Radius(7.0);
+            p.fill(chip_rect, corner, bg);
+            p.stroke(chip_rect, corner, 1.0, border);
+
+            let cy = chip_rect.center().y;
+            let mut tx = chip_rect.min.x + 9.0;
+            p.fill(
+                Rect::from_center_size(vec2(tx + 3.0, cy), Vec2::splat(6.0)),
+                Corner::Capsule,
+                dot_col,
+            );
+            tx += 12.0;
+            p.text(vec2(tx, cy - lbl.size.y * 0.5), lbl, fg);
+            tx += lbl.size.x;
+
+            if entry.configured {
+                tx += 6.0;
+                p.icon(vec2(tx + 5.0, cy), 10.0, Icon::Check, DOT_OK.alpha(0.75));
+                tx += 13.0;
+                p.text(
+                    vec2(tx, cy - added_lay.size.y * 0.5),
+                    &added_lay,
+                    TEXT_MUTED,
+                );
+            }
+        }
+
+        let tip = if let Some(ref key) = entry.detected_env_key {
+            if entry.configured {
+                format!("{} · {key} detected (already added)", entry.preset.description)
+            } else {
+                format!(
+                    "{} · {key} detected in env — click to pre-fill",
+                    entry.preset.description
+                )
+            }
+        } else if let Some(first_key) = entry.preset.env_keys.first() {
+            format!(
+                "{} · set {first_key} in env — click to pre-fill",
+                entry.preset.description
+            )
+        } else {
+            entry.preset.description.clone()
+        };
+        let _ = resp.on_hover_text(ui, &tip);
+
+        if resp.clicked() {
+            state.new_node_name = entry.preset.id.clone();
+            state.new_node_url = entry.preset.default_url.clone();
+            state.new_node_api_key_env = entry
+                .detected_env_key
+                .clone()
+                .or_else(|| entry.preset.env_keys.first().cloned())
+                .unwrap_or_default();
+            state.new_node_protocol_idx = protocol_to_idx(entry.preset.protocol);
+            state.new_node_ephemeral = true;
+        }
+    }
+
+    ui.spacing = old_spacing;
+}
+
+fn draw_add_remote_node_form(
+    ui: &mut Ui,
+    state: &mut ModelsSettingsState,
+    config: &AppConfig,
+    providers: &[ProviderStatusEntry],
+) {
+    let env_name = state.new_node_api_key_env.trim();
+    let env_key_found = !env_name.is_empty()
+        && (providers.iter().any(|p| {
+            p.key_detected
+                && p.detected_env_key
+                    .as_deref()
+                    .is_some_and(|k| k == env_name)
+        }) || config.resolve_env_secret(env_name).is_some());
+
+    let avail_w = ui.available_width();
+    let hdr_r = ui.allocate(vec2(avail_w, 22.0));
+    {
+        let title_st = TextStyle::new(11.5).weight(Weight::Semibold);
+        let title_lay = ui.layout_text("Add Remote Node", &title_st);
+        let env_pill_lay = (!env_name.is_empty()).then(|| {
+            let status_txt = if env_key_found {
+                format!("{env_name}: Key found")
+            } else {
+                format!("{env_name}: Not in env")
+            };
+            ui.layout_text(
+                &truncate_chars(&status_txt, 34),
+                &TextStyle::new(10.0).weight(Weight::Medium).mono(),
+            )
+        });
+        let mut p = ui.painter();
+        p.text(
+            vec2(hdr_r.min.x, hdr_r.center().y - title_lay.size.y * 0.5),
+            &title_lay,
+            TEXT_MUTED,
+        );
+        if let Some(ref st_lay) = env_pill_lay {
+            let pw = st_lay.size.x + 24.0;
+            if hdr_r.min.x + title_lay.size.x + 12.0 + pw <= hdr_r.max.x {
+                let pr = Rect::from_min_size(
+                    vec2(hdr_r.max.x - pw, hdr_r.center().y - 10.0),
+                    vec2(pw, 20.0),
+                );
+                draw_rfc_pill_at(
+                    &mut p,
+                    pr,
+                    st_lay,
+                    Some(if env_key_found { DOT_OK } else { DOT_WARN }),
+                    env_key_found,
+                );
+            }
+        }
+    }
+
+    let old_spacing = ui.spacing;
+    ui.spacing = 6.0;
+
+    // Row 1: Name + Base URL
+    ui.horizontal(|ui| {
+        ui.spacing = 6.0;
+        let total_w = ui.available_width();
+        let gap = 6.0;
+        let name_w = ((total_w - gap) * 0.28).clamp(88.0, 170.0);
+        let url_w = (total_w - name_w - gap).max(120.0);
+        ui.add(
+            TextEdit::new(&mut state.new_node_name)
+                .hint("Name (e.g. kimi)")
+                .width(name_w),
+        );
+        ui.add(
+            TextEdit::new(&mut state.new_node_url)
+                .hint("https://api.kimi.ai/coding/v1")
+                .width(url_w),
+        );
+    });
+
+    // Row 2: API Key Env + Protocol toggle + Ephemeral toggle + Add button
+    let row2_w = ui.available_width();
+    let gap = 6.0;
+    let add_w = 56.0;
+    let eph_w = 82.0;
+    let proto_w = measure_protocol_selector_width(ui);
+    let single_row_env_w = row2_w - proto_w - eph_w - add_w - gap * 3.0;
+
+    let mut trigger_add = false;
+    if single_row_env_w >= 112.0 {
         ui.horizontal(|ui| {
-            let total_w = ui.available_width();
-            let add_w = 54.0;
-            let eph_w = 84.0;
-            let gap = 6.0;
-            let rem = (total_w - add_w - eph_w - gap * 3.0).max(160.0);
-            let name_w = (rem * 0.34).clamp(68.0, 118.0);
-            let url_w = (rem - name_w).max(96.0);
+            ui.spacing = gap;
             ui.add(
-                TextEdit::new(&mut state.new_node_name)
-                    .hint("Name")
-                    .width(name_w),
+                TextEdit::new(&mut state.new_node_api_key_env)
+                    .hint("Env var e.g. KIMI_API_KEY")
+                    .width(single_row_env_w),
             );
-            ui.add(
-                TextEdit::new(&mut state.new_node_url)
-                    .hint("http://host:8000/v1")
-                    .width(url_w),
-            );
+            draw_protocol_selector(ui, &mut state.new_node_protocol_idx);
             if rfc_action_button(
                 ui,
                 "Ephemeral",
@@ -964,19 +1367,395 @@ fn draw_daemon_section(
             ) {
                 state.new_node_ephemeral = !state.new_node_ephemeral;
             }
-            let can_add = !state.new_node_name.trim().is_empty()
-                && !state.new_node_url.trim().is_empty();
+            let can_add =
+                !state.new_node_name.trim().is_empty() && !state.new_node_url.trim().is_empty();
             if rfc_action_button(ui, "Add", Some(DOT_OK), add_w, can_add, can_add) {
-                let name = state.new_node_name.trim().to_string();
-                let url = state.new_node_url.trim().trim_end_matches('/').to_string();
-                state.node_action = Some(NodeEditAction::Add {
-                    name,
-                    url,
-                    ephemeral: state.new_node_ephemeral,
-                });
+                trigger_add = true;
             }
         });
+    } else {
+        // Ultra-narrow graceful wrap fallback so controls never clip or overlap
+        ui.horizontal(|ui| {
+            ui.spacing = gap;
+            let env_w = (ui.available_width() - proto_w - gap).max(100.0);
+            ui.add(
+                TextEdit::new(&mut state.new_node_api_key_env)
+                    .hint("Env var e.g. KIMI_API_KEY")
+                    .width(env_w),
+            );
+            draw_protocol_selector(ui, &mut state.new_node_protocol_idx);
+        });
+        ui.horizontal(|ui| {
+            ui.spacing = gap;
+            if rfc_action_button(
+                ui,
+                "Ephemeral",
+                Some(if state.new_node_ephemeral {
+                    SEMANTIC_TEAL
+                } else {
+                    DOT_IDLE
+                }),
+                eph_w,
+                true,
+                state.new_node_ephemeral,
+            ) {
+                state.new_node_ephemeral = !state.new_node_ephemeral;
+            }
+            let can_add =
+                !state.new_node_name.trim().is_empty() && !state.new_node_url.trim().is_empty();
+            if rfc_action_button(ui, "Add", Some(DOT_OK), add_w, can_add, can_add) {
+                trigger_add = true;
+            }
+        });
+    }
+
+    if trigger_add {
+        let name = state.new_node_name.trim().to_string();
+        let url = state.new_node_url.trim().trim_end_matches('/').to_string();
+        let api_key_env = {
+            let trimmed = state.new_node_api_key_env.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let protocol = protocol_from_idx(state.new_node_protocol_idx);
+        state.node_action = Some(NodeEditAction::Add {
+            name,
+            url,
+            ephemeral: state.new_node_ephemeral,
+            api_key_env,
+            protocol,
+        });
+    }
+
+    ui.spacing = old_spacing;
+}
+
+const PROTOCOL_LABELS: [&str; 3] = ["OpenAI", "Anthropic", "Gemini"];
+
+fn measure_protocol_selector_width(ui: &mut Ui) -> f32 {
+    let st = TextStyle::new(10.5).weight(Weight::Semibold);
+    let pad_outer = 2.0;
+    let gap = 2.0;
+    let mut total = pad_outer * 2.0;
+    for (idx, label) in PROTOCOL_LABELS.iter().enumerate() {
+        let lay = ui.layout_text(label, &st);
+        total += lay.size.x + 12.0;
+        if idx + 1 < PROTOCOL_LABELS.len() {
+            total += gap;
+        }
+    }
+    total
+}
+
+fn draw_protocol_selector(ui: &mut Ui, selected: &mut usize) {
+    let pad_outer = 2.0;
+    let gap = 2.0;
+    let bar_h = 28.0;
+    let btn_h = bar_h - pad_outer * 2.0;
+    let active_st = TextStyle::new(10.5).weight(Weight::Semibold);
+    let inactive_st = TextStyle::new(10.5).weight(Weight::Medium);
+    let cur = (*selected).min(PROTOCOL_LABELS.len() - 1);
+    *selected = cur;
+
+    let mut items = Vec::with_capacity(PROTOCOL_LABELS.len());
+    let mut total_w = pad_outer * 2.0;
+    for (idx, label) in PROTOCOL_LABELS.iter().enumerate() {
+        let is_active = cur == idx;
+        let lay = ui.layout_text(label, if is_active { &active_st } else { &inactive_st });
+        let measure_lay = ui.layout_text(label, &active_st);
+        let bw = measure_lay.size.x + 12.0;
+        total_w += bw;
+        if idx + 1 < PROTOCOL_LABELS.len() {
+            total_w += gap;
+        }
+        items.push((idx, lay, bw));
+    }
+
+    let container = ui.allocate(vec2(total_w, bar_h));
+    {
+        let mut p = ui.painter();
+        p.fill(container, Corner::Radius(7.0), BG_BLACK);
+        p.stroke(container, Corner::Radius(7.0), 1.0, BORDER);
+    }
+
+    let mut x = container.min.x + pad_outer;
+    let y = container.min.y + pad_outer;
+    for (idx, lay, bw) in items {
+        let btn_rect = rect(x, y, bw, btn_h);
+        let id = ui.make_id(("node_proto_seg", idx));
+        let resp = ui.interact(id, btn_rect, Sense::Click);
+        if resp.hovered {
+            ui.ctx.cursor = Cursor::Pointer;
+        }
+        if resp.clicked() {
+            *selected = idx;
+        }
+        let is_active = *selected == idx;
+        let tip = match idx {
+            1 => "Native Anthropic Messages API (/v1/messages)",
+            2 => "Native Google Gemini API (/v1beta/models)",
+            _ => "OpenAI-compatible API (/v1/chat/completions)",
+        };
+        let _ = resp.on_hover_text(ui, tip);
+
+        let mut p = ui.painter();
+        let corner = Corner::Radius(5.0);
+        if is_active {
+            let stroke = match idx {
+                1 => SEMANTIC_AMBER.alpha(0.65),
+                2 => SEMANTIC_PURPLE.alpha(0.65),
+                _ => BORDER_STRONG,
+            };
+            p.fill(btn_rect, corner, BG_ACTIVE);
+            p.stroke(btn_rect, corner, 1.0, stroke);
+        } else if resp.hovered {
+            p.fill(btn_rect, corner, Color::white(0.05));
+        }
+        let fg = if is_active || resp.hovered {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        p.text_centered(btn_rect, &lay, fg, 1.0);
+        x += bw + gap;
+    }
+}
+
+fn draw_sdk_connect_section(
+    ui: &mut Ui,
+    state: &mut ModelsSettingsState,
+    gateway_base_url: &str,
+    snippets: &[SdkConnectSnippet],
+) {
+    rfc_card(ui, |ui| {
+        let avail_w = ui.available_width();
+        let hdr_r = ui.allocate(vec2(avail_w, 32.0));
+        {
+            let title_st = TextStyle::new(13.5).weight(Weight::Semibold);
+            let title_lay = ui.layout_text("Connect Any SDK & Orchestrator", &title_st);
+            let gw_st = TextStyle::new(10.5).weight(Weight::Medium).mono();
+            let gw_lay = ui.layout_text(gateway_base_url, &gw_st);
+            let gw_w = gw_lay.size.x + 26.0;
+
+            let mut p = ui.painter();
+            let b = Rect::from_center_size(
+                vec2(hdr_r.min.x + 14.0, hdr_r.center().y),
+                Vec2::splat(26.0),
+            );
+            p.fill(b, 6.0, BG_ELEVATED);
+            p.stroke(b, 6.0, 1.0, BORDER);
+            p.icon(b.center(), 15.0, Icon::Keyboard, SEMANTIC_TEAL);
+            p.text(
+                vec2(hdr_r.min.x + 38.0, hdr_r.center().y - title_lay.size.y * 0.5),
+                &title_lay,
+                TEXT_PRIMARY,
+            );
+            if hdr_r.min.x + 38.0 + title_lay.size.x + 14.0 + gw_w <= hdr_r.max.x {
+                let pr = Rect::from_min_size(
+                    vec2(hdr_r.max.x - gw_w, hdr_r.center().y - 10.5),
+                    vec2(gw_w, 21.0),
+                );
+                draw_rfc_pill_at(&mut p, pr, &gw_lay, Some(DOT_OK), false);
+            }
+        }
+
+        ui.styled_text(
+            "Point Claude Code, OpenAI/Codex, Google GenAI, OpenTelemetry/Phoenix, or any custom orchestrator at your local gateway.",
+            TextStyle::new(11.0),
+            TEXT_MUTED,
+        );
+        ui.space(2.0);
+        draw_rfc_divider(ui);
+
+        let old_spacing = ui.spacing;
+        ui.spacing = 0.0;
+
+        for (idx, snippet) in snippets.iter().enumerate() {
+            ui.space(7.0);
+            let total_w = ui.available_width().max(240.0);
+
+            // Line 1: SDK name left + supported protocol path pill right
+            let name_st = TextStyle::new(12.0).weight(Weight::Semibold);
+            let proto_st = TextStyle::new(10.0).weight(Weight::Medium).mono();
+            let proto_raw_lay = ui.layout_text(&snippet.protocol, &proto_st);
+            let max_proto_w = (total_w * 0.52).max(120.0);
+            let proto_lay = if proto_raw_lay.size.x + 16.0 > max_proto_w {
+                let max_chars = ((max_proto_w - 16.0) / 6.2).max(14.0) as usize;
+                ui.layout_text(&truncate_chars(&snippet.protocol, max_chars), &proto_st)
+            } else {
+                proto_raw_lay
+            };
+            let proto_w = (proto_lay.size.x + 16.0).min(max_proto_w);
+
+            let max_name_w = (total_w - proto_w - 26.0).max(80.0);
+            let name_raw_lay = ui.layout_text(&snippet.name, &name_st);
+            let name_lay = if name_raw_lay.size.x > max_name_w {
+                let max_chars = (max_name_w / 6.8).max(12.0) as usize;
+                ui.layout_text(&truncate_chars(&snippet.name, max_chars), &name_st)
+            } else {
+                name_raw_lay
+            };
+
+            let top_r = ui.allocate(vec2(total_w, 22.0));
+            {
+                let mut p = ui.painter();
+                let cy = top_r.center().y;
+                p.fill(
+                    Rect::from_center_size(vec2(top_r.min.x + 5.0, cy), Vec2::splat(6.0)),
+                    Corner::Capsule,
+                    sdk_accent_color(&snippet.name),
+                );
+                p.text(
+                    vec2(top_r.min.x + 15.0, cy - name_lay.size.y * 0.5),
+                    &name_lay,
+                    TEXT_PRIMARY,
+                );
+                let pill_r = Rect::from_min_size(
+                    vec2(top_r.max.x - proto_w, cy - 10.0),
+                    vec2(proto_w, 20.0),
+                );
+                draw_rfc_pill_at(&mut p, pill_r, &proto_lay, None, false);
+            }
+
+            ui.space(4.0);
+
+            // Line 2: recessed dark OLED monospace snippet bar + Copy button
+            let copy_w = 74.0;
+            let gap = 8.0;
+            let code_w = (total_w - copy_w - gap).max(120.0);
+            let code_st = TextStyle::new(10.5).mono().wrap((code_w - 20.0).max(80.0));
+            let code_lay = ui.layout_text(&snippet.env_hint, &code_st);
+            let bar_h = (code_lay.size.y + 12.0).max(28.0);
+
+            let bar_r = ui.allocate(vec2(total_w, bar_h));
+            let code_rect = Rect::from_min_size(bar_r.min, vec2(code_w, bar_h));
+            let copy_rect = Rect::from_min_size(
+                vec2(bar_r.max.x - copy_w, bar_r.center().y - 14.0),
+                vec2(copy_w, 28.0),
+            );
+
+            let code_id = ui.make_id(("sdk_code", idx));
+            let code_resp = ui.interact(code_id, code_rect, Sense::Click);
+            if code_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            let copy_id = ui.make_id(("sdk_copy", idx));
+            let copy_resp = ui.interact(copy_id, copy_rect, Sense::Click);
+            if copy_resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+
+            let is_copied = state.copied_sdk_idx == Some(idx);
+            let copy_lbl_st = TextStyle::new(10.5).weight(Weight::Medium);
+            let copy_lay = ui.layout_text(if is_copied { "Copied" } else { "Copy" }, &copy_lbl_st);
+
+            {
+                let mut p = ui.painter();
+                // Monospace code bar
+                p.fill(code_rect, 6.0, BG_CODE);
+                p.stroke(
+                    code_rect,
+                    6.0,
+                    1.0,
+                    if code_resp.hovered {
+                        BORDER_STRONG
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                );
+                p.text(
+                    vec2(code_rect.min.x + 10.0, code_rect.center().y - code_lay.size.y * 0.5),
+                    &code_lay,
+                    TEXT_PRIMARY.alpha(0.92),
+                );
+
+                // Copy button
+                let c_bg = if is_copied || copy_resp.hovered {
+                    BG_ACTIVE
+                } else {
+                    BG_ELEVATED
+                };
+                let c_border = if is_copied {
+                    DOT_OK.alpha(0.65)
+                } else if copy_resp.hovered {
+                    BORDER_STRONG
+                } else {
+                    BORDER
+                };
+                let c_fg = if is_copied || copy_resp.hovered {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                p.fill(copy_rect, 6.0, c_bg);
+                p.stroke(copy_rect, 6.0, 1.0, c_border);
+
+                let icon_w = 12.0;
+                let inner_w = icon_w + 5.0 + copy_lay.size.x;
+                let sx = copy_rect.center().x - inner_w * 0.5;
+                let cy = copy_rect.center().y;
+                p.icon(
+                    vec2(sx + icon_w * 0.5, cy),
+                    12.0,
+                    if is_copied { Icon::Check } else { Icon::Copy },
+                    if is_copied { DOT_OK } else { c_fg },
+                );
+                p.text(vec2(sx + icon_w + 5.0, cy - copy_lay.size.y * 0.5), &copy_lay, c_fg);
+            }
+
+            let tip = format!("Click to copy: {}", truncate_chars(&snippet.env_hint, 68));
+            let _ = code_resp.on_hover_text(ui, &tip);
+            let _ = copy_resp.on_hover_text(ui, "Copy snippet to clipboard");
+
+            if copy_resp.clicked() || code_resp.clicked() {
+                ui.ctx.copy_text(snippet.env_hint.clone());
+                ui.ctx
+                    .toast(Some(Icon::Copy), format!("Copied {} snippet", snippet.name));
+                state.copied_sdk_idx = Some(idx);
+            }
+
+            ui.space(8.0);
+            if idx + 1 < snippets.len() {
+                draw_rfc_divider(ui);
+            }
+        }
+
+        ui.spacing = old_spacing;
     });
+}
+
+fn protocol_from_idx(idx: usize) -> RemoteProtocol {
+    match idx {
+        1 => RemoteProtocol::Anthropic,
+        2 => RemoteProtocol::Gemini,
+        _ => RemoteProtocol::OpenAi,
+    }
+}
+
+fn protocol_to_idx(protocol: RemoteProtocol) -> usize {
+    match protocol {
+        RemoteProtocol::OpenAi => 0,
+        RemoteProtocol::Anthropic => 1,
+        RemoteProtocol::Gemini => 2,
+    }
+}
+
+fn sdk_accent_color(name: &str) -> Color {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("anthropic") || lower.contains("claude") {
+        SEMANTIC_AMBER
+    } else if lower.contains("openai") || lower.contains("codex") {
+        DOT_OK
+    } else if lower.contains("gemini") || lower.contains("genai") || lower.contains("google") {
+        SEMANTIC_PURPLE
+    } else if lower.contains("telemetry") || lower.contains("phoenix") {
+        SEMANTIC_TEAL
+    } else {
+        DOT_LIVE
+    }
 }
 
 fn rfc_card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {
@@ -1120,5 +1899,27 @@ fn fit_rank(status: MemoryFitStatus) -> u8 {
         MemoryFitStatus::Tight => 2,
         MemoryFitStatus::UnloadFirst => 3,
         MemoryFitStatus::Unknown => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_state_and_protocol_index_roundtrip() {
+        let state = ModelsSettingsState::default();
+        assert!(state.new_node_api_key_env.is_empty());
+        assert_eq!(state.new_node_protocol_idx, 0);
+        assert_eq!(state.copied_sdk_idx, None);
+
+        for proto in [
+            RemoteProtocol::OpenAi,
+            RemoteProtocol::Anthropic,
+            RemoteProtocol::Gemini,
+        ] {
+            assert_eq!(protocol_from_idx(protocol_to_idx(proto)), proto);
+        }
+        assert_eq!(protocol_from_idx(99), RemoteProtocol::OpenAi);
     }
 }

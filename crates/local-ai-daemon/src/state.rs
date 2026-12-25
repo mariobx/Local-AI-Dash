@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use local_ai_core::{
-    AppConfig, BackendKind, CodingEvalsResponse, DashboardSnapshot, HardwareSnapshot, HostProfile,
-    InferenceMetrics, LlmSpanRecord, MemoryHeadroom, ModelRegistry, StreamEvent,
-    TelemetryCollector, TelemetryStore, load_coding_evals_and_profiles,
+    AppConfig, BackendKind, CodingEvalsResponse, DashboardSnapshot, HardwareSnapshot, HiveEvent,
+    HiveOrchestratorState, HivePhase, HiveRunSummary, HiveSnapshotResponse, HiveTokenKind,
+    HostProfile, InferenceMetrics, LlmSpanRecord, MemoryHeadroom, ModelRegistry, StreamEvent,
+    TelemetryCollector, TelemetryStore, load_coding_evals_and_profiles, truncate_utf8,
 };
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tracing::{info, warn};
@@ -20,11 +21,17 @@ use crate::backends::{
 };
 use crate::wakelock::WakeLockManager;
 
-const EVENT_CHANNEL_CAPACITY: usize = 256;
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const ROLLUP_INTERVAL_TICKS: u64 = 60;
 const PRUNE_INTERVAL_TICKS: u64 = 3600;
 const TPS_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+const HIVE_MAX_RUNS: usize = 64;
+const HIVE_TERMINAL_TTL_MS: i64 = 120_000;
+const HIVE_PREVIEW_TAIL_BYTES: usize = 6000;
+const HIVE_PROMPT_PREVIEW_BYTES: usize = 4096;
+const HIVE_SYSTEM_PREVIEW_BYTES: usize = 2048;
+const HIVE_ERROR_PREVIEW_BYTES: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct RuntimeMetrics {
@@ -218,6 +225,377 @@ struct CodingEvalCache {
     cached: Option<CodingEvalsResponse>,
 }
 
+fn append_tail_utf8(buf: &mut String, piece: &str, max_bytes: usize) {
+    if piece.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if piece.len() >= max_bytes {
+        let mut start = piece.len() - max_bytes;
+        while start < piece.len() && !piece.is_char_boundary(start) {
+            start += 1;
+        }
+        buf.clear();
+        buf.push_str(&piece[start..]);
+        return;
+    }
+    buf.push_str(piece);
+    if buf.len() > max_bytes {
+        let mut start = buf.len() - max_bytes;
+        while start < buf.len() && !buf.is_char_boundary(start) {
+            start += 1;
+        }
+        buf.drain(..start);
+    }
+}
+
+/// Bounded in-memory tracker for the live Hive Mind topology visualizer.
+#[derive(Debug, Default)]
+pub struct HiveTracker {
+    orchestrator: HiveOrchestratorState,
+    runs: HashMap<String, HiveRunSummary>,
+}
+
+impl HiveTracker {
+    pub fn apply(&mut self, event: &HiveEvent, now_ms: i64) {
+        match event {
+            HiveEvent::OrchestratorPulse {
+                ts_ms,
+                orchestrator,
+                goal,
+                status,
+                active_task,
+                detail,
+                session_id,
+            } => {
+                if !orchestrator.trim().is_empty() {
+                    self.orchestrator.name = orchestrator.trim().to_string();
+                }
+                if !status.trim().is_empty() {
+                    self.orchestrator.status = status.trim().to_string();
+                }
+                if let Some(g) = goal
+                    && !g.trim().is_empty()
+                {
+                    self.orchestrator.goal = Some(truncate_utf8(g.trim(), 512));
+                }
+                let is_idle = self.orchestrator.status.eq_ignore_ascii_case("idle");
+                if let Some(t) = active_task
+                    && !t.trim().is_empty()
+                {
+                    self.orchestrator.active_task = Some(truncate_utf8(t.trim(), 256));
+                } else if is_idle {
+                    self.orchestrator.active_task = None;
+                }
+                if let Some(d) = detail
+                    && !d.trim().is_empty()
+                {
+                    self.orchestrator.detail = Some(truncate_utf8(d.trim(), 512));
+                } else if is_idle {
+                    self.orchestrator.detail = None;
+                }
+                if let Some(sid) = session_id
+                    && !sid.trim().is_empty()
+                {
+                    self.orchestrator.session_id = Some(truncate_utf8(sid.trim(), 128));
+                }
+                let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
+                self.orchestrator.updated_at_ms =
+                    self.orchestrator.updated_at_ms.max(effective_ts);
+            }
+            HiveEvent::Dispatch {
+                ts_ms,
+                request_id,
+                correlation_id,
+                parent_request_id,
+                orchestrator,
+                agent_name,
+                node,
+                backend,
+                model,
+                asked_model,
+                task_type,
+                route_reason,
+                attempt,
+                prompt_preview,
+                system_preview,
+                trace_id,
+                ..
+            } => {
+                let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
+                if !orchestrator.trim().is_empty() && orchestrator != "Orchestrator" {
+                    self.orchestrator.name = orchestrator.trim().to_string();
+                    self.orchestrator.updated_at_ms =
+                        self.orchestrator.updated_at_ms.max(effective_ts);
+                } else if self.orchestrator.updated_at_ms == 0 {
+                    self.orchestrator.updated_at_ms = effective_ts;
+                }
+                if self.orchestrator.status.eq_ignore_ascii_case("idle") {
+                    self.orchestrator.status = "active".to_string();
+                }
+
+                let summary = HiveRunSummary {
+                    request_id: request_id.clone(),
+                    correlation_id: correlation_id.clone(),
+                    parent_request_id: parent_request_id.clone(),
+                    orchestrator: orchestrator.clone(),
+                    agent_name: agent_name.clone(),
+                    node: if node.trim().is_empty() {
+                        "local".to_string()
+                    } else {
+                        node.clone()
+                    },
+                    backend: *backend,
+                    model: model.clone(),
+                    asked_model: asked_model.clone(),
+                    task_type: task_type.clone(),
+                    route_reason: route_reason.clone(),
+                    attempt: *attempt,
+                    phase: HivePhase::Prompting,
+                    started_at_ms: effective_ts,
+                    ended_at_ms: None,
+                    prompt_preview: truncate_utf8(prompt_preview, HIVE_PROMPT_PREVIEW_BYTES),
+                    system_preview: system_preview
+                        .as_deref()
+                        .map(|s| truncate_utf8(s, HIVE_SYSTEM_PREVIEW_BYTES)),
+                    thinking_preview: String::new(),
+                    output_preview: String::new(),
+                    tool_preview: String::new(),
+                    decode_tps: 0.0,
+                    latency_ms: 0.0,
+                    ttft_ms: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    reasoning_tokens: 0,
+                    status_code: 0,
+                    error: None,
+                    trace_id: trace_id.clone(),
+                };
+                self.runs.insert(request_id.clone(), summary);
+            }
+            HiveEvent::Token {
+                ts_ms,
+                request_id,
+                correlation_id,
+                node,
+                model,
+                token_kind,
+                text,
+                decode_tps,
+            } => {
+                let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
+                let default_orch = self.orchestrator.name.clone();
+                let run = self
+                    .runs
+                    .entry(request_id.clone())
+                    .or_insert_with(|| HiveRunSummary {
+                        request_id: request_id.clone(),
+                        correlation_id: correlation_id.clone(),
+                        parent_request_id: None,
+                        orchestrator: default_orch,
+                        agent_name: None,
+                        node: if node.trim().is_empty() {
+                            "local".to_string()
+                        } else {
+                            node.clone()
+                        },
+                        backend: BackendKind::Remote,
+                        model: model.clone(),
+                        asked_model: model.clone(),
+                        task_type: None,
+                        route_reason: None,
+                        attempt: None,
+                        phase: HivePhase::Prompting,
+                        started_at_ms: effective_ts,
+                        ended_at_ms: None,
+                        prompt_preview: String::new(),
+                        system_preview: None,
+                        thinking_preview: String::new(),
+                        output_preview: String::new(),
+                        tool_preview: String::new(),
+                        decode_tps: 0.0,
+                        latency_ms: 0.0,
+                        ttft_ms: None,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        status_code: 0,
+                        error: None,
+                        trace_id: None,
+                    });
+
+                if run.correlation_id.is_none() && correlation_id.is_some() {
+                    run.correlation_id = correlation_id.clone();
+                }
+                match token_kind {
+                    HiveTokenKind::Thinking => {
+                        append_tail_utf8(&mut run.thinking_preview, text, HIVE_PREVIEW_TAIL_BYTES);
+                        if !run.phase.is_terminal() {
+                            run.phase = HivePhase::Thinking;
+                        }
+                    }
+                    HiveTokenKind::Output => {
+                        append_tail_utf8(&mut run.output_preview, text, HIVE_PREVIEW_TAIL_BYTES);
+                        if !run.phase.is_terminal() {
+                            run.phase = HivePhase::Streaming;
+                        }
+                    }
+                    HiveTokenKind::ToolCall => {
+                        append_tail_utf8(&mut run.tool_preview, text, HIVE_PREVIEW_TAIL_BYTES);
+                        if !run.phase.is_terminal() {
+                            run.phase = HivePhase::ToolCalling;
+                        }
+                    }
+                }
+                if decode_tps.is_finite() && *decode_tps > 0.0 {
+                    run.decode_tps = *decode_tps;
+                }
+            }
+            HiveEvent::Complete {
+                ts_ms,
+                request_id,
+                correlation_id,
+                node,
+                model,
+                ok,
+                status_code,
+                latency_ms,
+                ttft_ms,
+                decode_tps,
+                prompt_tokens,
+                completion_tokens,
+                reasoning_tokens,
+                error,
+                trace_id,
+            } => {
+                let effective_ts = if *ts_ms > 0 { *ts_ms } else { now_ms };
+                let default_orch = self.orchestrator.name.clone();
+                let run = self
+                    .runs
+                    .entry(request_id.clone())
+                    .or_insert_with(|| HiveRunSummary {
+                        request_id: request_id.clone(),
+                        correlation_id: correlation_id.clone(),
+                        parent_request_id: None,
+                        orchestrator: default_orch,
+                        agent_name: None,
+                        node: if node.trim().is_empty() {
+                            "local".to_string()
+                        } else {
+                            node.clone()
+                        },
+                        backend: BackendKind::Remote,
+                        model: model.clone(),
+                        asked_model: model.clone(),
+                        task_type: None,
+                        route_reason: None,
+                        attempt: None,
+                        phase: HivePhase::Prompting,
+                        started_at_ms: effective_ts,
+                        ended_at_ms: None,
+                        prompt_preview: String::new(),
+                        system_preview: None,
+                        thinking_preview: String::new(),
+                        output_preview: String::new(),
+                        tool_preview: String::new(),
+                        decode_tps: 0.0,
+                        latency_ms: 0.0,
+                        ttft_ms: None,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        status_code: 0,
+                        error: None,
+                        trace_id: None,
+                    });
+
+                run.phase = if *ok {
+                    HivePhase::Done
+                } else {
+                    HivePhase::Error
+                };
+                run.ended_at_ms = Some(effective_ts);
+                if *status_code > 0 {
+                    run.status_code = *status_code;
+                }
+                if latency_ms.is_finite() && *latency_ms > 0.0 {
+                    run.latency_ms = *latency_ms;
+                } else if run.latency_ms == 0.0 && effective_ts >= run.started_at_ms {
+                    run.latency_ms = (effective_ts - run.started_at_ms) as f64;
+                }
+                if ttft_ms.is_some() {
+                    run.ttft_ms = *ttft_ms;
+                }
+                if decode_tps.is_finite() && *decode_tps > 0.0 {
+                    run.decode_tps = *decode_tps;
+                }
+                if *prompt_tokens > 0 {
+                    run.prompt_tokens = *prompt_tokens;
+                }
+                if *completion_tokens > 0 {
+                    run.completion_tokens = *completion_tokens;
+                }
+                if *reasoning_tokens > 0 {
+                    run.reasoning_tokens = *reasoning_tokens;
+                }
+                if let Some(err_msg) = error {
+                    run.error = Some(truncate_utf8(err_msg, HIVE_ERROR_PREVIEW_BYTES));
+                }
+                if trace_id.is_some() {
+                    run.trace_id = trace_id.clone();
+                }
+                if run.correlation_id.is_none() && correlation_id.is_some() {
+                    run.correlation_id = correlation_id.clone();
+                }
+            }
+        }
+        self.prune(now_ms);
+    }
+
+    pub fn snapshot(&mut self, now_ms: i64) -> HiveSnapshotResponse {
+        self.prune(now_ms);
+        let mut runs: Vec<HiveRunSummary> = self.runs.values().cloned().collect();
+        runs.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| b.request_id.cmp(&a.request_id))
+        });
+        HiveSnapshotResponse {
+            orchestrator: self.orchestrator.clone(),
+            runs,
+        }
+    }
+
+    fn prune(&mut self, now_ms: i64) {
+        self.runs.retain(|_, run| {
+            if !run.phase.is_terminal() {
+                return true;
+            }
+            let terminal_ts = run.ended_at_ms.unwrap_or(run.started_at_ms);
+            now_ms.saturating_sub(terminal_ts) <= HIVE_TERMINAL_TTL_MS
+        });
+
+        while self.runs.len() > HIVE_MAX_RUNS {
+            // Prefer evicting the oldest terminal run first so live in-flight pods stay visible.
+            let victim = self
+                .runs
+                .iter()
+                .filter(|(_, r)| r.phase.is_terminal())
+                .min_by_key(|(id, r)| (r.ended_at_ms.unwrap_or(r.started_at_ms), (*id).clone()))
+                .or_else(|| {
+                    self.runs
+                        .iter()
+                        .min_by_key(|(id, r)| (r.started_at_ms, (*id).clone()))
+                })
+                .map(|(id, _)| id.clone());
+            if let Some(key) = victim {
+                self.runs.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 fn file_mtime_sig(path: &Path) -> Option<(u64, u64)> {
     let meta = fs::metadata(path).ok()?;
     let mtime_ns = meta
@@ -244,6 +622,7 @@ pub struct DaemonState {
     pub latest_hardware: Arc<RwLock<HardwareSnapshot>>,
     pub latest_snapshot: Arc<RwLock<Option<DashboardSnapshot>>>,
     pub runtime: Arc<Mutex<RuntimeMetrics>>,
+    hive: Mutex<HiveTracker>,
     coding_eval_cache: Mutex<CodingEvalCache>,
     next_request_seq: AtomicU64,
 }
@@ -311,9 +690,34 @@ impl DaemonState {
             latest_hardware: Arc::new(RwLock::new(initial_hw)),
             latest_snapshot: Arc::new(RwLock::new(None)),
             runtime: Arc::new(Mutex::new(RuntimeMetrics::default())),
+            hive: Mutex::new(HiveTracker::default()),
             coding_eval_cache: Mutex::new(CodingEvalCache::default()),
             next_request_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Updates the in-memory Hive Mind tracker and broadcasts the event over `/api/v1/stream`.
+    pub fn record_hive_event(&self, event: HiveEvent) {
+        let now_ms = now_epoch_ms();
+        {
+            let mut tracker = self
+                .hive
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.apply(&event, now_ms);
+        }
+        let _ = self.events_tx.send(StreamEvent::Hive { event });
+    }
+
+    /// Returns a snapshot of the orchestrator state and active/recent Hive runs
+    /// sorted by `started_at_ms` descending.
+    pub fn hive_snapshot(&self) -> HiveSnapshotResponse {
+        let now_ms = now_epoch_ms();
+        let mut tracker = self
+            .hive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.snapshot(now_ms)
     }
 
     /// Loads aggregated coding evals + learned model profiles, automatically reloading
@@ -380,7 +784,20 @@ impl DaemonState {
     }
 
     pub fn record_token_peek(&self, backend: BackendKind, model: &str, token: &str, done: bool) {
-        self.record_token_peek_for_request(backend, model, None, None, None, token, done);
+        let _ = self.record_token_peek_for_request(backend, model, None, None, None, token, done);
+    }
+
+    pub fn record_request_token_tps(
+        &self,
+        backend: BackendKind,
+        model: &str,
+        request_id: &str,
+    ) -> f64 {
+        let now = Instant::now();
+        self.runtime
+            .lock()
+            .map(|mut rt| rt.record_request_token(backend, model, request_id, now))
+            .unwrap_or(0.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -393,7 +810,7 @@ impl DaemonState {
         source_label: Option<&str>,
         token: &str,
         done: bool,
-    ) {
+    ) -> f64 {
         let now = Instant::now();
         let decode_tps = self
             .runtime
@@ -423,6 +840,7 @@ impl DaemonState {
             source_label: source_label.map(str::to_string),
             node: node.map(str::to_string),
         });
+        decode_tps
     }
 
     /// Records a completed non-streaming (`stream: false`) response so DSPy/LiteLLM/curl
@@ -681,6 +1099,13 @@ pub fn now_epoch() -> f64 {
         .unwrap_or(0.0)
 }
 
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 pub async fn spawn_sampler_task(
     state: Arc<DaemonState>,
     mut shutdown: watch::Receiver<bool>,
@@ -833,5 +1258,204 @@ mod tests {
         assert!(!rt.model_decode_tps.contains_key(&key));
         assert!(!rt.model_prefill_tps.contains_key(&key));
         assert!(!rt.model_last_token_ts.contains_key(&key));
+    }
+
+    #[test]
+    fn hive_tracker_lifecycle_tail_truncation_pruning_and_cap() {
+        let mut tracker = HiveTracker::default();
+        let base_ms = 1_750_000_000_000i64;
+
+        tracker.apply(
+            &HiveEvent::OrchestratorPulse {
+                ts_ms: base_ms,
+                orchestrator: "CoordinatorA".to_string(),
+                goal: Some("Implement protocol".to_string()),
+                status: "active".to_string(),
+                active_task: Some("state.rs".to_string()),
+                detail: None,
+                session_id: Some("sess-1".to_string()),
+            },
+            base_ms,
+        );
+
+        tracker.apply(
+            &HiveEvent::Dispatch {
+                ts_ms: base_ms + 10,
+                request_id: "req-1".to_string(),
+                correlation_id: Some("corr-1".to_string()),
+                parent_request_id: None,
+                orchestrator: "CoordinatorA".to_string(),
+                agent_name: Some("worker-1".to_string()),
+                node: "local".to_string(),
+                backend: BackendKind::LlamaServer,
+                model: "demo-model".to_string(),
+                asked_model: "demo-model".to_string(),
+                task_type: Some("code".to_string()),
+                route_reason: Some("lowest latency".to_string()),
+                attempt: Some(1),
+                prompt_preview: "Write unit tests".to_string(),
+                system_preview: Some("Be concise".to_string()),
+                stream: true,
+                trace_id: Some("trace-1".to_string()),
+                span_id: Some("span-1".to_string()),
+            },
+            base_ms + 10,
+        );
+
+        // Emit thinking, output (with multibyte overflow > 6000 bytes), and tool call tokens.
+        tracker.apply(
+            &HiveEvent::Token {
+                ts_ms: base_ms + 20,
+                request_id: "req-1".to_string(),
+                correlation_id: Some("corr-1".to_string()),
+                node: "local".to_string(),
+                model: "demo-model".to_string(),
+                token_kind: HiveTokenKind::Thinking,
+                text: "reasoning step".to_string(),
+                decode_tps: 42.5,
+            },
+            base_ms + 20,
+        );
+        assert_eq!(
+            tracker.snapshot(base_ms + 20).runs[0].phase,
+            HivePhase::Thinking
+        );
+
+        let big_output = format!("{}✨TAIL", "a".repeat(HIVE_PREVIEW_TAIL_BYTES + 200));
+        tracker.apply(
+            &HiveEvent::Token {
+                ts_ms: base_ms + 30,
+                request_id: "req-1".to_string(),
+                correlation_id: Some("corr-1".to_string()),
+                node: "local".to_string(),
+                model: "demo-model".to_string(),
+                token_kind: HiveTokenKind::Output,
+                text: big_output,
+                decode_tps: 55.0,
+            },
+            base_ms + 30,
+        );
+        let snap_mid = tracker.snapshot(base_ms + 30);
+        assert_eq!(snap_mid.runs[0].phase, HivePhase::Streaming);
+        assert!(snap_mid.runs[0].output_preview.len() <= HIVE_PREVIEW_TAIL_BYTES);
+        assert!(snap_mid.runs[0].output_preview.ends_with("✨TAIL"));
+        assert!((snap_mid.runs[0].decode_tps - 55.0).abs() < 0.01);
+
+        tracker.apply(
+            &HiveEvent::Token {
+                ts_ms: base_ms + 40,
+                request_id: "req-1".to_string(),
+                correlation_id: Some("corr-1".to_string()),
+                node: "local".to_string(),
+                model: "demo-model".to_string(),
+                token_kind: HiveTokenKind::ToolCall,
+                text: "read_file({\"path\":\"a.rs\"})".to_string(),
+                decode_tps: 55.0,
+            },
+            base_ms + 40,
+        );
+        assert_eq!(
+            tracker.snapshot(base_ms + 40).runs[0].phase,
+            HivePhase::ToolCalling
+        );
+
+        tracker.apply(
+            &HiveEvent::Complete {
+                ts_ms: base_ms + 100,
+                request_id: "req-1".to_string(),
+                correlation_id: Some("corr-1".to_string()),
+                node: "local".to_string(),
+                model: "demo-model".to_string(),
+                ok: true,
+                status_code: 200,
+                latency_ms: 90.0,
+                ttft_ms: Some(10.0),
+                decode_tps: 60.0,
+                prompt_tokens: 100,
+                completion_tokens: 40,
+                reasoning_tokens: 12,
+                error: None,
+                trace_id: Some("trace-1".to_string()),
+            },
+            base_ms + 100,
+        );
+
+        let snap_done = tracker.snapshot(base_ms + 100);
+        assert_eq!(snap_done.orchestrator.name, "CoordinatorA");
+        assert_eq!(
+            snap_done.orchestrator.goal.as_deref(),
+            Some("Implement protocol")
+        );
+        assert_eq!(snap_done.runs[0].phase, HivePhase::Done);
+        assert_eq!(snap_done.runs[0].prompt_tokens, 100);
+        assert_eq!(snap_done.runs[0].completion_tokens, 40);
+        assert_eq!(snap_done.runs[0].reasoning_tokens, 12);
+
+        // Terminal run is pruned after 120s TTL.
+        assert!(tracker.snapshot(base_ms + 100 + HIVE_TERMINAL_TTL_MS + 1).runs.is_empty());
+
+        // Cap at HIVE_MAX_RUNS (64) and verify descending started_at_ms ordering.
+        let t2 = base_ms + 200_000;
+        for i in 0..80i64 {
+            let rid = format!("cap-{i:03}");
+            tracker.apply(
+                &HiveEvent::Dispatch {
+                    ts_ms: t2 + i,
+                    request_id: rid.clone(),
+                    correlation_id: None,
+                    parent_request_id: None,
+                    orchestrator: "Orchestrator".to_string(),
+                    agent_name: None,
+                    node: "local".to_string(),
+                    backend: BackendKind::Remote,
+                    model: "m".to_string(),
+                    asked_model: "m".to_string(),
+                    task_type: None,
+                    route_reason: None,
+                    attempt: None,
+                    prompt_preview: String::new(),
+                    system_preview: None,
+                    stream: false,
+                    trace_id: None,
+                    span_id: None,
+                },
+                t2 + i,
+            );
+            if i < 70 {
+                tracker.apply(
+                    &HiveEvent::Complete {
+                        ts_ms: t2 + i + 1,
+                        request_id: rid,
+                        correlation_id: None,
+                        node: "local".to_string(),
+                        model: "m".to_string(),
+                        ok: true,
+                        status_code: 200,
+                        latency_ms: 1.0,
+                        ttft_ms: None,
+                        decode_tps: 0.0,
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        reasoning_tokens: 0,
+                        error: None,
+                        trace_id: None,
+                    },
+                    t2 + i + 1,
+                );
+            }
+        }
+        let capped = tracker.snapshot(t2 + 100);
+        assert_eq!(capped.runs.len(), HIVE_MAX_RUNS);
+        // Active runs (70..80) must be preserved ahead of evicted older terminal runs.
+        for i in 70..80 {
+            let expected = format!("cap-{i:03}");
+            assert!(capped.runs.iter().any(|r| r.request_id == expected));
+        }
+        assert!(
+            capped
+                .runs
+                .windows(2)
+                .all(|w| w[0].started_at_ms >= w[1].started_at_ms)
+        );
     }
 }
