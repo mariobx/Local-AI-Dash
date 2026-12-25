@@ -4746,6 +4746,11 @@ pub fn show_hive_mind_fullscreen(
         hovered_dock = draw_live_fleet_dock(ctx, area, usable_w, glass_mat, state, live);
     }
 
+    // 6C. Transient Zoom-Level / Return-to-Fit Pill (0px chrome while Auto-Fit is ON!)
+    if !state.auto_fit && usable_w >= 260.0 {
+        draw_manual_zoom_pill(ctx, area, usable_w, hud_rect.max.y + 10.0, glass_mat, state);
+    }
+
     // 7. Right-Side Slide-Out Liquid Glass Inspector (Order::Bar, strictly below HUD bar)
     if can_show_inspector && inspector_slide > 0.02 {
         let target_x = area.max.x - inset_x - inspector_w;
@@ -7025,7 +7030,7 @@ fn draw_live_fleet_dock(
         } else if entry.ephemeral {
             "idle".to_string()
         } else {
-            "off".to_string()
+            "offline".to_string()
         };
         let nw = ctx.text.layout(&entry.display_name, &name_st).size.x;
         let mw = ctx.text.layout(&meta_text, &meta_st).size.x;
@@ -7094,11 +7099,15 @@ fn draw_live_fleet_dock(
                 let col = chip.entry.color;
                 let active = chip.entry.active_threads > 0;
                 let sel = chip.entry.is_selected;
+                let persistent_down =
+                    !chip.entry.online && !chip.entry.ephemeral && chip.entry.primary_pod_id.is_none();
 
                 let fill_col = if sel {
                     BG_BLACK.lerp(col, 0.24).alpha(0.90)
                 } else if active {
                     BG_BLACK.lerp(col, 0.14).alpha(0.84)
+                } else if persistent_down {
+                    BG_BLACK.lerp(DOT_BAD, 0.10).alpha(0.76)
                 } else if resp.hovered && clickable {
                     BG_ELEVATED.alpha(0.88)
                 } else {
@@ -7110,6 +7119,8 @@ fn draw_live_fleet_dock(
                     col.alpha(if resp.hovered { 0.80 } else { 0.52 })
                 } else if chip.entry.primary_pod_id.is_some() {
                     col.alpha(if resp.hovered { 0.65 } else { 0.34 })
+                } else if persistent_down {
+                    DOT_BAD.alpha(0.52)
                 } else if chip.entry.online {
                     BORDER
                 } else {
@@ -7126,6 +7137,8 @@ fn draw_live_fleet_dock(
                 let dot_c = vec2(r.min.x + 11.0, r.center().y);
                 let dot_col = if active || chip.entry.primary_pod_id.is_some() {
                     col
+                } else if persistent_down {
+                    DOT_BAD
                 } else if chip.entry.online {
                     col.alpha(0.72)
                 } else {
@@ -7147,7 +7160,8 @@ fn draw_live_fleet_dock(
                 let name_x = r.min.x + 19.0;
                 let name_col = if active || sel {
                     col.lerp(TEXT_PRIMARY, 0.45)
-                } else if chip.entry.online || chip.entry.primary_pod_id.is_some() {
+                } else if persistent_down || chip.entry.online || chip.entry.primary_pod_id.is_some()
+                {
                     TEXT_SECONDARY
                 } else {
                     TEXT_MUTED
@@ -7161,6 +7175,8 @@ fn draw_live_fleet_dock(
                 let meta_x = name_x + name_lay.size.x + 6.0;
                 let meta_col = if active {
                     TEXT_PRIMARY
+                } else if persistent_down {
+                    DOT_BAD.lerp(TEXT_PRIMARY, 0.25)
                 } else {
                     TEXT_MUTED
                 };
@@ -7286,12 +7302,22 @@ fn build_hive_hover_tooltip(
             });
         }
 
+        let persistent_down = !dock.online && !dock.ephemeral && dock.primary_pod_id.is_none();
+        let tip_col = if persistent_down {
+            DOT_BAD
+        } else if !dock.online && dock.ephemeral && dock.primary_pod_id.is_none() {
+            DOT_IDLE
+        } else {
+            dock.color
+        };
         return Some(HiveTooltipContent {
-            color: dock.color,
+            color: tip_col,
             tag: if dock.active_threads > 0 {
                 "LIVE NODE".to_string()
             } else if dock.online {
                 "STANDBY".to_string()
+            } else if dock.ephemeral {
+                "EPHEMERAL IDLE".to_string()
             } else {
                 "OFFLINE".to_string()
             },
@@ -7572,6 +7598,74 @@ fn draw_hive_hover_tooltip(
                 p.text(vec2(x, y), hl, TEXT_MUTED);
             }
         });
+}
+
+fn draw_manual_zoom_pill(
+    ctx: &mut Context,
+    area: Rect,
+    usable_w: f32,
+    top_y: f32,
+    glass_mat: Material,
+    state: &mut HiveMindState,
+) {
+    let pct = (state.camera.zoom * 100.0).round().clamp(10.0, 400.0) as u32;
+    let label = format!("{pct}% · Fit [0]");
+    let st = TextStyle::new(9.2).weight(Weight::Semibold).mono();
+    let lay = ctx.text.layout(&label, &st);
+    let pill_w = (lay.size.x + 22.0).clamp(88.0, 146.0);
+    let pill_h = 24.0;
+    let pill_x = (area.min.x + usable_w - pill_w - 14.0).max(area.min.x + 14.0);
+    let pill_rect = Rect::from_min_size(vec2(pill_x, top_y), vec2(pill_w, pill_h));
+
+    let mut reenable_fit = false;
+    Panel::new("hive_manual_zoom_pill", pill_rect)
+        .corner(Corner::Capsule)
+        .material(hive_pill_glass_material(
+            glass_mat,
+            ctx.theme.reduce_transparency,
+        ))
+        .padding(0.0)
+        .order(Order::Bar)
+        .show(ctx, |ui| {
+            let r = ui.available();
+            let resp = ui.interact(ui.make_id("hive_zoom_fit_btn"), r, Sense::Click);
+            if resp.hovered {
+                ui.ctx.cursor = Cursor::Pointer;
+            }
+            if resp.clicked {
+                reenable_fit = true;
+            }
+            let mut p = ui.painter();
+            if resp.hovered {
+                p.fill(r, Corner::Capsule, BG_ELEVATED.alpha(0.65));
+            }
+            p.stroke(
+                r,
+                Corner::Capsule,
+                1.0,
+                if resp.hovered {
+                    DOT_OK.alpha(0.75)
+                } else {
+                    BORDER
+                },
+            );
+            p.text_centered(
+                r,
+                &lay,
+                if resp.hovered {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                },
+                1.0,
+            );
+        });
+
+    if reenable_fit {
+        state.auto_fit = true;
+        state.fit_all(state.last_viewport_size);
+        ctx.request_repaint();
+    }
 }
 
 // ---------------------------------------------------------------------------
