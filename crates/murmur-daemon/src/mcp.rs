@@ -39,12 +39,15 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
             "model": { "type": "string" },
             "api_from": { "type": "array", "items": { "type": "string" } },
             "context_files": { "type": "array", "items": { "type": "string" } },
+            "post_write_cmd": { "type": "string", "description": "Optional non-fatal auto-formatter/linter run after write and before verify_cmd." },
             "verify_cmd": { "type": "string" },
             "retries": { "type": "integer", "default": 2 },
             "no_think": { "type": "boolean" },
             "markdown": { "type": "boolean", "default": false },
             "max_tokens": { "type": "integer" },
             "timeout_secs": { "type": "integer", "description": "Per-attempt timeout in seconds (15..=600, default 150)." },
+            "edit_mode": { "type": "string", "enum": ["full", "patch"], "default": "full", "description": "'patch' emits compact SEARCH/REPLACE hunks for surgical edits on large existing files." },
+            "allow_shrink": { "type": "boolean", "default": false, "description": "Set true to allow intentionally shrinking an existing >100-line file by >60%." },
             "orchestrator": { "type": "string" },
             "session_id": { "type": "string" },
             "agent_name": { "type": "string" },
@@ -184,12 +187,15 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "model": { "type": "string" },
                     "api_from": { "type": "array", "items": { "type": "string" } },
                     "context_files": { "type": "array", "items": { "type": "string" } },
+                    "post_write_cmd": { "type": "string", "description": "Optional non-fatal formatter/auto-fixer run after write and before verify_cmd." },
                     "verify_cmd": { "type": "string" },
                     "retries": { "type": "integer", "default": 2 },
                     "no_think": { "type": "boolean" },
                     "markdown": { "type": "boolean", "default": false },
                     "max_tokens": { "type": "integer" },
                     "timeout_secs": { "type": "integer", "description": "Per-attempt timeout in seconds (15..=600, default 150)." },
+                    "edit_mode": { "type": "string", "enum": ["full", "patch"], "default": "full", "description": "'patch' emits compact SEARCH/REPLACE hunks on existing large files instead of full rewrites." },
+                    "allow_shrink": { "type": "boolean", "default": false, "description": "Set true to bypass the destructive stub-truncation guard on >100-line files." },
                     "background": { "type": "boolean", "default": false, "description": "If true, return job_id immediately so you can launch multiple workers and await them via orchestrate_jobs(action='wait')." },
                     "orchestrator": { "type": "string" },
                     "session_id": { "type": "string" },
@@ -202,13 +208,15 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "orchestrate_batch",
-            "description": "Run multiple file-generation tasks in parallel across all distinct physical GPU nodes (1 per physical GPU, concurrent cloud APIs) with live Swarm bloom, verify/retry, and optional background=true async job handles.",
+            "description": "Run multiple file-generation tasks in parallel across all distinct physical GPU nodes (1 per physical GPU, concurrent cloud APIs) with live Swarm bloom, verify/retry, optional batch_verify_cmd, and optional background=true async job handles.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": { "type": "string" },
                     "max_parallel": { "type": "integer", "default": 6, "description": "Max concurrent workers across fleet (1..=16, default 6)." },
                     "background": { "type": "boolean", "default": false, "description": "If true, spawn all workers immediately and return job_ids for orchestrate_jobs(action='wait')." },
+                    "batch_verify_cmd": { "type": "string", "description": "Optional verification command executed ONCE after all parallel tasks finish." },
+                    "compact": { "type": "boolean", "default": true, "description": "For synchronous batches: omit per-task history and cap verify_output to save tokens (default true)." },
                     "tasks": { "type": "array", "items": batch_task_schema }
                 },
                 "required": ["workspace", "tasks"],
@@ -217,7 +225,7 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "orchestrate_jobs",
-            "description": "Await, inspect, list, or cancel asynchronous orchestration jobs spawned with background=true. action='wait' blocks on an internal event (zero polling) until wait_mode ('any' or 'all') finishes or timeout_secs elapses.",
+            "description": "Await, inspect, list, or cancel asynchronous orchestration jobs spawned with background=true. Defaults to compact=true (omits full history/verify_output blobs to save tokens; pass compact=false or action='status' on one job_id for full logs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -225,7 +233,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "job_ids": { "type": "array", "items": { "type": "string" }, "description": "Job IDs to wait on, inspect, or cancel. Defaults to active jobs if omitted." },
                     "job_id": { "type": "string", "description": "Convenience single job ID." },
                     "wait_mode": { "type": "string", "enum": ["any", "all"], "default": "any", "description": "For action='wait': return on first completion ('any') or all completions ('all')." },
-                    "timeout_secs": { "type": "integer", "default": 55, "description": "Wait timeout in seconds (1..=120, default 55)." }
+                    "timeout_secs": { "type": "integer", "default": 55, "description": "Wait timeout in seconds (1..=120, default 55)." },
+                    "compact": { "type": "boolean", "description": "Omit verbose result/history/verify_output blobs (default true for wait/list/cancel and multi-job status; false for single-job status)." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -647,15 +656,21 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
         .filter(|n| !online_only || n.online)
         .map(|n| {
             if compact {
+                let allowed_models: Vec<String> = n
+                    .models
+                    .iter()
+                    .filter(|m| !state.is_model_forbidden(&n.name, m))
+                    .cloned()
+                    .collect();
                 let (models, truncated) =
-                    compact_node_models(&n.models, limit_per_node, &known_keys);
+                    compact_node_models(&allowed_models, limit_per_node, &known_keys);
                 let mut entry = json!({
                     "name": n.name,
                     "online": n.online,
                     "ephemeral": n.ephemeral,
                     "latency_ms": n.latency_ms,
                     "active_requests": n.active_requests,
-                    "total_models": n.models.len(),
+                    "total_models": allowed_models.len(),
                     "models": models,
                 });
                 if truncated {
@@ -1424,7 +1439,21 @@ async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Val
         return serde_json::to_value(resp)
             .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
     }
-    let resp = crate::orchestrator::worker::run_orchestrate_batch(Arc::clone(state), req).await;
+    let compact = req.compact.unwrap_or(true);
+    let mut resp = crate::orchestrator::worker::run_orchestrate_batch(Arc::clone(state), req).await;
+    if compact {
+        for r in &mut resp.results {
+            r.history.clear();
+            if r.ok {
+                r.verify_output.clear();
+            } else {
+                r.verify_output = truncate_utf8(r.verify_output.trim(), 240);
+                if let Some(ref e) = r.error {
+                    r.error = Some(truncate_utf8(e, 240));
+                }
+            }
+        }
+    }
     serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
 }
 
@@ -1448,6 +1477,13 @@ async fn handle_orchestrate_jobs(state: &Arc<DaemonState>, args: &Value) -> Valu
     {
         job_ids.push(single.to_string());
     }
+    // Default compact=true for wait/list/cancel and multi-job status to save 5k-15k tokens per wave;
+    // default compact=false when inspecting a single specific job via action="status".
+    let default_compact = !(action == "status" && job_ids.len() == 1);
+    let compact = args
+        .get("compact")
+        .and_then(Value::as_bool)
+        .unwrap_or(default_compact);
     let resp = match action {
         "wait" => {
             let wait_all = args
@@ -1457,12 +1493,12 @@ async fn handle_orchestrate_jobs(state: &Arc<DaemonState>, args: &Value) -> Valu
             let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
             state
                 .orchestrate_jobs
-                .wait(&job_ids, wait_all, timeout_secs)
+                .wait(&job_ids, wait_all, timeout_secs, compact)
                 .await
         }
-        "status" => state.orchestrate_jobs.status(&job_ids),
-        "cancel" => state.orchestrate_jobs.cancel(&job_ids),
-        "list" => state.orchestrate_jobs.list(),
+        "status" => state.orchestrate_jobs.status(&job_ids, compact),
+        "cancel" => state.orchestrate_jobs.cancel(&job_ids, compact),
+        "list" => state.orchestrate_jobs.list(compact),
         other => return json!({ "ok": false, "error": format!("unsupported action: {other}") }),
     };
     serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))

@@ -254,6 +254,19 @@ pub struct RouteRecommendationResponse {
     pub unprofiled_models: Vec<String>,
 }
 
+/// File editing strategy for `orchestrate_file`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrateEditMode {
+    /// Rewrite the complete target file (default).
+    #[default]
+    #[serde(alias = "Full")]
+    Full,
+    /// Emit compact `<<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE` patch blocks applied to an existing file.
+    #[serde(alias = "Patch", alias = "search_replace", alias = "diff")]
+    Patch,
+}
+
 /// Request to orchestrate a single file.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -276,6 +289,8 @@ pub struct OrchestrateFileRequest {
     pub api_from: Vec<String>,
     /// Context files.
     pub context_files: Vec<String>,
+    /// Optional non-fatal formatter/auto-fixer command run after write and before `verify_cmd`.
+    pub post_write_cmd: Option<String>,
     /// Verification command override.
     pub verify_cmd: Option<String>,
     /// Retry count.
@@ -298,6 +313,10 @@ pub struct OrchestrateFileRequest {
     pub background: bool,
     /// Optional per-attempt timeout in seconds (clamped 15..=600, default 150).
     pub timeout_secs: Option<u64>,
+    /// File editing mode (`"full"` default or `"patch"` for surgical SEARCH/REPLACE blocks).
+    pub edit_mode: OrchestrateEditMode,
+    /// Allow shrinking an existing >100-line file by >60% (disables destructive stub-overwrite guard).
+    pub allow_shrink: bool,
 }
 
 /// Summary of a single orchestration attempt.
@@ -368,6 +387,10 @@ pub struct OrchestrateBatchRequest {
     pub max_parallel: Option<usize>,
     /// When true, spawn all tasks asynchronously and return `job_ids` immediately.
     pub background: bool,
+    /// Optional verification command executed ONCE after all parallel tasks finish.
+    pub batch_verify_cmd: Option<String>,
+    /// Optional compact response flag (omits verbose per-task history & verify logs).
+    pub compact: Option<bool>,
 }
 
 /// Lifecycle status of an asynchronous orchestration job.
@@ -416,13 +439,16 @@ pub struct OrchestrateJobProgress {
     pub phase: String,
     /// Elapsed wall-clock milliseconds since spawn.
     pub elapsed_ms: u64,
+    /// Lines written when completed.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub lines_written: usize,
     /// Non-thinking output characters streamed in the active attempt.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub content_chars: usize,
     /// Reasoning characters streamed in the active attempt.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub reasoning_chars: usize,
-    /// Full orchestration response once terminal (omitted while running).
+    /// Full orchestration response once terminal (omitted when `compact=true` or while running).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<OrchestrateFileResponse>,
     /// Concise error message if failed or cancelled.
@@ -486,6 +512,12 @@ pub struct OrchestrateBatchResponse {
     pub failed: usize,
     /// Per-task results.
     pub results: Vec<OrchestrateFileResponse>,
+    /// Result of optional `batch_verify_cmd` run once after all tasks finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_verify_passed: Option<bool>,
+    /// Output from optional `batch_verify_cmd`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub batch_verify_output: String,
 }
 
 /// Request to update orchestrator mode.

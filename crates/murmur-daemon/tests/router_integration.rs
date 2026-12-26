@@ -5420,7 +5420,9 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                     "data": [
                         { "id": "coder-390" },
                         { "id": "forbidden-403" },
-                        { "id": "runaway-thinker" }
+                        { "id": "runaway-thinker" },
+                        { "id": "patch-worker" },
+                        { "id": "stub-worker" }
                     ]
                 }))
             }),
@@ -5445,12 +5447,36 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
                     if model == "runaway-thinker" {
                         let chunk = format!(
                             "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{}\"}}}}]}}\n\n",
-                            "r".repeat(3000)
+                            "r".repeat(12_000)
                         );
                         return axum::response::Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "text/event-stream")
                             .body(Body::from(format!("{chunk}data: [DONE]\n\n")))
+                            .unwrap();
+                    }
+                    if model == "patch-worker" {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"<<<<<<< SEARCH\\ndef f5(): return 5\\n=======\\ndef f5(): return 555\\n>>>>>>> REPLACE\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":10}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
+                    if model == "stub-worker" {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"```python\\ndef f0(): return 0\\n# ... existing body unchanged ...\\n```\"}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":10}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
                             .unwrap();
                     }
                     let sse = concat!(
@@ -5562,8 +5588,27 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
         serde_json::from_str(wait_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(wait_json["completed_count"], 1, "{wait_json}");
     assert_eq!(wait_json["running_count"], 0);
+    assert!(
+        wait_json["jobs"][0].get("result").is_none(),
+        "compact wait must omit full result blob"
+    );
+    assert!(wait_json["jobs"][0]["lines_written"].as_u64().unwrap_or(0) > 0);
     let written = std::fs::read_to_string(workspace.join("src/answer.rs")).expect("file written");
     assert!(written.contains("pub fn answer() -> u32 { 42 }"));
+
+    // Confirm single-job status defaults to full (non-compact) result blob
+    let (_, status_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_jobs",
+        json!({ "action": "status", "job_id": wait_json["jobs"][0]["job_id"] }),
+    )
+    .await;
+    let status_json: Value =
+        serde_json::from_str(status_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert!(status_json["jobs"][0]["result"].is_object());
 
     // Confirm non-standard top-level "no_think" was stripped before forwarding upstream!
     {
@@ -5573,7 +5618,7 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
         assert_eq!(last["chat_template_kwargs"]["enable_thinking"], false);
     }
 
-    // 4. Verify HTTP 403 fails fast after 1 attempt (does NOT retry 3x!)
+    // 4. Verify HTTP 403 fails fast after 1 attempt, caches forbidden model, and does not pollute coding_evals
     let before_403 = call_count.load(Ordering::SeqCst);
     let (_, err_403_body) = call_mcp_tool(
         &client,
@@ -5595,8 +5640,17 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
     assert_eq!(err_403_json["ok"], false);
     assert_eq!(err_403_json["attempts"], 1, "403 must fail fast without retries");
     assert_eq!(call_count.load(Ordering::SeqCst) - before_403, 1);
+    assert!(state.is_model_forbidden("dyn-gpu", "forbidden-403"));
+    let evals_after_403 = state.coding_evals_response();
+    assert!(
+        evals_after_403
+            .summaries
+            .iter()
+            .all(|s| !s.model_id.contains("forbidden-403")),
+        "403 permission errors must not pollute coding_evals"
+    );
 
-    // 5. Verify runaway reasoning with no_think=true aborts immediately & fails fast
+    // 5. Verify runaway reasoning with no_think=true tries 1 thinking fallback then blacklists (2 attempts, not 4!)
     let before_think = call_count.load(Ordering::SeqCst);
     let (_, think_body) = call_mcp_tool(
         &client,
@@ -5617,7 +5671,10 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
         serde_json::from_str(think_body["result"]["content"][0]["text"].as_str().unwrap())
             .unwrap();
     assert_eq!(think_json["ok"], false);
-    assert_eq!(think_json["attempts"], 1, "no_think runaway reasoning must not retry 3x");
+    assert_eq!(
+        think_json["attempts"], 2,
+        "no_think runaway should try 1 thinking fallback then stop"
+    );
     assert!(
         think_json["error"]
             .as_str()
@@ -5625,5 +5682,106 @@ async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() 
             .contains("runaway reasoning"),
         "{think_json}"
     );
-    assert_eq!(call_count.load(Ordering::SeqCst) - before_think, 1);
+    assert_eq!(call_count.load(Ordering::SeqCst) - before_think, 2);
+
+    // 6. Verify edit_mode='patch', destructive stub-overwrite refusal, post_write_cmd, and batch_verify_cmd
+    let big_file = workspace.join("src/big.py");
+    let big_content = (0..130)
+        .map(|i| format!("def f{i}(): return {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&big_file, &big_content).expect("write big.py");
+
+    // 6a. Stub worker must be refused BEFORE overwriting big.py!
+    let (_, stub_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/big.py",
+            "spec": "Update f0",
+            "model": "dyn-gpu/stub-worker",
+            "retries": 0
+        }),
+    )
+    .await;
+    let stub_json: Value =
+        serde_json::from_str(stub_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(stub_json["ok"], false);
+    assert!(
+        stub_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("refused destructive"),
+        "{stub_json}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&big_file).unwrap(),
+        big_content,
+        "original file must stay intact when stub overwrite is refused"
+    );
+
+    // 6b. Patch mode applies surgical SEARCH/REPLACE + post_write_cmd cleanly!
+    let (_, patch_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/big.py",
+            "spec": "Change f5 to return 555",
+            "model": "dyn-gpu/patch-worker",
+            "edit_mode": "patch",
+            "post_write_cmd": "echo formatted-ok",
+            "retries": 0
+        }),
+    )
+    .await;
+    let patch_json: Value =
+        serde_json::from_str(patch_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(patch_json["ok"], true, "{patch_json}");
+    let patched = std::fs::read_to_string(&big_file).unwrap();
+    assert!(patched.contains("def f5(): return 555"));
+    assert!(patched.contains("def f129(): return 129"));
+
+    // 6c. orchestrate_batch runs batch_verify_cmd once at the end and returns compact results
+    let (_, batch_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_batch",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "batch_verify_cmd": "test -f src/batch_out.rs && echo batch-ok",
+            "tasks": [{
+                "target": "src/batch_out.rs",
+                "spec": "Return 42",
+                "model": "dyn-gpu/coder-390",
+                "retries": 0
+            }]
+        }),
+    )
+    .await;
+    let batch_json: Value =
+        serde_json::from_str(batch_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(batch_json["ok"], true, "{batch_json}");
+    assert_eq!(batch_json["batch_verify_passed"], true);
+    assert!(
+        batch_json["batch_verify_output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("batch-ok")
+    );
+    assert!(
+        batch_json["results"][0]["history"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "compact sync batch omits per-task history"
+    );
 }

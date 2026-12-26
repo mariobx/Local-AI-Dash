@@ -56,9 +56,9 @@ pub use models::{
 pub use orchestrator::{
     HarnessConnectRequest, HarnessConnectResponse, HarnessKind, HarnessStatus,
     ModelCapabilityPrior, OrchestrateAttemptSummary, OrchestrateBatchRequest,
-    OrchestrateBatchResponse, OrchestrateFileRequest, OrchestrateFileResponse,
-    OrchestrateJobProgress, OrchestrateJobStatus, OrchestrateJobsResponse,
-    OrchestrateSpawnResponse, OrchestratorMode, OrchestratorModeResponse,
+    OrchestrateBatchResponse, OrchestrateEditMode, OrchestrateFileRequest,
+    OrchestrateFileResponse, OrchestrateJobProgress, OrchestrateJobStatus,
+    OrchestrateJobsResponse, OrchestrateSpawnResponse, OrchestratorMode, OrchestratorModeResponse,
     OrchestratorModeUpdateRequest, ProfileSetRequest, RouteCandidate, RouteRecommendationResponse,
     RoutingScope, SubscriptionBridgeKind, SubscriptionBridgeStatus, TaskKind, WorkspacePolicy,
     canonical_model_key,

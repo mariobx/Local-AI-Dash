@@ -1388,6 +1388,8 @@ pub struct DaemonState {
     tasks_global_paused: AtomicBool,
     external_tasks: Mutex<HashMap<String, ScheduledTaskRecord>>,
     pub orchestrate_jobs: Arc<crate::orchestrator::jobs::OrchestrateJobRegistry>,
+    /// Session cache of HTTP 403 permission-denied `(node, model)` pairs (1-hour TTL).
+    forbidden_models: Mutex<HashMap<(String, String), Instant>>,
     next_request_seq: AtomicU64,
 }
 
@@ -1513,8 +1515,53 @@ impl DaemonState {
             tasks_global_paused: AtomicBool::new(false),
             external_tasks: Mutex::new(initial_external_tasks),
             orchestrate_jobs: Arc::new(crate::orchestrator::jobs::OrchestrateJobRegistry::new()),
+            forbidden_models: Mutex::new(HashMap::new()),
             next_request_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Cache an HTTP 403 permission-denied `(node, model)` for 1 hour so routing and compact
+    /// fleet discovery skip subscription-gated models automatically.
+    pub fn mark_model_forbidden(&self, node: &str, model: &str) {
+        let node_l = node.trim().to_ascii_lowercase();
+        let stripped = model
+            .trim()
+            .strip_prefix(&format!("{}/", node.trim()))
+            .or_else(|| {
+                let p = format!("{node_l}/");
+                let ml = model.trim().to_ascii_lowercase();
+                if ml.starts_with(&p) {
+                    Some(&model.trim()[p.len()..])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(model.trim())
+            .to_ascii_lowercase();
+        if node_l.is_empty() || stripped.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .forbidden_models
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert((node_l, stripped), Instant::now());
+    }
+
+    /// Returns `true` if `(node, model)` returned HTTP 403 within the last hour.
+    pub fn is_model_forbidden(&self, node: &str, model: &str) -> bool {
+        const FORBIDDEN_TTL: Duration = Duration::from_secs(3600);
+        let node_l = node.trim().to_ascii_lowercase();
+        let p = format!("{node_l}/");
+        let ml = model.trim().to_ascii_lowercase();
+        let stripped = ml.strip_prefix(&p).unwrap_or(&ml).to_string();
+        let mut guard = self
+            .forbidden_models
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        guard.retain(|_, ts| now.saturating_duration_since(*ts) < FORBIDDEN_TTL);
+        guard.contains_key(&(node_l, stripped))
     }
 
     pub fn with_config_path(mut self, path: PathBuf) -> Self {

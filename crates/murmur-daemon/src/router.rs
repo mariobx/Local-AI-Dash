@@ -1112,6 +1112,10 @@ pub(crate) fn normalize_upstream_thinking_flags(
     if no_think == Some(true) {
         if is_ollama {
             obj.insert("think".to_string(), Value::Bool(false));
+            obj.insert(
+                "reasoning_effort".to_string(),
+                Value::String("none".to_string()),
+            );
             obj.remove("chat_template_kwargs");
         } else if is_local_or_tunnel {
             let kwargs = obj
@@ -2492,6 +2496,7 @@ mod tests {
         assert!(ollama_body.get("no_think").is_none());
         assert!(ollama_body.get("chat_template_kwargs").is_none());
         assert_eq!(ollama_body["think"], false);
+        assert_eq!(ollama_body["reasoning_effort"], "none");
 
         // 2. Colab trycloudflare vLLM -> strips no_think, preserves chat_template_kwargs
         let mut colab_body = serde_json::json!({

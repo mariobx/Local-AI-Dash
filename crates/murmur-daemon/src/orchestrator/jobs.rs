@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use murmur_core::{
     OrchestrateBatchRequest, OrchestrateFileRequest, OrchestrateFileResponse,
-    OrchestrateJobProgress, OrchestrateJobStatus, OrchestrateJobsResponse,
+    OrchestrateJobProgress, OrchestrateJobStatus, OrchestrateJobsResponse, truncate_utf8,
 };
 use tokio::sync::Notify;
 
@@ -34,6 +34,7 @@ struct JobEntry {
     model: String,
     attempt: u32,
     phase: String,
+    lines_written: usize,
     content_chars: usize,
     reasoning_chars: usize,
     result: Option<OrchestrateFileResponse>,
@@ -42,12 +43,17 @@ struct JobEntry {
 }
 
 impl JobEntry {
-    fn to_progress(&self, now: Instant) -> OrchestrateJobProgress {
+    fn to_progress(&self, now: Instant, compact: bool) -> OrchestrateJobProgress {
         let elapsed_ms = self
             .finished_at
             .unwrap_or(now)
             .saturating_duration_since(self.started_at)
             .as_millis() as u64;
+        let error = if compact {
+            self.error.as_deref().map(|e| truncate_utf8(e, 240))
+        } else {
+            self.error.clone()
+        };
         OrchestrateJobProgress {
             job_id: self.job_id.clone(),
             status: self.status,
@@ -58,10 +64,11 @@ impl JobEntry {
             attempt: self.attempt,
             phase: self.phase.clone(),
             elapsed_ms,
+            lines_written: self.lines_written,
             content_chars: self.content_chars,
             reasoning_chars: self.reasoning_chars,
-            result: self.result.clone(),
-            error: self.error.clone(),
+            result: if compact { None } else { self.result.clone() },
+            error,
         }
     }
 }
@@ -142,6 +149,7 @@ impl OrchestrateJobRegistry {
             model: String::new(),
             attempt: 0,
             phase: "queued".to_string(),
+            lines_written: 0,
             content_chars: 0,
             reasoning_chars: 0,
             result: None,
@@ -295,6 +303,7 @@ impl OrchestrateJobRegistry {
                 entry.node = resp.node.clone();
                 entry.model = resp.model.clone();
                 entry.attempt = resp.attempts;
+                entry.lines_written = resp.lines_written;
                 entry.phase = if resp.ok {
                     "done".to_string()
                 } else {
@@ -313,6 +322,7 @@ impl OrchestrateJobRegistry {
         store: &JobStore,
         ids: &[String],
         timed_out: bool,
+        compact: bool,
         now: Instant,
     ) -> OrchestrateJobsResponse {
         let mut jobs = Vec::with_capacity(ids.len());
@@ -329,7 +339,7 @@ impl OrchestrateJobRegistry {
                     OrchestrateJobStatus::Failed => failed_count += 1,
                     OrchestrateJobStatus::Cancelled => cancelled_count += 1,
                 }
-                jobs.push(entry.to_progress(now));
+                jobs.push(entry.to_progress(now, compact));
             }
         }
 
@@ -376,7 +386,7 @@ impl OrchestrateJobRegistry {
     }
 
     /// Return current status for specified `job_ids` (or all tracked jobs if empty).
-    pub fn status(&self, job_ids: &[String]) -> OrchestrateJobsResponse {
+    pub fn status(&self, job_ids: &[String], compact: bool) -> OrchestrateJobsResponse {
         let now = Instant::now();
         let mut store = self
             .inner
@@ -384,16 +394,16 @@ impl OrchestrateJobRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.prune(now);
         let ids = Self::resolve_target_ids(&store, job_ids, false);
-        Self::build_response(&store, &ids, false, now)
+        Self::build_response(&store, &ids, false, compact, now)
     }
 
     /// List all tracked orchestration jobs (newest first, up to 50).
-    pub fn list(&self) -> OrchestrateJobsResponse {
-        self.status(&[])
+    pub fn list(&self, compact: bool) -> OrchestrateJobsResponse {
+        self.status(&[], compact)
     }
 
     /// Cancel running jobs, aborting their Tokio tasks so upstream SSE streams drop immediately.
-    pub fn cancel(&self, job_ids: &[String]) -> OrchestrateJobsResponse {
+    pub fn cancel(&self, job_ids: &[String], compact: bool) -> OrchestrateJobsResponse {
         let now = Instant::now();
         let mut cancelled_any = false;
         let resp = {
@@ -416,7 +426,7 @@ impl OrchestrateJobRegistry {
                     cancelled_any = true;
                 }
             }
-            Self::build_response(&store, &ids, false, now)
+            Self::build_response(&store, &ids, false, compact, now)
         };
         if cancelled_any {
             self.notify.notify_waiters();
@@ -431,6 +441,7 @@ impl OrchestrateJobRegistry {
         job_ids: &[String],
         wait_all: bool,
         timeout_secs: Option<u64>,
+        compact: bool,
     ) -> OrchestrateJobsResponse {
         let wait_secs = timeout_secs
             .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS)
@@ -470,7 +481,7 @@ impl OrchestrateJobRegistry {
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let snap = Self::build_response(&store, &watched_ids, false, now);
+                let snap = Self::build_response(&store, &watched_ids, false, compact, now);
                 let any_terminal =
                     snap.completed_count + snap.failed_count + snap.cancelled_count > 0;
                 let satisfied = if wait_all {
@@ -491,7 +502,7 @@ impl OrchestrateJobRegistry {
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                return Self::build_response(&store, &watched_ids, true, Instant::now());
+                return Self::build_response(&store, &watched_ids, true, compact, Instant::now());
             }
 
             tokio::select! {
@@ -501,7 +512,7 @@ impl OrchestrateJobRegistry {
                         .inner
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    return Self::build_response(&store, &watched_ids, true, Instant::now());
+                    return Self::build_response(&store, &watched_ids, true, compact, Instant::now());
                 }
             }
         }
@@ -544,7 +555,7 @@ mod tests {
         });
 
         let start = Instant::now();
-        let resp = reg.wait(&[j1.clone(), j2.clone()], false, Some(10)).await;
+        let resp = reg.wait(&[j1.clone(), j2.clone()], false, Some(10), true).await;
         assert!(start.elapsed() < Duration::from_secs(2));
         assert!(resp.ok);
         assert!(!resp.timed_out);
@@ -552,7 +563,13 @@ mod tests {
         assert_eq!(resp.running_count, 1);
         assert_eq!(resp.jobs.len(), 2);
         assert_eq!(resp.jobs[0].status, OrchestrateJobStatus::Completed);
+        assert_eq!(resp.jobs[0].lines_written, 10);
+        assert!(resp.jobs[0].result.is_none(), "compact wait omits full result blob");
         assert_eq!(resp.jobs[1].status, OrchestrateJobStatus::Running);
+
+        // Non-compact status includes full result
+        let full = reg.status(&[j1], false);
+        assert!(full.jobs[0].result.is_some());
     }
 
     #[tokio::test]
@@ -563,18 +580,19 @@ mod tests {
 
         reg.complete_job(&j1, sample_resp("a.rs", true));
         // j2 stays running -> wait_all with 1s timeout returns timed_out=true with live progress.
-        let resp = reg.wait(&[j1.clone(), j2.clone()], true, Some(1)).await;
+        let resp = reg.wait(&[j1.clone(), j2.clone()], true, Some(1), true).await;
         assert!(resp.timed_out);
         assert_eq!(resp.completed_count, 1);
         assert_eq!(resp.running_count, 1);
 
         // Complete j2 -> wait_all returns immediately.
         reg.complete_job(&j2, sample_resp("b.rs", false));
-        let resp2 = reg.wait(&[j1, j2], true, Some(5)).await;
+        let resp2 = reg.wait(&[j1, j2], true, Some(5), false).await;
         assert!(!resp2.timed_out);
         assert_eq!(resp2.completed_count, 1);
         assert_eq!(resp2.failed_count, 1);
         assert_eq!(resp2.running_count, 0);
+        assert!(resp2.jobs[1].result.is_some());
     }
 
     #[tokio::test]
@@ -601,10 +619,10 @@ mod tests {
         let j1_c = j1.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            reg_c.cancel(&[j1_c]);
+            reg_c.cancel(&[j1_c], true);
         });
 
-        let resp = reg.wait(&[j1], true, Some(5)).await;
+        let resp = reg.wait(&[j1], true, Some(5), true).await;
         assert!(!resp.timed_out);
         assert_eq!(resp.cancelled_count, 1);
         assert_eq!(resp.running_count, 0);

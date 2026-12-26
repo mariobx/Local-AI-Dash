@@ -727,8 +727,40 @@ pub fn extract_api_signatures(path: &Path, source: &str, max_bytes: usize) -> St
     }
 }
 
+/// Strip DeepSeek DSML XML tool/function wrapper tags (`<｜DSML｜...>`, `<|DSML|...>`,
+/// `</|DSML|>`, `</｜DSML｜>`) cleanly using exact char boundaries.
+fn strip_dsml_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let next_lt = rest.find('<');
+        let Some(pos) = next_lt else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let is_dsml = tail.starts_with("<｜DSML｜")
+            || tail.starts_with("</｜DSML｜")
+            || tail.starts_with("<|DSML|")
+            || tail.starts_with("</|DSML|");
+        if is_dsml {
+            if let Some(gt) = tail.find('>') {
+                rest = &tail[gt + 1..];
+                continue;
+            } else {
+                break;
+            }
+        }
+        // Advance past '<' safely (ASCII 1 byte).
+        out.push('<');
+        rest = &tail[1..];
+    }
+    out
+}
+
 pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
-    let mut owned = raw.to_string();
+    let mut owned = strip_dsml_tags(raw);
 
     // Strip <think>...</think> XML blocks cleanly using ASCII case folding so
     // byte offsets remain exact UTF-8 char boundaries for every valid `&str`.
@@ -804,6 +836,154 @@ pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
     } else {
         best_block.trim().to_string()
     }
+}
+
+/// Apply one or more `<<<<<<< SEARCH\n...\n=======\n...\n>>>>>>> REPLACE` blocks to `original`.
+pub fn apply_search_replace_blocks(original: &str, raw_response: &str) -> Result<String, String> {
+    let mut cleaned = strip_dsml_tags(raw_response);
+    loop {
+        let lower = cleaned.to_ascii_lowercase();
+        if let Some(start) = lower.find("<think>") {
+            if let Some(rel_end) = lower[start + 7..].find("</think>") {
+                let end = start + 7 + rel_end + 8;
+                cleaned.replace_range(start..end, "");
+                continue;
+            } else {
+                cleaned.truncate(start);
+                break;
+            }
+        }
+        break;
+    }
+
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("<<<<<<< SEARCH") {
+            i += 1;
+            let mut search_lines: Vec<&str> = Vec::new();
+            while i < lines.len() && lines[i].trim() != "=======" {
+                search_lines.push(lines[i]);
+                i += 1;
+            }
+            if i >= lines.len() {
+                return Err("malformed SEARCH/REPLACE block: missing ======= separator".to_string());
+            }
+            i += 1; // skip =======
+            let mut replace_lines: Vec<&str> = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with(">>>>>>> REPLACE") {
+                replace_lines.push(lines[i]);
+                i += 1;
+            }
+            if i >= lines.len() {
+                return Err(
+                    "malformed SEARCH/REPLACE block: missing >>>>>>> REPLACE terminator".to_string(),
+                );
+            }
+            blocks.push((search_lines.join("\n"), replace_lines.join("\n")));
+        }
+        i += 1;
+    }
+
+    if blocks.is_empty() {
+        return Err(
+            "no SEARCH/REPLACE blocks found; emit <<<<<<< SEARCH / ======= / >>>>>>> REPLACE hunks"
+                .to_string(),
+        );
+    }
+
+    let use_crlf = original.contains("\r\n");
+    let mut current = if use_crlf {
+        original.replace("\r\n", "\n")
+    } else {
+        original.to_string()
+    };
+
+    for (idx, (search, replace)) in blocks.iter().enumerate() {
+        if search.is_empty() {
+            return Err(format!("patch block {} has empty SEARCH section", idx + 1));
+        }
+        let matches: Vec<_> = current.match_indices(search).collect();
+        if matches.is_empty() {
+            let preview = search.lines().next().unwrap_or("").trim();
+            return Err(format!(
+                "patch block {} SEARCH text not found in target file (starts with: {:?})",
+                idx + 1,
+                preview
+            ));
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "patch block {} SEARCH text matched {} locations; include more surrounding lines for a unique match",
+                idx + 1,
+                matches.len()
+            ));
+        }
+        let (pos, _) = matches[0];
+        let mut updated = String::with_capacity(current.len() + replace.len());
+        updated.push_str(&current[..pos]);
+        updated.push_str(replace);
+        updated.push_str(&current[pos + search.len()..]);
+        current = updated;
+    }
+
+    if use_crlf {
+        Ok(current.replace('\n', "\r\n"))
+    } else {
+        Ok(current)
+    }
+}
+
+/// Detect destructive partial-stub overwrites on existing >100-line files before writing to disk.
+pub fn detect_destructive_stub_overwrite(original: &str, proposed: &str) -> Option<String> {
+    let orig_lines = original.lines().count();
+    if orig_lines <= 100 {
+        return None;
+    }
+    let prop_lines = proposed.lines().count();
+    let min_lines = (orig_lines * 40) / 100;
+
+    // Detect explicit stub omission markers inside comments/ellipses.
+    const STUB_MARKERS: &[&str] = &[
+        "existing body unchanged",
+        "existing code unchanged",
+        "existing implementation unchanged",
+        "rest of file unchanged",
+        "rest of the file unchanged",
+        "remaining code unchanged",
+        "unchanged lines omitted",
+        "omitted for brevity",
+        "... existing ",
+        "... unchanged",
+        "... rest of ",
+        "... remaining ",
+    ];
+    for line in proposed.lines() {
+        let lower = line.trim().to_ascii_lowercase();
+        let looks_like_comment_or_ellipsis = lower.starts_with('#')
+            || lower.starts_with("//")
+            || lower.starts_with("/*")
+            || lower.starts_with('*')
+            || lower.contains("...");
+        if looks_like_comment_or_ellipsis
+            && STUB_MARKERS.iter().any(|m| lower.contains(m))
+        {
+            return Some(format!(
+                "refused destructive stub overwrite on {orig_lines}-line file: found placeholder {:?}; output the complete file without placeholders (or use edit_mode='patch')",
+                line.trim()
+            ));
+        }
+    }
+
+    if prop_lines < min_lines {
+        return Some(format!(
+            "refused destructive overwrite: original file has {orig_lines} lines but output only has {prop_lines} lines (<40%); output the complete file or pass allow_shrink=true / edit_mode='patch'"
+        ));
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1071,5 +1251,63 @@ int add(int a, int b);
     fn test_extract_code_from_response_unicode_casefold_shrink_kelvin() {
         let input = "\u{212a}<THINK>drop</THINK>\n```rust\nlet x = 1;\n```";
         assert_eq!(extract_code_from_response(input, false), "let x = 1;");
+    }
+
+    #[test]
+    fn test_extract_code_strips_deepseek_dsml_tags() {
+        let input = "<｜DSML｜function_calls>```python\ndef add(a, b):\n    return a + b\n```</|DSML|>";
+        assert_eq!(
+            extract_code_from_response(input, false),
+            "def add(a, b):\n    return a + b"
+        );
+    }
+
+    #[test]
+    fn test_apply_search_replace_blocks_success_and_errors() {
+        let orig = "fn a() -> i32 {\n    1\n}\n\nfn b() -> i32 {\n    2\n}\n";
+        let patch = concat!(
+            "<think>plan</think>\n",
+            "<<<<<<< SEARCH\n",
+            "fn a() -> i32 {\n    1\n}\n",
+            "=======\n",
+            "fn a() -> i32 {\n    10\n}\n",
+            ">>>>>>> REPLACE\n",
+            "<<<<<<< SEARCH\n",
+            "    2\n",
+            "=======\n",
+            "    20\n",
+            ">>>>>>> REPLACE\n"
+        );
+        let updated = apply_search_replace_blocks(orig, patch).expect("patch applies");
+        assert!(updated.contains("10"));
+        assert!(updated.contains("20"));
+
+        // Missing match fails cleanly without corrupting file
+        let bad = "<<<<<<< SEARCH\nfn nope() {}\n=======\nfn yes() {}\n>>>>>>> REPLACE";
+        assert!(apply_search_replace_blocks(orig, bad).is_err());
+    }
+
+    #[test]
+    fn test_detect_destructive_stub_overwrite() {
+        let orig = (0..150)
+            .map(|i| format!("def f{i}(): return {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stub = "def f0(): return 99\n# ... existing body unchanged ...\ndef f149(): return 149\n";
+        assert!(detect_destructive_stub_overwrite(&orig, stub).is_some());
+
+        let shrunk = (0..30)
+            .map(|i| format!("def f{i}(): return {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(detect_destructive_stub_overwrite(&orig, &shrunk).is_some());
+
+        // Full edited file passes cleanly
+        let full = orig.replace("return 0", "return 999");
+        assert!(detect_destructive_stub_overwrite(&orig, &full).is_none());
+
+        // Small <=100 line files are never blocked by shrink guard
+        let small = "a\nb\nc\n";
+        assert!(detect_destructive_stub_overwrite(small, "a\n").is_none());
     }
 }

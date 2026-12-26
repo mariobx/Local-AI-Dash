@@ -2022,6 +2022,7 @@ struct OrchestrateJobsWaitBody {
     job_ids: Vec<String>,
     wait_mode: Option<String>,
     timeout_secs: Option<u64>,
+    compact: Option<bool>,
 }
 
 async fn list_orchestrate_jobs_handler(
@@ -2032,7 +2033,7 @@ async fn list_orchestrate_jobs_handler(
     if let Err(resp) = ensure_local_admin_request(peer, &headers) {
         return resp;
     }
-    Json(state.orchestrate_jobs.list()).into_response()
+    Json(state.orchestrate_jobs.list(false)).into_response()
 }
 
 async fn wait_orchestrate_jobs_handler(
@@ -2048,9 +2049,10 @@ async fn wait_orchestrate_jobs_handler(
         .wait_mode
         .as_deref()
         .is_some_and(|m| m.eq_ignore_ascii_case("all"));
+    let compact = body.compact.unwrap_or(false);
     let resp = state
         .orchestrate_jobs
-        .wait(&body.job_ids, wait_all, body.timeout_secs)
+        .wait(&body.job_ids, wait_all, body.timeout_secs, compact)
         .await;
     Json(resp).into_response()
 }
@@ -2064,7 +2066,7 @@ async fn cancel_orchestrate_job_handler(
     if let Err(resp) = ensure_local_admin_request(peer, &headers) {
         return resp;
     }
-    Json(state.orchestrate_jobs.cancel(&[id])).into_response()
+    Json(state.orchestrate_jobs.cancel(&[id], false)).into_response()
 }
 
 async fn list_orch_profiles_handler(State(state): State<Arc<DaemonState>>) -> Response {

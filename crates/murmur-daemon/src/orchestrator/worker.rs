@@ -17,7 +17,8 @@ use tokio::time::{Duration, timeout};
 
 use super::router::{LiveModelOffer, recommend_routes, select_anti_thrash_per_node};
 use super::signatures::{
-    extract_api_signatures, extract_code_from_response, resolve_jailed_path, resolve_workspace_root,
+    apply_search_replace_blocks, detect_destructive_stub_overwrite, extract_api_signatures,
+    extract_code_from_response, resolve_jailed_path, resolve_workspace_root,
 };
 use crate::cli_bridge::run_cli_bridge_prompt;
 use crate::router::{resolve_remote_node, with_sanitized_header};
@@ -26,8 +27,9 @@ use murmur_core::{
     CodingEvalRecord, MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_GOAL,
     MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_TASK,
     MURMUR_HDR_WORKSPACE, OrchestrateAttemptSummary, OrchestrateBatchRequest,
-    OrchestrateBatchResponse, OrchestrateFileRequest, OrchestrateFileResponse, RouteCandidate,
-    RouteRecommendationResponse, RoutingScope, SubscriptionBridgeKind, SwarmEvent, TaskKind,
+    OrchestrateBatchResponse, OrchestrateEditMode, OrchestrateFileRequest, OrchestrateFileResponse,
+    RouteCandidate, RouteRecommendationResponse, RoutingScope, SubscriptionBridgeKind, SwarmEvent,
+    TaskKind,
 };
 
 /// Maximum size (in bytes) for a single context or API signature file.
@@ -51,8 +53,11 @@ const MAX_ATTEMPT_TIMEOUT_SECS: u64 = 600;
 const MAX_TTFT_TIMEOUT_SECS: u64 = 90;
 const MAX_CHUNK_STALL_SECS: u64 = 45;
 
+/// Timeout for post-write auto-formatter/linter commands (seconds).
+const POST_WRITE_TIMEOUT_SECS: u64 = 30;
+
 /// Reasoning circuit-breaker thresholds when zero visible output has been emitted.
-const NO_THINK_REASONING_ABORT_CHARS: usize = 2_400;
+const NO_THINK_REASONING_ABORT_CHARS: usize = 3_600;
 const THINK_BUDGET_MIN_TOKENS: u64 = 1_500;
 const CHARS_PER_TOKEN_EST: f64 = 3.6;
 
@@ -195,6 +200,9 @@ pub async fn collect_live_offers(state: &DaemonState) -> Vec<LiveModelOffer> {
         }
         let is_cloud = is_cloud_url(&node.url);
         for m in &node.models {
+            if state.is_model_forbidden(&node.name, m) {
+                continue;
+            }
             offers.push(LiveModelOffer {
                 node: node.name.clone(),
                 model: m.clone(),
@@ -328,11 +336,25 @@ pub async fn run_orchestrate_file_tracked(
         policy.routing_scope
     });
 
+    let eff_cfg = state.effective_config();
+    let eff_nodes = eff_cfg.effective_remote_nodes();
+    // Auto-infer `node` from an explicit `<node>/<model>` prefix when `req.node` is omitted.
+    let effective_node: Option<String> = req
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"))
+        .map(str::to_string)
+        .or_else(|| {
+            let model = req.model.as_deref()?.trim();
+            resolve_remote_node(&eff_nodes, model).map(|(rn, _)| rn.name.clone())
+        });
+
     let recommendation = recommend_for_state(
         &state,
         req.task_type,
         routing_scope,
-        req.node.as_deref(),
+        effective_node.as_deref(),
         req.model.as_deref(),
     )
     .await;
@@ -347,31 +369,28 @@ pub async fn run_orchestrate_file_tracked(
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+        && let Some((rn, stripped)) = resolve_remote_node(&eff_nodes, explicit_model)
     {
-        let eff_cfg = state.effective_config();
-        let eff_nodes = eff_cfg.effective_remote_nodes();
-        if let Some((rn, stripped)) = resolve_remote_node(&eff_nodes, explicit_model) {
-            candidates.push(RouteCandidate {
-                node: rn.name.clone(),
-                model: stripped.to_string(),
-                asked_model: format!("{}/{stripped}", rn.name),
-                is_cloud: is_cloud_url(&rn.url),
-                ephemeral: rn.ephemeral,
-                loaded: true,
-                prior_score: 0.5,
-                empirical_score: None,
-                blended_score: 0.5,
-                first_try_pass_rate: None,
-                final_pass_rate: None,
-                runs: 0,
-                prefer_no_think: false,
-                avg_tok_s: None,
-                route_reason: "direct remote pin".to_string(),
-            });
-        }
+        candidates.push(RouteCandidate {
+            node: rn.name.clone(),
+            model: stripped.to_string(),
+            asked_model: format!("{}/{stripped}", rn.name),
+            is_cloud: is_cloud_url(&rn.url),
+            ephemeral: rn.ephemeral,
+            loaded: true,
+            prior_score: 0.5,
+            empirical_score: None,
+            blended_score: 0.5,
+            first_try_pass_rate: None,
+            final_pass_rate: None,
+            runs: 0,
+            prefer_no_think: false,
+            avg_tok_s: None,
+            route_reason: "direct remote pin".to_string(),
+        });
     }
 
-    if let Some(ref node) = req.node
+    if let Some(ref node) = effective_node
         && let Some(pos) = candidates
             .iter()
             .position(|c| c.node.eq_ignore_ascii_case(node))
@@ -402,8 +421,16 @@ pub async fn run_orchestrate_file_tracked(
         );
     }
 
-    let base_system_prompt = build_system_prompt(&req, &workspace_root);
-    let base_user_prompt = build_user_prompt(&req, &workspace_root, &target_path);
+    let original_existing_content: Option<String> = if target_path.exists() {
+        std::fs::read_to_string(&target_path).ok()
+    } else {
+        None
+    };
+    let use_patch_mode =
+        req.edit_mode == OrchestrateEditMode::Patch && original_existing_content.is_some();
+
+    let base_system_prompt = build_system_prompt(&req, &workspace_root, use_patch_mode);
+    let base_user_prompt = build_user_prompt(&req, &workspace_root, &target_path, use_patch_mode);
 
     let max_attempts = (req.retries.unwrap_or(DEFAULT_RETRIES) + 1).min(MAX_ATTEMPTS);
     let attempt_timeout_secs = req
@@ -421,6 +448,7 @@ pub async fn run_orchestrate_file_tracked(
     let mut total_prompt_tokens: u64 = 0;
     let mut total_completion_tokens: u64 = 0;
     let mut last_no_think = req.no_think.unwrap_or(false);
+    let mut had_non_perm_attempt = false;
 
     let verify_cmd = req
         .verify_cmd
@@ -433,6 +461,10 @@ pub async fn run_orchestrate_file_tracked(
                 Some(policy.gate_cmd.clone())
             }
         });
+    let post_write_cmd = req
+        .post_write_cmd
+        .clone()
+        .filter(|s| !s.trim().is_empty());
 
     emit_pulse(
         &state,
@@ -449,6 +481,7 @@ pub async fn run_orchestrate_file_tracked(
     let mut blacklisted_nodes: HashSet<String> = HashSet::new();
     let mut blacklisted_models: HashSet<(String, String)> = HashSet::new();
     let mut forced_no_think: HashSet<(String, String)> = HashSet::new();
+    let mut allow_think_fallback: HashSet<(String, String)> = HashSet::new();
     let mut stall_counts: HashMap<(String, String), u32> = HashMap::new();
     let mut rr_cursor: usize = 0;
 
@@ -470,7 +503,9 @@ pub async fn run_orchestrate_file_tracked(
         let node = candidate.node.clone();
         let model = candidate.asked_model.clone();
         let model_key = (node.to_ascii_lowercase(), model.to_ascii_lowercase());
-        let effective_no_think = if forced_no_think.contains(&model_key) {
+        let effective_no_think = if allow_think_fallback.contains(&model_key) {
+            false
+        } else if forced_no_think.contains(&model_key) {
             true
         } else {
             req.no_think.unwrap_or(candidate.prefer_no_think)
@@ -525,10 +560,26 @@ pub async fn run_orchestrate_file_tracked(
 
         match call_result {
             Ok(response) => {
+                had_non_perm_attempt = true;
                 total_prompt_tokens += response.prompt_tokens;
                 total_completion_tokens += response.completion_tokens;
 
-                let code = match extract_non_empty_code(&response.content, req.markdown) {
+                let code_result: Result<String, String> = if use_patch_mode {
+                    let orig = original_existing_content.as_deref().unwrap_or("");
+                    apply_search_replace_blocks(orig, &response.content)
+                } else {
+                    extract_non_empty_code(&response.content, req.markdown).and_then(|c| {
+                        if !req.allow_shrink
+                            && let Some(ref orig) = original_existing_content
+                            && let Some(refusal) = detect_destructive_stub_overwrite(orig, &c)
+                        {
+                            return Err(refusal);
+                        }
+                        Ok(c)
+                    })
+                };
+
+                let code = match code_result {
                     Ok(c) => c,
                     Err(err_msg) => {
                         history.push(OrchestrateAttemptSummary {
@@ -543,13 +594,21 @@ pub async fn run_orchestrate_file_tracked(
                             effective_tok_s: tok_s(response.completion_tokens, attempt_elapsed),
                             error: Some(err_msg.clone()),
                         });
-                        final_error = Some(err_msg);
+                        final_error = Some(err_msg.clone());
                         final_node = node;
                         final_model = model;
-                        if !effective_no_think {
-                            forced_no_think.insert(model_key);
+                        if err_msg == "model returned empty code output" {
+                            if !effective_no_think && !allow_think_fallback.contains(&model_key) {
+                                forced_no_think.insert(model_key);
+                            } else {
+                                blacklisted_models.insert(model_key);
+                            }
                         } else {
-                            blacklisted_models.insert(model_key);
+                            // Patch mismatch or destructive stub refusal: guide retry cleanly without touching disk!
+                            current_user_prompt = format!(
+                                "{base_user_prompt}\n\n# Previous attempt rejected (attempt {})\n{err_msg}\nFix this and try again.",
+                                attempt + 1
+                            );
                         }
                         continue;
                     }
@@ -574,6 +633,15 @@ pub async fn run_orchestrate_file_tracked(
                     break;
                 }
                 lines_written = code.lines().count();
+
+                // Optional non-fatal formatter / auto-fixer (e.g. ruff check --fix) BEFORE verify_cmd.
+                if let Some(ref fmt_cmd) = post_write_cmd {
+                    let _ = run_cmd_with_timeout(fmt_cmd, &workspace_root, POST_WRITE_TIMEOUT_SECS)
+                        .await;
+                    if let Ok(formatted) = std::fs::read_to_string(&target_path) {
+                        lines_written = formatted.lines().count();
+                    }
+                }
 
                 let (verify_passed, verify_output) = if let Some(ref cmd) = verify_cmd {
                     update_job(&node, &model, attempt + 1, "verifying", code.len(), 0);
@@ -658,11 +726,18 @@ pub async fn run_orchestrate_file_tracked(
             }
             Err(err) => {
                 let (pt, ct, err_msg) = match &err {
-                    CallError::PermanentModel { msg, .. } => {
+                    CallError::PermanentModel { status, msg } => {
+                        if *status == 403 {
+                            state.mark_model_forbidden(&node, &model);
+                        }
+                        if *status != 403 && *status != 404 {
+                            had_non_perm_attempt = true;
+                        }
                         blacklisted_models.insert(model_key.clone());
                         (0, 0, msg.clone())
                     }
                     CallError::NodeOffline(msg) => {
+                        had_non_perm_attempt = true;
                         blacklisted_nodes.insert(node.to_ascii_lowercase());
                         (0, 0, msg.clone())
                     }
@@ -671,7 +746,20 @@ pub async fn run_orchestrate_file_tracked(
                         prompt_tokens,
                         completion_tokens,
                     } => {
-                        if !effective_no_think {
+                        had_non_perm_attempt = true;
+                        if effective_no_think {
+                            // Backend ignored no_think (e.g. Ollama thinking GGUF): allow 1 retry
+                            // with full thinking budget before blacklisting.
+                            if !allow_think_fallback.contains(&model_key)
+                                && !forced_no_think.contains(&model_key)
+                            {
+                                allow_think_fallback.insert(model_key.clone());
+                            } else {
+                                blacklisted_models.insert(model_key.clone());
+                            }
+                        } else if !forced_no_think.contains(&model_key)
+                            && !allow_think_fallback.contains(&model_key)
+                        {
                             forced_no_think.insert(model_key.clone());
                         } else {
                             blacklisted_models.insert(model_key.clone());
@@ -683,6 +771,7 @@ pub async fn run_orchestrate_file_tracked(
                         prompt_tokens,
                         completion_tokens,
                     } => {
+                        had_non_perm_attempt = true;
                         let count = stall_counts.entry(model_key.clone()).or_insert(0);
                         *count += 1;
                         if candidates.len() > 1 || *count >= 2 {
@@ -690,7 +779,10 @@ pub async fn run_orchestrate_file_tracked(
                         }
                         (*prompt_tokens, *completion_tokens, msg.clone())
                     }
-                    CallError::Transient(msg) => (0, 0, msg.clone()),
+                    CallError::Transient(msg) => {
+                        had_non_perm_attempt = true;
+                        (0, 0, msg.clone())
+                    }
                 };
 
                 total_prompt_tokens += pt;
@@ -722,7 +814,12 @@ pub async fn run_orchestrate_file_tracked(
         .map(|h| h.ok && h.verify_passed)
         .unwrap_or(false);
 
-    if !history.is_empty() {
+    // Do not pollute coding_evals with invalid "default" or pure 403/404 permission/missing errors.
+    let should_record_eval = !history.is_empty()
+        && had_non_perm_attempt
+        && !final_model.trim().is_empty()
+        && !final_model.eq_ignore_ascii_case("default");
+    if should_record_eval {
         let record = CodingEvalRecord {
             ts: now_epoch_ms().to_string(),
             node: final_node.clone(),
@@ -968,11 +1065,32 @@ pub async fn run_orchestrate_batch(
     let passed = results.iter().filter(|r| r.ok).count();
     let failed = results.len() - passed;
 
+    let (batch_verify_passed, batch_verify_output) =
+        if let Some(cmd) = req.batch_verify_cmd.as_deref().map(str::trim).filter(|c| !c.is_empty())
+        {
+            match resolve_workspace_root(&workspace_default) {
+                Ok(root) => {
+                    let (ok, out) = run_verify_cmd(cmd, &root).await;
+                    let capped = if ok {
+                        truncate_head_tail(out.trim(), VERIFY_PASS_HEAD_BYTES, VERIFY_PASS_TAIL_BYTES)
+                    } else {
+                        truncate_head_tail(out.trim(), VERIFY_FAIL_HEAD_BYTES, VERIFY_FAIL_TAIL_BYTES)
+                    };
+                    (Some(ok), capped)
+                }
+                Err(e) => (Some(false), format!("invalid batch workspace: {e}")),
+            }
+        } else {
+            (None, String::new())
+        };
+
     OrchestrateBatchResponse {
-        ok: failed == 0,
+        ok: failed == 0 && batch_verify_passed.unwrap_or(true),
         passed,
         failed,
         results,
+        batch_verify_passed,
+        batch_verify_output,
     }
 }
 
@@ -985,12 +1103,23 @@ fn tok_s(completion_tokens: u64, elapsed_ms: u64) -> f64 {
 }
 
 /// Build the system prompt for a coding task.
-fn build_system_prompt(req: &OrchestrateFileRequest, workspace_root: &Path) -> String {
+fn build_system_prompt(
+    req: &OrchestrateFileRequest,
+    workspace_root: &Path,
+    use_patch_mode: bool,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
-    parts.push(
-        "You are an expert software engineer. Generate only the requested file content."
-            .to_string(),
-    );
+    if use_patch_mode {
+        parts.push(
+            "You are an expert software engineer. Emit ONLY surgical SEARCH/REPLACE patch blocks for the requested edits. Never rewrite unchanged code."
+                .to_string(),
+        );
+    } else {
+        parts.push(
+            "You are an expert software engineer. Generate the complete requested file content without placeholders or omitted sections."
+                .to_string(),
+        );
+    }
 
     if !req.spec.is_empty() {
         parts.push(format!("# Specification\n{}", req.spec));
@@ -1016,6 +1145,7 @@ fn build_user_prompt(
     req: &OrchestrateFileRequest,
     workspace_root: &Path,
     target_path: &Path,
+    use_patch_mode: bool,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -1044,10 +1174,17 @@ fn build_user_prompt(
         TaskKind::Security => "Write a security analysis.",
     };
     parts.push(format!("# Task\n{task_instruction}"));
-    parts.push(
-        "Output the file content inside a single fenced code block with the appropriate language tag."
-            .to_string(),
-    );
+    if use_patch_mode {
+        parts.push(
+            "Output ONLY one or more SEARCH/REPLACE blocks using exact verbatim lines from the current file:\n<<<<<<< SEARCH\n<exact existing lines>\n=======\n<replacement lines>\n>>>>>>> REPLACE"
+                .to_string(),
+        );
+    } else {
+        parts.push(
+            "Output the complete file content inside a single fenced code block with the appropriate language tag. Do not abbreviate or omit existing code."
+                .to_string(),
+        );
+    }
 
     parts.join("\n\n")
 }
@@ -1601,15 +1738,15 @@ fn write_atomic(target_path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Run a verification shell command inside `workspace_root` with timeout.
-async fn run_verify_cmd(cmd: &str, workspace_root: &Path) -> (bool, String) {
+/// Run a shell command inside `workspace_root` with timeout.
+async fn run_cmd_with_timeout(cmd: &str, workspace_root: &Path, timeout_secs: u64) -> (bool, String) {
     let fut = Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(workspace_root)
         .output();
 
-    match timeout(Duration::from_secs(VERIFY_TIMEOUT_SECS), fut).await {
+    match timeout(Duration::from_secs(timeout_secs), fut).await {
         Ok(Ok(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1625,12 +1762,14 @@ async fn run_verify_cmd(cmd: &str, workspace_root: &Path) -> (bool, String) {
             }
             (output.status.success(), combined)
         }
-        Ok(Err(e)) => (false, format!("failed to spawn verify command: {e}")),
-        Err(_) => (
-            false,
-            format!("verify command timed out after {VERIFY_TIMEOUT_SECS}s"),
-        ),
+        Ok(Err(e)) => (false, format!("failed to spawn command: {e}")),
+        Err(_) => (false, format!("command timed out after {timeout_secs}s")),
     }
+}
+
+/// Run a verification shell command inside `workspace_root` with timeout.
+async fn run_verify_cmd(cmd: &str, workspace_root: &Path) -> (bool, String) {
+    run_cmd_with_timeout(cmd, workspace_root, VERIFY_TIMEOUT_SECS).await
 }
 
 /// Emit an `OrchestratorPulse` swarm event for UI telemetry.
@@ -1707,10 +1846,15 @@ mod tests {
             ..Default::default()
         };
         let root = std::env::temp_dir();
-        let sys = build_system_prompt(&req, &root);
-        let usr = build_user_prompt(&req, &root, &root.join("nonexistent_murmur_test.rs"));
+        let sys = build_system_prompt(&req, &root, false);
+        let usr = build_user_prompt(&req, &root, &root.join("nonexistent_murmur_test.rs"), false);
         assert!(sys.contains("Add greet helper"));
         assert!(usr.contains("Write the code for the specified file."));
+
+        let sys_patch = build_system_prompt(&req, &root, true);
+        let usr_patch = build_user_prompt(&req, &root, &root.join("nonexistent_murmur_test.rs"), true);
+        assert!(sys_patch.contains("SEARCH/REPLACE"));
+        assert!(usr_patch.contains("<<<<<<< SEARCH"));
     }
 
     #[test]
@@ -1843,9 +1987,9 @@ mod tests {
 
     #[test]
     fn test_sse_reasoning_circuit_breaker_structured_and_inline() {
-        // 1. Structured delta.reasoning_content runaway under no_think=true aborts at 2400 chars
+        // 1. Structured delta.reasoning_content runaway under no_think=true aborts at 3600 chars
         let mut t = SseStreamTracker::default();
-        let big = "r".repeat(2500);
+        let big = "r".repeat(3700);
         t.accumulate_sse_line(&format!(
             "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{big}\"}}}}]}}"
         ));
