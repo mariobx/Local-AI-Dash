@@ -63,6 +63,21 @@ systemctl --user daemon-reload
 systemctl --user enable --now murmurd.service
 ```
 
+### 4. Optional: Use the App in a Browser
+
+The same app, Swarm view included, can also run in a browser with WebGPU. It is off unless you build and enable it, and the desktop app does not need it.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked  # must match wasm-bindgen in Cargo.lock
+./scripts/build-web.sh
+cargo build --release -p murmur-daemon --features web-ui
+```
+
+Set `web_ui = true` in `~/.config/murmur/config.toml`, start `murmurd` and open `http://localhost:11435/app/`. Browsers only offer WebGPU on `localhost` or over HTTPS, so reach a remote daemon through a tunnel: `ssh -L 11435:127.0.0.1:11435 user@host`.
+
+Run both build steps again after changing the GUI. In a browser the app only talks to the daemon that served it, and the paste buttons do nothing (Ctrl+V works).
+
 ---
 
 ## Connect Any Orchestrator

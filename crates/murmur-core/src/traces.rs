@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::types::Value as SqlValue;
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{Connection, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::error::CoreResult;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::store::TelemetryStore;
 
 const DEFAULT_TRACE_LIMIT: usize = 100;
@@ -277,6 +280,7 @@ pub struct TracePruneResponse {
     pub deleted: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn init_trace_schema(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS llm_spans (
@@ -398,6 +402,7 @@ fn percentile_sorted(sorted: &[f64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn row_to_span_record(row: &Row<'_>) -> rusqlite::Result<LlmSpanRecord> {
     Ok(LlmSpanRecord {
         span_id: row.get(0)?,
@@ -468,6 +473,7 @@ fn record_to_summary(rec: &LlmSpanRecord) -> LlmSpanSummary {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_where_clause(filter: &TraceFilter) -> (String, Vec<SqlValue>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<SqlValue> = Vec::new();
@@ -565,6 +571,7 @@ const SELECT_SPAN_COLUMNS: &str = "s.span_id, s.trace_id, s.parent_span_id, s.sp
      s.input_messages_json, s.output_content, s.reasoning_content, s.tool_calls_json, \
      s.attributes_json, s.source";
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TelemetryStore {
     pub fn insert_llm_span(&mut self, span: &LlmSpanRecord) -> CoreResult<()> {
         self.insert_llm_spans_batch(std::slice::from_ref(span))

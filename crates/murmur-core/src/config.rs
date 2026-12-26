@@ -304,6 +304,8 @@ pub struct AppConfig {
     /// Extra web origins (e.g. `https://chat.example.com`) whose pages may call the gateway and
     /// read the API. Loopback origins are always allowed.
     pub allowed_origins: Vec<String>,
+    /// Serve the app at `/app/`. Needs a daemon built with the `web-ui` feature.
+    pub web_ui: bool,
     pub backends: BackendConfig,
     pub models_dir: Option<PathBuf>,
     pub secrets_env_path: PathBuf,
@@ -328,6 +330,7 @@ impl Default for AppConfig {
             host: "127.0.0.1".to_string(),
             port: 11435,
             allowed_origins: Vec::new(),
+            web_ui: false,
             backends: BackendConfig::default(),
             models_dir: None,
             secrets_env_path,

@@ -12,9 +12,12 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 thiserror.workspace = true
-rusqlite.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+
+# Browser builds of the GUI only use the shared types, not the database.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rusqlite.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

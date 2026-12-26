@@ -17,6 +17,8 @@ pub mod sdk_bridge;
 pub mod state;
 pub mod task_runner;
 pub mod wakelock;
+#[cfg(feature = "web-ui")]
+mod web_ui;
 
 use std::sync::Arc;
 
@@ -27,7 +29,14 @@ pub use state::{DaemonState, spawn_sampler_task};
 
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let policy = Arc::new(browser_guard::BrowserPolicy::new(&state.config.allowed_origins));
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "web-ui")]
+    let router = if state.config.web_ui {
+        router.merge(web_ui::router())
+    } else {
+        router
+    };
+    router
         .route("/mcp", get(mcp::mcp_get_handler).post(mcp::mcp_post_handler))
         .route("/api/v1/hooks/antigravity", post(hooks::antigravity_hook))
         .route("/api/v1/hooks/claude-code", post(hooks::claude_code_hook))

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// Helpers of the database code are unused without it.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 
 pub mod api;
 pub mod config;
@@ -64,9 +66,11 @@ pub use providers::{
     default_orchestrator_presets, default_provider_presets, default_sdk_snippets,
     evaluate_provider_statuses,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::TelemetryStore;
 pub use store::{
     BenchmarkRecord, CodingEvalRecord, CodingEvalSummary, CodingTaskBreakdown, HistoryBucket,
-    HistoryWindow, METRIC_COLUMNS, ModelProfileEntry, TelemetrySample, TelemetryStore,
+    HistoryWindow, METRIC_COLUMNS, ModelProfileEntry, TelemetrySample,
     aggregate_coding_evals_with_profiles, append_coding_eval, load_coding_evals_and_profiles,
     load_model_profiles, normalize_eval_model_key,
 };

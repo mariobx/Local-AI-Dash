@@ -4,7 +4,9 @@ use std::io::Write;
 use std::path::Path;
 use std::str::FromStr;
 
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::types::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
@@ -306,11 +308,13 @@ impl BenchmarkRecord {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct TelemetryStore {
     pub(crate) conn: Connection,
     insert_raw_sql: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TelemetryStore {
     pub fn open(path: &Path) -> CoreResult<Self> {
         if let Some(parent) = path.parent()

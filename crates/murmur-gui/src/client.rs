@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use murmur_core::{
@@ -23,7 +23,9 @@ use murmur_core::{
 };
 use rust_glass::Waker;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
+use web_time::Instant;
+
+use crate::platform::{self, Message};
 
 const MAX_PEEK_CHARS: usize = 8000;
 const MAX_TRACKED_PEEK_MODELS: usize = 16;
@@ -275,6 +277,7 @@ pub struct DaemonClientHandle {
     pub state: Arc<Mutex<LiveDataState>>,
     tx: mpsc::UnboundedSender<ClientCommand>,
     waker: Arc<Mutex<Option<Waker>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -291,6 +294,9 @@ impl DaemonClientHandle {
 
         let state_bg = Arc::clone(&state);
         let waker_bg = Arc::clone(&waker);
+        #[cfg(target_arch = "wasm32")]
+        platform::spawn(worker_loop(initial_node, state_bg, waker_bg, rx));
+        #[cfg(not(target_arch = "wasm32"))]
         let thread = std::thread::Builder::new()
             .name("murmur-client".to_string())
             .spawn(move || {
@@ -316,6 +322,7 @@ impl DaemonClientHandle {
             state,
             tx,
             waker,
+            #[cfg(not(target_arch = "wasm32"))]
             thread,
         }
     }
@@ -371,6 +378,7 @@ impl DaemonClientHandle {
 impl Drop for DaemonClientHandle {
     fn drop(&mut self) {
         let _ = self.tx.send(ClientCommand::Shutdown);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(handle) = self.thread.take() {
             // Do not block window close forever if a socket is draining.
             drop(handle);
@@ -725,19 +733,7 @@ async fn export_traces_task(
                     "jsonl"
                 };
                 let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
-                let dir = murmur_core::StorageConfig::default()
-                    .db_path
-                    .parent()
-                    .map(|p| p.join("exports"))
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let out_path = dir.join(format!("traces_{ts}.{ext}"));
-                if let Err(err) = std::fs::create_dir_all(&dir)
-                    .and_then(|_| std::fs::write(&out_path, body))
-                {
-                    format!("Export save failed: {err}")
-                } else {
-                    format!("Exported traces to {}", out_path.display())
-                }
+                platform::save_export(&format!("traces_{ts}.{ext}"), &body)
             }
             Err(_) => "Export response unreadable".to_string(),
         },
@@ -1571,7 +1567,7 @@ async fn run_quick_prompt_task(
         ]
     });
 
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let mut emitted_tokens: u64 = 0;
 
     let result = http
@@ -2198,18 +2194,18 @@ async fn run_peer_aggregator_task(
             return;
         }
 
-        match tokio::time::timeout(
+        match platform::time::timeout(
             PEER_WS_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(&ws_url),
+            platform::connect_ws(&ws_url),
         )
         .await
         {
-            Ok(Ok((mut ws, _))) => {
+            Ok(Ok(mut ws)) => {
                 let connected_at = Instant::now();
                 handshake_backoff_secs = PEER_WS_HANDSHAKE_BACKOFF_MIN_SECS;
                 conn_guard.mark_connected();
 
-                tokio::spawn(hydrate_peer_swarm_state(
+                platform::spawn(hydrate_peer_swarm_state(
                     ctx.clone(),
                     peer_name.clone(),
                     peer_url.clone(),
@@ -2252,7 +2248,7 @@ async fn run_peer_aggregator_task(
                 let delay = Duration::from_secs(disconnect_backoff_secs);
                 disconnect_backoff_secs =
                     (disconnect_backoff_secs * 2).min(PEER_WS_DISCONNECT_BACKOFF_MAX_SECS);
-                tokio::time::sleep(delay).await;
+                platform::time::sleep(delay).await;
             }
             Ok(Err(_)) | Err(_) => {
                 // Non-Murmur HTTP server (e.g. 404 / plain HTTP) or unreachable peer:
@@ -2261,7 +2257,7 @@ async fn run_peer_aggregator_task(
                 let delay = Duration::from_secs(handshake_backoff_secs);
                 handshake_backoff_secs =
                     (handshake_backoff_secs * 2).min(PEER_WS_HANDSHAKE_BACKOFF_MAX_SECS);
-                tokio::time::sleep(delay).await;
+                platform::time::sleep(delay).await;
             }
         }
     }
@@ -2269,7 +2265,7 @@ async fn run_peer_aggregator_task(
 
 struct PeerTaskHandle {
     peer_url: String,
-    task: tokio::task::JoinHandle<()>,
+    task: platform::Task,
 }
 
 #[derive(Default)]
@@ -2285,6 +2281,10 @@ impl PeerAggregatorManager {
         epoch: u64,
         ctx: &HiveSharedContext,
     ) {
+        // Browsers only let the page talk to the daemon that served it.
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
         let mut desired: HashMap<String, String> = HashMap::new();
         let mut claimed_urls: Vec<String> = Vec::new();
         for node in remote_nodes {
@@ -2327,7 +2327,7 @@ impl PeerAggregatorManager {
         // Spawn aggregator tasks for newly online eligible peers.
         for (peer_name, peer_url) in desired {
             self.tasks.entry(peer_name.clone()).or_insert_with(|| {
-                let task = tokio::spawn(run_peer_aggregator_task(
+                let task = platform::spawn(run_peer_aggregator_task(
                     ctx.clone(),
                     peer_name,
                     peer_url.clone(),
@@ -2429,11 +2429,7 @@ async fn worker_loop(
     waker: Arc<Mutex<Option<Waker>>>,
     mut rx: mpsc::UnboundedReceiver<ClientCommand>,
 ) {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(4))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let http = platform::http_client();
 
     let seen_primary_corrs: Arc<Mutex<HashMap<String, Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -2454,10 +2450,10 @@ async fn worker_loop(
     let mut trace_filter = TraceFilter::default();
     let mut trace_window = "24h".to_string();
     let mut backoff_secs = 1u64;
-    let mut history_tick = tokio::time::interval(Duration::from_secs(60));
-    history_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut evals_tick = tokio::time::interval(Duration::from_secs(15));
-    evals_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut history_tick = platform::time::interval(Duration::from_secs(60));
+    history_tick.set_missed_tick_behavior(platform::time::MissedTickBehavior::Skip);
+    let mut evals_tick = platform::time::interval(Duration::from_secs(15));
+    evals_tick.set_missed_tick_behavior(platform::time::MissedTickBehavior::Skip);
 
     loop {
         let current_epoch = primary_epoch.load(Ordering::Acquire);
@@ -2466,8 +2462,8 @@ async fn worker_loop(
             backoff_secs = 1;
             peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
             let ws_url = ws_stream_url(&base_url);
-            if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&ws_url).await {
-                tokio::spawn(hydrate_primary_swarm_state(
+            if let Ok(mut ws) = platform::connect_ws(&ws_url).await {
+                platform::spawn(hydrate_primary_swarm_state(
                     swarm_ctx.clone(),
                     base_url.clone(),
                     current_epoch,
@@ -2549,7 +2545,7 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         run_model_action(&h, &b, "load", model, backend, &s, &w).await;
                                     });
                                 }
@@ -2558,12 +2554,12 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         run_model_action(&h, &b, "unload", model, backend, &s, &w).await;
                                     });
                                 }
                                 Some(ClientCommand::RunBenchmark { model, backend, max_tokens }) => {
-                                    tokio::spawn(run_benchmark_task(
+                                    platform::spawn(run_benchmark_task(
                                         http.clone(),
                                         base_url.clone(),
                                         model,
@@ -2574,7 +2570,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::SendQuickPrompt { model, prompt }) => {
-                                    tokio::spawn(run_quick_prompt_task(
+                                    platform::spawn(run_quick_prompt_task(
                                         http.clone(),
                                         base_url.clone(),
                                         model,
@@ -2589,7 +2585,7 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_traces_inner(&h, &b, &next_filter, &s).await {
                                             wake_ui(&w);
                                         }
@@ -2601,7 +2597,7 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_trace_analytics_inner(&h, &b, &next_win, &s).await {
                                             wake_ui(&w);
                                         }
@@ -2612,14 +2608,14 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_trace_detail_inner(&h, &b, &tid, &s).await {
                                             wake_ui(&w);
                                         }
                                     });
                                 }
                                 Some(ClientCommand::ExportTraces { filter, format }) => {
-                                    tokio::spawn(export_traces_task(
+                                    platform::spawn(export_traces_task(
                                         http.clone(),
                                         base_url.clone(),
                                         filter,
@@ -2632,7 +2628,7 @@ async fn worker_loop(
                                     retention_days,
                                     max_rows,
                                 }) => {
-                                    tokio::spawn(prune_traces_task(
+                                    platform::spawn(prune_traces_task(
                                         http.clone(),
                                         base_url.clone(),
                                         retention_days,
@@ -2645,7 +2641,7 @@ async fn worker_loop(
                                     let req_seq = replay_req_seq
                                         .fetch_add(1, Ordering::AcqRel)
                                         .wrapping_add(1);
-                                    tokio::spawn(fetch_replay_traces_task(
+                                    platform::spawn(fetch_replay_traces_task(
                                         swarm_ctx.clone(),
                                         base_url.clone(),
                                         since_ms,
@@ -2654,7 +2650,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::RefreshEngines) => {
-                                    tokio::spawn(refresh_engines_task(
+                                    platform::spawn(refresh_engines_task(
                                         http.clone(),
                                         base_url.clone(),
                                         Arc::clone(&state),
@@ -2666,14 +2662,14 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_providers_and_onboarding_inner(&h, &b, &s).await {
                                             wake_ui(&w);
                                         }
                                     });
                                 }
                                 Some(ClientCommand::SaveSecret { env_key, value }) => {
-                                    tokio::spawn(save_secret_task(
+                                    platform::spawn(save_secret_task(
                                         http.clone(),
                                         base_url.clone(),
                                         env_key,
@@ -2683,7 +2679,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::DeleteSecret { env_key }) => {
-                                    tokio::spawn(delete_secret_task(
+                                    platform::spawn(delete_secret_task(
                                         http.clone(),
                                         base_url.clone(),
                                         env_key,
@@ -2692,7 +2688,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::TestProvider { label, req }) => {
-                                    tokio::spawn(test_provider_task(
+                                    platform::spawn(test_provider_task(
                                         http.clone(),
                                         base_url.clone(),
                                         label,
@@ -2702,7 +2698,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::SaveRemoteNode(node)) => {
-                                    tokio::spawn(save_remote_node_task(
+                                    platform::spawn(save_remote_node_task(
                                         http.clone(),
                                         base_url.clone(),
                                         node,
@@ -2711,7 +2707,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::DeleteRemoteNode(name)) => {
-                                    tokio::spawn(delete_remote_node_task(
+                                    platform::spawn(delete_remote_node_task(
                                         http.clone(),
                                         base_url.clone(),
                                         name,
@@ -2720,7 +2716,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::CompleteOnboarding) => {
-                                    tokio::spawn(complete_onboarding_task(
+                                    platform::spawn(complete_onboarding_task(
                                         http.clone(),
                                         base_url.clone(),
                                         Arc::clone(&state),
@@ -2728,7 +2724,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::AutoConfigure { target, dry_run }) => {
-                                    tokio::spawn(auto_configure_task(
+                                    platform::spawn(auto_configure_task(
                                         http.clone(),
                                         base_url.clone(),
                                         target,
@@ -2742,14 +2738,14 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_providers_and_onboarding_inner(&h, &b, &s).await {
                                             wake_ui(&w);
                                         }
                                     });
                                 }
                                 Some(ClientCommand::TriggerGoogleLogin) => {
-                                    tokio::spawn(trigger_google_login_task(
+                                    platform::spawn(trigger_google_login_task(
                                         http.clone(),
                                         base_url.clone(),
                                         Arc::clone(&state),
@@ -2757,7 +2753,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::ConnectColab { input }) => {
-                                    tokio::spawn(connect_colab_task(
+                                    platform::spawn(connect_colab_task(
                                         http.clone(),
                                         base_url.clone(),
                                         input,
@@ -2770,7 +2766,7 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_harnesses_inner(&h, &b, &s).await {
                                             wake_ui(&w);
                                         }
@@ -2781,14 +2777,14 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_tasks_inner(&h, &b, &s).await {
                                             wake_ui(&w);
                                         }
                                     });
                                 }
                                 Some(ClientCommand::TaskAction { task_id, action }) => {
-                                    tokio::spawn(task_action_task(
+                                    platform::spawn(task_action_task(
                                         http.clone(),
                                         base_url.clone(),
                                         task_id,
@@ -2798,7 +2794,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::CreateTask(req)) => {
-                                    tokio::spawn(create_task_task(
+                                    platform::spawn(create_task_task(
                                         http.clone(),
                                         base_url.clone(),
                                         req,
@@ -2807,7 +2803,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::SetTasksGlobalPaused(paused)) => {
-                                    tokio::spawn(set_tasks_global_paused_task(
+                                    platform::spawn(set_tasks_global_paused_task(
                                         http.clone(),
                                         base_url.clone(),
                                         paused,
@@ -2816,7 +2812,7 @@ async fn worker_loop(
                                     ));
                                 }
                                 Some(ClientCommand::ConnectHarness(req)) => {
-                                    tokio::spawn(connect_harness_task(
+                                    platform::spawn(connect_harness_task(
                                         http.clone(),
                                         base_url.clone(),
                                         req,
@@ -2829,7 +2825,7 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_subscriptions_inner(&h, &b, &s).await {
                                             wake_ui(&w);
                                         }
@@ -2840,14 +2836,14 @@ async fn worker_loop(
                                     let b = base_url.clone();
                                     let s = Arc::clone(&state);
                                     let w = Arc::clone(&waker);
-                                    tokio::spawn(async move {
+                                    platform::spawn(async move {
                                         if fetch_orch_policies_inner(&h, &b, &s).await {
                                             wake_ui(&w);
                                         }
                                     });
                                 }
                                 Some(ClientCommand::UpdateOrchMode(req)) => {
-                                    tokio::spawn(update_orch_mode_task(
+                                    platform::spawn(update_orch_mode_task(
                                         http.clone(),
                                         base_url.clone(),
                                         req,
@@ -2858,7 +2854,7 @@ async fn worker_loop(
                                 Some(ClientCommand::RefreshNow) => {
                                     fetch_initial_data(&http, &base_url, &window, &state, &waker).await;
                                     peer_mgr.sync_from_state(&base_url, current_epoch, &swarm_ctx);
-                                    tokio::spawn(hydrate_primary_swarm_state(
+                                    platform::spawn(hydrate_primary_swarm_state(
                                         swarm_ctx.clone(),
                                         base_url.clone(),
                                         current_epoch,
@@ -2875,7 +2871,7 @@ async fn worker_loop(
         let delay = Duration::from_secs(backoff_secs);
         backoff_secs = (backoff_secs * 2).min(15);
         tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
+            _ = platform::time::sleep(delay) => {}
             cmd = rx.recv() => {
                 match cmd {
                     Some(ClientCommand::Shutdown) | None => {
@@ -2907,7 +2903,7 @@ async fn worker_loop(
                         let b = base_url.clone();
                         let s = Arc::clone(&state);
                         let w = Arc::clone(&waker);
-                        tokio::spawn(async move {
+                        platform::spawn(async move {
                             run_model_action(&h, &b, "load", model, backend, &s, &w).await;
                         });
                     }
@@ -2916,12 +2912,12 @@ async fn worker_loop(
                         let b = base_url.clone();
                         let s = Arc::clone(&state);
                         let w = Arc::clone(&waker);
-                        tokio::spawn(async move {
+                        platform::spawn(async move {
                             run_model_action(&h, &b, "unload", model, backend, &s, &w).await;
                         });
                     }
                     Some(ClientCommand::RunBenchmark { model, backend, max_tokens }) => {
-                        tokio::spawn(run_benchmark_task(
+                        platform::spawn(run_benchmark_task(
                             http.clone(),
                             base_url.clone(),
                             model,
@@ -2932,7 +2928,7 @@ async fn worker_loop(
                         ));
                     }
                     Some(ClientCommand::SendQuickPrompt { model, prompt }) => {
-                        tokio::spawn(run_quick_prompt_task(
+                        platform::spawn(run_quick_prompt_task(
                             http.clone(),
                             base_url.clone(),
                             model,
@@ -2952,7 +2948,7 @@ async fn worker_loop(
                             .fetch_add(1, Ordering::AcqRel)
                             .wrapping_add(1);
                         let ep = primary_epoch.load(Ordering::Acquire);
-                        tokio::spawn(fetch_replay_traces_task(
+                        platform::spawn(fetch_replay_traces_task(
                             swarm_ctx.clone(),
                             base_url.clone(),
                             since_ms,

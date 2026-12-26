@@ -61,9 +61,15 @@ pub struct MurmurApp {
 impl MurmurApp {
     /// Creates a live desktop app connected to the local daemon (and any remote nodes).
     pub fn new(config: AppConfig) -> Self {
+        let base_url = format!("http://127.0.0.1:{}", config.port);
+        Self::connected_to(config, base_url)
+    }
+
+    /// Creates a live app that uses the daemon at `base_url`.
+    pub fn connected_to(config: AppConfig, base_url: String) -> Self {
         let mut nodes = vec![NodeTarget {
             name: "Local".to_string(),
-            base_url: format!("http://127.0.0.1:{}", config.port),
+            base_url,
         }];
         for rn in &config.remote_nodes {
             if !rn.ephemeral {
