@@ -294,6 +294,10 @@ pub struct OrchestrateFileRequest {
     pub agent_name: Option<String>,
     /// Parent request identifier.
     pub parent_request_id: Option<String>,
+    /// When true, spawn asynchronously and return a `job_id` immediately for `orchestrate_jobs`.
+    pub background: bool,
+    /// Optional per-attempt timeout in seconds (clamped 15..=600, default 150).
+    pub timeout_secs: Option<u64>,
 }
 
 /// Summary of a single orchestration attempt.
@@ -353,7 +357,8 @@ pub struct OrchestrateFileResponse {
 }
 
 /// Request to orchestrate a batch of files.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OrchestrateBatchRequest {
     /// Workspace path.
     pub workspace: String,
@@ -361,6 +366,113 @@ pub struct OrchestrateBatchRequest {
     pub tasks: Vec<OrchestrateFileRequest>,
     /// Maximum parallelism.
     pub max_parallel: Option<usize>,
+    /// When true, spawn all tasks asynchronously and return `job_ids` immediately.
+    pub background: bool,
+}
+
+/// Lifecycle status of an asynchronous orchestration job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrateJobStatus {
+    /// Job is actively executing (routing, generating, or verifying).
+    #[default]
+    Running,
+    /// Job finished and verification passed.
+    Completed,
+    /// Job finished with an error or failed verification.
+    Failed,
+    /// Job was cancelled before finishing.
+    Cancelled,
+}
+
+impl OrchestrateJobStatus {
+    /// Returns true once the job is no longer running.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, OrchestrateJobStatus::Running)
+    }
+}
+
+/// Compact live snapshot or terminal result of one background orchestration job.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrchestrateJobProgress {
+    /// Unique job identifier (e.g. `"job-1"`).
+    pub job_id: String,
+    /// Current lifecycle status.
+    pub status: OrchestrateJobStatus,
+    /// Target workspace file path.
+    pub target: String,
+    /// Optional agent label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    /// Current or final node name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node: String,
+    /// Current or final model ID.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// Current attempt number (1-indexed once started).
+    pub attempt: u32,
+    /// Current phase (`"queued"`, `"routing"`, `"streaming"`, `"verifying"`, `"done"`, `"failed"`, `"cancelled"`).
+    pub phase: String,
+    /// Elapsed wall-clock milliseconds since spawn.
+    pub elapsed_ms: u64,
+    /// Non-thinking output characters streamed in the active attempt.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub content_chars: usize,
+    /// Reasoning characters streamed in the active attempt.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub reasoning_chars: usize,
+    /// Full orchestration response once terminal (omitted while running).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<OrchestrateFileResponse>,
+    /// Concise error message if failed or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Response returned by `orchestrate_jobs` (`wait`, `status`, `cancel`, `list`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrchestrateJobsResponse {
+    /// True when the query/action itself succeeded (for `wait`, false only if no jobs matched).
+    pub ok: bool,
+    /// Count of jobs in `completed` status.
+    pub completed_count: usize,
+    /// Count of jobs still `running`.
+    pub running_count: usize,
+    /// Count of jobs in `failed` status.
+    pub failed_count: usize,
+    /// Count of jobs in `cancelled` status.
+    pub cancelled_count: usize,
+    /// True when `wait` returned because `timeout_secs` elapsed before completion condition was met.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    /// Watched or listed jobs with live progress or final results.
+    pub jobs: Vec<OrchestrateJobProgress>,
+}
+
+/// Immediate handle returned when `orchestrate_file` or `orchestrate_batch` is invoked with `background: true`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OrchestrateSpawnResponse {
+    /// Always true when spawned.
+    pub ok: bool,
+    /// Always true for async spawn replies.
+    pub background: bool,
+    /// Single spawned job ID (set for `orchestrate_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// All spawned job IDs.
+    pub job_ids: Vec<String>,
+    /// Target path (set for single-file spawn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Number of spawned jobs.
+    pub count: usize,
+    /// Short agent instruction for awaiting completion without polling.
+    pub hint: String,
 }
 
 /// Response from orchestrating a batch of files.

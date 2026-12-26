@@ -4353,7 +4353,7 @@ async fn mcp_server_hooks_secrets_engines_and_csrf_guard_end_to_end() {
         .await
         .expect("json");
     let tools_arr = list_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_arr.len(), 11);
+    assert_eq!(tools_arr.len(), 12);
     let tool_names: Vec<&str> = tools_arr
         .iter()
         .filter_map(|t| t["name"].as_str())
@@ -4366,6 +4366,7 @@ async fn mcp_server_hooks_secrets_engines_and_csrf_guard_end_to_end() {
         "route_task",
         "orchestrate_file",
         "orchestrate_batch",
+        "orchestrate_jobs",
         "orchestrator_mode",
         "profile_model",
     ] {
@@ -5282,6 +5283,7 @@ async fn mcp_limits_remote_peers_to_tools_without_local_side_effects() {
         "manage_scheduled_task",
         "orchestrate_file",
         "orchestrate_batch",
+        "orchestrate_jobs",
         "orchestrator_mode",
         "profile_model",
     ] {
@@ -5391,4 +5393,237 @@ async fn browser_guard_covers_gateway_traces_and_stream() {
     assert!(connect(Some("https://evil.example")).await.is_err());
     assert!(connect(Some("https://chat.example.com")).await.is_ok());
     assert!(connect(None).await.is_ok());
+}
+
+#[tokio::test]
+async fn mcp_background_orchestrate_live_remote_node_and_no_think_translation() {
+    use axum::body::Body;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("ws dir");
+
+    let captured_bodies: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured_for_mock = Arc::clone(&captured_bodies);
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let call_count_mock = Arc::clone(&call_count);
+
+    // Mock Ollama-like remote node serving /v1/models and streaming /v1/chat/completions.
+    let mock_app = axum::Router::new()
+        .route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "object": "list",
+                    "data": [
+                        { "id": "coder-390" },
+                        { "id": "forbidden-403" },
+                        { "id": "runaway-thinker" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let captured = Arc::clone(&captured_for_mock);
+                let count = Arc::clone(&call_count_mock);
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let model = body["model"].as_str().unwrap_or("").to_string();
+                    captured.lock().unwrap().push(body);
+
+                    if model == "forbidden-403" {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(json!({"error":{"message":"tier does not allow model"}})),
+                        )
+                            .into_response();
+                    }
+                    if model == "runaway-thinker" {
+                        let chunk = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{}\"}}}}]}}\n\n",
+                            "r".repeat(3000)
+                        );
+                        return axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(format!("{chunk}data: [DONE]\n\n")))
+                            .unwrap();
+                    }
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"```rust\\npub fn answer() -> u32 { 42 }\\n```\"}}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":12}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                }
+            }),
+        );
+
+    let (mock_url, _mock_h) = spawn_axum(mock_app).await;
+
+    let base = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("secrets.env"),
+    );
+    let mut cfg = base.config.clone();
+    // Bind daemon to an ephemeral port and update cfg.port so loopback worker calls hit it!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind daemon");
+    let addr = listener.local_addr().expect("local addr");
+    cfg.port = addr.port();
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(cfg, store, TelemetryCollector::new()));
+
+    // Register remote node dynamically AFTER DaemonState::new (reproduces runtime-added 3090ti/colab!).
+    state.upsert_remote_node(murmur_core::RemoteNode {
+        name: "dyn-gpu".to_string(),
+        url: format!("{mock_url}/v1"),
+        ephemeral: true,
+        api_key_env: None,
+        protocol: murmur_core::RemoteProtocol::OpenAi,
+    });
+
+    let app = build_router(Arc::clone(&state));
+    let _daemon_h = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let daemon_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Verify dynamically added remote node is immediately visible to route_task!
+    let (st, route_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "route_task",
+        json!({ "task_type": "code", "routing_scope": "local_only" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let route_txt = route_body["result"]["content"][0]["text"].as_str().unwrap();
+    let route_json: Value = serde_json::from_str(route_txt).unwrap();
+    let cands = route_json["candidates"].as_array().unwrap();
+    assert!(
+        cands.iter().any(|c| c["node"] == "dyn-gpu" && c["asked_model"] == "dyn-gpu/coder-390"),
+        "dynamically added remote node must appear in route_task: {route_json}"
+    );
+
+    // 2. Spawn background orchestrate_file targeting dyn-gpu/coder-390 with no_think=true
+    let (st, spawn_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/answer.rs",
+            "spec": "Return 42",
+            "model": "dyn-gpu/coder-390",
+            "no_think": true,
+            "background": true,
+            "retries": 1
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let spawn_txt = spawn_body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!spawn_txt.contains("\n  "), "MCP replies must be compact JSON");
+    let spawn_json: Value = serde_json::from_str(spawn_txt).unwrap();
+    assert_eq!(spawn_json["background"], true);
+    let job_id = spawn_json["job_id"].as_str().unwrap().to_string();
+
+    // 3. Await via orchestrate_jobs(action="wait", wait_mode="all")
+    let (st, wait_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_jobs",
+        json!({
+            "action": "wait",
+            "job_ids": [job_id],
+            "wait_mode": "all",
+            "timeout_secs": 15
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let wait_json: Value =
+        serde_json::from_str(wait_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wait_json["completed_count"], 1, "{wait_json}");
+    assert_eq!(wait_json["running_count"], 0);
+    let written = std::fs::read_to_string(workspace.join("src/answer.rs")).expect("file written");
+    assert!(written.contains("pub fn answer() -> u32 { 42 }"));
+
+    // Confirm non-standard top-level "no_think" was stripped before forwarding upstream!
+    {
+        let bodies = captured_bodies.lock().unwrap();
+        let last = bodies.last().expect("upstream request captured");
+        assert!(last.get("no_think").is_none(), "no_think must be stripped upstream");
+        assert_eq!(last["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    // 4. Verify HTTP 403 fails fast after 1 attempt (does NOT retry 3x!)
+    let before_403 = call_count.load(Ordering::SeqCst);
+    let (_, err_403_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/err403.rs",
+            "spec": "Fail fast on 403",
+            "model": "dyn-gpu/forbidden-403",
+            "retries": 3
+        }),
+    )
+    .await;
+    let err_403_json: Value =
+        serde_json::from_str(err_403_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(err_403_json["ok"], false);
+    assert_eq!(err_403_json["attempts"], 1, "403 must fail fast without retries");
+    assert_eq!(call_count.load(Ordering::SeqCst) - before_403, 1);
+
+    // 5. Verify runaway reasoning with no_think=true aborts immediately & fails fast
+    let before_think = call_count.load(Ordering::SeqCst);
+    let (_, think_body) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        None,
+        "orchestrate_file",
+        json!({
+            "workspace": workspace.to_string_lossy(),
+            "target": "src/think.rs",
+            "spec": "Abort runaway thinking",
+            "model": "dyn-gpu/runaway-thinker",
+            "no_think": true,
+            "retries": 3
+        }),
+    )
+    .await;
+    let think_json: Value =
+        serde_json::from_str(think_body["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(think_json["ok"], false);
+    assert_eq!(think_json["attempts"], 1, "no_think runaway reasoning must not retry 3x");
+    assert!(
+        think_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("runaway reasoning"),
+        "{think_json}"
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst) - before_think, 1);
 }

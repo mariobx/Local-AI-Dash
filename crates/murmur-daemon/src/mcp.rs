@@ -12,34 +12,65 @@ use futures_util::future::join_all;
 use murmur_core::{
     BackendKind, MURMUR_HDR_AGENT, MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON,
     MURMUR_HDR_SESSION, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE, OrchestrateBatchRequest,
-    OrchestrateFileRequest, OrchestratorMode, OrchestratorModeResponse,
+    OrchestrateFileRequest, OrchestrateSpawnResponse, OrchestratorMode, OrchestratorModeResponse,
     OrchestratorModeUpdateRequest, ProfileSetRequest, RoutingScope, ScheduledTaskRecord,
     SwarmEvent, TaskActionKind, TaskActionResponse, TaskKind, TaskOrbState, TaskTriggerKind,
     compose_orchestrator_id, normalize_harness_name, truncate_utf8,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
 
 use crate::api::{OptionalPeerAddr, ensure_no_cross_origin};
 use crate::state::{DaemonState, now_epoch_ms};
 
-/// Returns the four MCP tool definitions with JSON Schema `inputSchema`.
+/// Returns all MCP tool definitions with JSON Schema `inputSchema`.
 pub fn mcp_tool_definitions() -> Vec<Value> {
+    let batch_task_schema = json!({
+        "type": "object",
+        "properties": {
+            "workspace": { "type": "string", "description": "Optional override; inherits batch workspace if omitted." },
+            "target": { "type": "string", "description": "Target file path inside workspace." },
+            "spec": { "type": "string", "description": "Detailed implementation spec for this single file." },
+            "task_type": { "type": "string", "enum": ["code", "fix", "test", "markdown", "architecture", "security"], "default": "code" },
+            "routing_scope": { "type": "string", "enum": ["local_only", "all", "cloud_only"] },
+            "node": { "type": "string" },
+            "model": { "type": "string" },
+            "api_from": { "type": "array", "items": { "type": "string" } },
+            "context_files": { "type": "array", "items": { "type": "string" } },
+            "verify_cmd": { "type": "string" },
+            "retries": { "type": "integer", "default": 2 },
+            "no_think": { "type": "boolean" },
+            "markdown": { "type": "boolean", "default": false },
+            "max_tokens": { "type": "integer" },
+            "timeout_secs": { "type": "integer", "description": "Per-attempt timeout in seconds (15..=600, default 150)." },
+            "orchestrator": { "type": "string" },
+            "session_id": { "type": "string" },
+            "agent_name": { "type": "string" },
+            "parent_request_id": { "type": "string" }
+        },
+        "required": ["target", "spec"]
+    });
+
     vec![
         json!({
             "name": "list_fleet",
-            "description": "Discover every live local engine and cloud BYOK model connected to Murmur.",
+            "description": "Discover live local engines, LAN/ephemeral GPU nodes, and cloud BYOK models connected to Murmur. Defaults to compact=true (filters auxiliary/batch models and caps large cloud catalogs to save tokens).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_type": { "type": "string", "description": "Optional task type filter (e.g. 'fix', 'review')." },
-                    "online_only": { "type": "boolean", "default": true, "description": "Only include online engines." }
+                    "online_only": { "type": "boolean", "default": true, "description": "Only include online engines." },
+                    "compact": { "type": "boolean", "default": true, "description": "Compact token-saving view (default true). Set false for full raw model lists." },
+                    "limit_per_node": { "type": "integer", "default": 20, "description": "Max models listed per large cloud node when compact=true (1..=500)." }
                 },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "delegate",
-            "description": "Delegate a prompt to any model (local, remote, or 'auto') via Murmur's gateway.",
+            "description": "Delegate a prompt to any model (local, remote, or 'auto') via Murmur's gateway using streaming SSE and timeouts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -54,7 +85,10 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "task_type": { "type": "string", "description": "Task type for routing." },
                     "route_reason": { "type": "string", "description": "Reason for this routing decision." },
                     "max_tokens": { "type": "integer", "description": "Maximum tokens to generate." },
-                    "temperature": { "type": "number", "description": "Sampling temperature." }
+                    "temperature": { "type": "number", "description": "Sampling temperature." },
+                    "no_think": { "type": "boolean", "description": "Request non-thinking mode where supported." },
+                    "timeout_secs": { "type": "integer", "default": 120, "description": "Total request timeout in seconds (10..=600)." },
+                    "include_reasoning": { "type": "boolean", "default": false, "description": "Include raw reasoning_content in the reply (default false to save tokens)." }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -78,7 +112,10 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                                 "task_type": { "type": "string" },
                                 "route_reason": { "type": "string" },
                                 "max_tokens": { "type": "integer" },
-                                "temperature": { "type": "number" }
+                                "temperature": { "type": "number" },
+                                "no_think": { "type": "boolean" },
+                                "timeout_secs": { "type": "integer" },
+                                "include_reasoning": { "type": "boolean" }
                             },
                             "required": ["prompt"]
                         }
@@ -119,21 +156,22 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "route_task",
-            "description": "Recommend the best online model per physical node using Murmur's self-learning First-try pass router.",
+            "description": "Recommend the best online models per physical node using Murmur's self-learning First-try pass router.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_type": { "type": "string", "enum": ["code", "fix", "test", "markdown", "architecture", "security"], "default": "code" },
                     "routing_scope": { "type": "string", "enum": ["local_only", "all", "cloud_only"], "default": "local_only" },
                     "node": { "type": "string" },
-                    "model": { "type": "string" }
+                    "model": { "type": "string" },
+                    "limit": { "type": "integer", "default": 12, "description": "Max ranked candidates returned (1..=500, default 12 to save tokens)." }
                 },
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "orchestrate_file",
-            "description": "Generate or update one workspace file via a routed local/remote/BYOK worker with automatic API signature extraction, verify command, retries, failover, live Swarm sparks, and SQLite First-try pass learning in one action.",
+            "description": "Generate or update one workspace file via a routed local/remote/BYOK worker with automatic API signature extraction, verify command, fail-fast retries, reasoning circuit breaker, and live Swarm sparks. For 2+ parallel files across the fleet, prefer orchestrate_batch (or set background=true and await with orchestrate_jobs) so all GPUs/nodes execute concurrently instead of serializing in the MCP client.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -151,6 +189,8 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
                     "no_think": { "type": "boolean" },
                     "markdown": { "type": "boolean", "default": false },
                     "max_tokens": { "type": "integer" },
+                    "timeout_secs": { "type": "integer", "description": "Per-attempt timeout in seconds (15..=600, default 150)." },
+                    "background": { "type": "boolean", "default": false, "description": "If true, return job_id immediately so you can launch multiple workers and await them via orchestrate_jobs(action='wait')." },
                     "orchestrator": { "type": "string" },
                     "session_id": { "type": "string" },
                     "agent_name": { "type": "string" },
@@ -162,15 +202,32 @@ pub fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "orchestrate_batch",
-            "description": "Run multiple file-generation tasks in parallel across distinct physical nodes (at most 1 model per physical node) with live Swarm visualization and verify/retry.",
+            "description": "Run multiple file-generation tasks in parallel across all distinct physical GPU nodes (1 per physical GPU, concurrent cloud APIs) with live Swarm bloom, verify/retry, and optional background=true async job handles.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": { "type": "string" },
-                    "max_parallel": { "type": "integer", "default": 4 },
-                    "tasks": { "type": "array", "items": { "type": "object" } }
+                    "max_parallel": { "type": "integer", "default": 6, "description": "Max concurrent workers across fleet (1..=16, default 6)." },
+                    "background": { "type": "boolean", "default": false, "description": "If true, spawn all workers immediately and return job_ids for orchestrate_jobs(action='wait')." },
+                    "tasks": { "type": "array", "items": batch_task_schema }
                 },
                 "required": ["workspace", "tasks"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "orchestrate_jobs",
+            "description": "Await, inspect, list, or cancel asynchronous orchestration jobs spawned with background=true. action='wait' blocks on an internal event (zero polling) until wait_mode ('any' or 'all') finishes or timeout_secs elapses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["wait", "status", "cancel", "list"], "default": "wait" },
+                    "job_ids": { "type": "array", "items": { "type": "string" }, "description": "Job IDs to wait on, inspect, or cancel. Defaults to active jobs if omitted." },
+                    "job_id": { "type": "string", "description": "Convenience single job ID." },
+                    "wait_mode": { "type": "string", "enum": ["any", "all"], "default": "any", "description": "For action='wait': return on first completion ('any') or all completions ('all')." },
+                    "timeout_secs": { "type": "integer", "default": 55, "description": "Wait timeout in seconds (1..=120, default 55)." }
+                },
+                "required": ["action"],
                 "additionalProperties": false
             }
         }),
@@ -302,6 +359,7 @@ pub async fn mcp_get_handler(State(state): State<Arc<DaemonState>>) -> impl Into
             "route_task",
             "orchestrate_file",
             "orchestrate_batch",
+            "orchestrate_jobs",
             "orchestrator_mode",
             "profile_model",
             "schedule_task",
@@ -410,6 +468,7 @@ pub(crate) async fn mcp_post_handler(
                 "orchestrate_batch" => {
                     wrap_tool_json(handle_orchestrate_batch(&state, &args).await)
                 }
+                "orchestrate_jobs" => wrap_tool_json(handle_orchestrate_jobs(&state, &args).await),
                 "orchestrator_mode" => wrap_tool_json(handle_orchestrator_mode(&state, &args)),
                 "profile_model" => wrap_tool_json(handle_profile_model(&state, &args)),
                 "schedule_task" => wrap_tool_json(handle_schedule_task(&state, &args)),
@@ -440,9 +499,9 @@ fn wrap_tool_json(val: Value) -> Value {
     }
     let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false)
         || val.get("ok").and_then(Value::as_bool) == Some(false);
-    let pretty = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+    let compact = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
     json!({
-        "content": [{ "type": "text", "text": pretty }],
+        "content": [{ "type": "text", "text": compact }],
         "isError": is_err,
     })
 }
@@ -463,6 +522,70 @@ fn jsonrpc_error(id: Option<Value>, error: Value) -> Value {
     obj
 }
 
+const FLEET_AUX_MARKERS: &[&str] = &[
+    ":batch",
+    "embed",
+    "embedding",
+    "rerank",
+    "whisper",
+    "tts",
+    "image",
+    "flux",
+    "vae",
+    "nano-banana",
+];
+
+fn is_auxiliary_fleet_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    FLEET_AUX_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn compact_node_models(
+    raw_models: &[String],
+    limit: usize,
+    known_keys: &HashSet<String>,
+) -> (Vec<String>, bool) {
+    let filtered: Vec<&String> = raw_models
+        .iter()
+        .filter(|m| !is_auxiliary_fleet_model(m))
+        .collect();
+    if filtered.len() <= limit {
+        return (filtered.into_iter().cloned().collect(), false);
+    }
+
+    let mut ranked: Vec<(u8, &String)> = filtered
+        .into_iter()
+        .map(|m| {
+            let canon = murmur_core::canonical_model_key(m);
+            let lower = m.to_ascii_lowercase();
+            let priority = if known_keys.contains(&canon) {
+                0
+            } else if lower.contains("coder")
+                || lower.contains("claude")
+                || lower.contains("deepseek")
+                || lower.contains("qwen")
+                || lower.contains("kimi")
+                || lower.contains("ornith")
+                || lower.contains("gemini")
+                || lower.contains("gpt")
+                || lower.contains("glm")
+            {
+                if lower.ends_with(":tee") || lower.ends_with(":us") {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                3
+            };
+            (priority, m)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let kept: Vec<String> = ranked.into_iter().take(limit).map(|(_, m)| m.clone()).collect();
+    (kept, true)
+}
+
 async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
     let snapshot = state.current_snapshot().await;
     let coding_evals = state.coding_evals_response();
@@ -471,19 +594,49 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
         .get("online_only")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let compact = args
+        .get("compact")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let limit_per_node = args
+        .get("limit_per_node")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(1, 500) as usize;
+
+    let mut known_keys: HashSet<String> = HashSet::new();
+    if compact {
+        for p in state.list_orch_profiles() {
+            known_keys.insert(murmur_core::canonical_model_key(&p.model_key));
+            for a in p.aliases {
+                known_keys.insert(murmur_core::canonical_model_key(&a));
+            }
+        }
+        for s in &coding_evals.summaries {
+            known_keys.insert(murmur_core::canonical_model_key(&s.model_id));
+        }
+    }
 
     let local_engines: Vec<Value> = snapshot
         .local_engines
         .iter()
         .filter(|e| !online_only || e.online)
         .map(|e| {
+            let models: Vec<String> = if compact {
+                e.models
+                    .iter()
+                    .filter(|m| !is_auxiliary_fleet_model(m))
+                    .cloned()
+                    .collect()
+            } else {
+                e.models.clone()
+            };
             json!({
                 "id": e.id,
                 "label": e.label,
-                "url": e.url,
                 "online": e.online,
                 "latency_ms": e.latency_ms,
-                "models": e.models,
+                "models": models,
             })
         })
         .collect();
@@ -493,55 +646,104 @@ async fn handle_list_fleet(state: &Arc<DaemonState>, args: &Value) -> Value {
         .iter()
         .filter(|n| !online_only || n.online)
         .map(|n| {
-            json!({
-                "name": n.name,
-                "url": n.url,
-                "online": n.online,
-                "latency_ms": n.latency_ms,
-                "models": n.models,
-                "active_requests": n.active_requests,
-            })
+            if compact {
+                let (models, truncated) =
+                    compact_node_models(&n.models, limit_per_node, &known_keys);
+                let mut entry = json!({
+                    "name": n.name,
+                    "online": n.online,
+                    "ephemeral": n.ephemeral,
+                    "latency_ms": n.latency_ms,
+                    "active_requests": n.active_requests,
+                    "total_models": n.models.len(),
+                    "models": models,
+                });
+                if truncated {
+                    entry["truncated"] = json!(true);
+                }
+                entry
+            } else {
+                json!({
+                    "name": n.name,
+                    "url": n.url,
+                    "online": n.online,
+                    "ephemeral": n.ephemeral,
+                    "latency_ms": n.latency_ms,
+                    "models": n.models,
+                    "active_requests": n.active_requests,
+                })
+            }
         })
         .collect();
 
-    let available_models: Vec<String> = {
-        let mut models: Vec<String> = Vec::new();
-        for m in &snapshot.models {
-            if m.backend != BackendKind::Remote && m.backend_online && !models.contains(&m.id) {
-                models.push(m.id.clone());
+    let summary = if compact {
+        let top_evals: Vec<Value> = coding_evals
+            .summaries
+            .iter()
+            .take(15)
+            .map(|s| {
+                json!({
+                    "model_id": s.model_id,
+                    "runs": s.runs,
+                    "attempt_1_pass_rate": (s.attempt_1_pass_rate * 100.0).round() / 100.0,
+                    "final_pass_rate": (s.final_pass_rate * 100.0).round() / 100.0,
+                    "avg_tok_s": (s.avg_effective_tok_s * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
+        json!({
+            "compact": true,
+            "model_id_format": "<engine_or_node>/<model>",
+            "local_engines": local_engines,
+            "remote_nodes": remote_nodes,
+            "coding_evals": {
+                "total_records": coding_evals.total_records,
+                "top_models": top_evals,
+            },
+        })
+    } else {
+        let available_models: Vec<String> = {
+            let mut models: Vec<String> = Vec::new();
+            for m in &snapshot.models {
+                if m.backend != BackendKind::Remote
+                    && m.backend_online
+                    && !models.contains(&m.id)
+                {
+                    models.push(m.id.clone());
+                }
             }
-        }
-        for slot in &snapshot.slots {
-            if slot.backend != BackendKind::Remote && !models.contains(&slot.id) {
-                models.push(slot.id.clone());
+            for slot in &snapshot.slots {
+                if slot.backend != BackendKind::Remote && !models.contains(&slot.id) {
+                    models.push(slot.id.clone());
+                }
             }
-        }
-        for node in &snapshot.remote_nodes {
-            if node.online {
-                for m in &node.models {
-                    let full = format!("{}/{}", node.name, m);
-                    if !models.contains(&full) {
-                        models.push(full);
+            for node in &snapshot.remote_nodes {
+                if node.online {
+                    for m in &node.models {
+                        let full = format!("{}/{}", node.name, m);
+                        if !models.contains(&full) {
+                            models.push(full);
+                        }
                     }
                 }
             }
-        }
-        models
+            models
+        };
+        json!({
+            "compact": false,
+            "local_engines": local_engines,
+            "remote_nodes": remote_nodes,
+            "available_models": available_models,
+            "coding_evals": {
+                "total_records": coding_evals.total_records,
+                "summaries": coding_evals.summaries,
+            },
+        })
     };
 
-    let summary = json!({
-        "local_engines": local_engines,
-        "remote_nodes": remote_nodes,
-        "available_models": available_models,
-        "coding_evals": {
-            "total_records": coding_evals.total_records,
-            "summaries": coding_evals.summaries,
-        },
-    });
-
-    let pretty = serde_json::to_string_pretty(&summary).unwrap_or_else(|_| summary.to_string());
+    let text = serde_json::to_string(&summary).unwrap_or_else(|_| summary.to_string());
     json!({
-        "content": [{ "type": "text", "text": pretty }],
+        "content": [{ "type": "text", "text": text }],
         "isError": false,
     })
 }
@@ -610,6 +812,16 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
         .map(|s| s.to_string());
     let max_tokens = args.get("max_tokens").and_then(|v| v.as_u64());
     let temperature = args.get("temperature").and_then(|v| v.as_f64());
+    let no_think = args.get("no_think").and_then(|v| v.as_bool());
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120)
+        .clamp(10, 600);
+    let include_reasoning = args
+        .get("include_reasoning")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let mut messages = Vec::new();
     if let Some(ref sys) = system {
@@ -620,13 +832,19 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
     let mut body = json!({
         "model": model,
         "messages": messages,
-        "stream": false,
+        "stream": true,
     });
     if let Some(mt) = max_tokens {
         body["max_tokens"] = json!(mt);
     }
     if let Some(t) = temperature {
         body["temperature"] = json!(t);
+    }
+    if let Some(nt) = no_think {
+        body["no_think"] = json!(nt);
+        if nt {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
     }
 
     let url = format!(
@@ -692,13 +910,126 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
         );
     }
 
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let parsed: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let ttft_wait = Duration::from_secs(90.min(timeout_secs));
+    let mut resp = match timeout(ttft_wait, req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": format!("Request failed: {e}") }],
+            });
+        }
+        Err(_) => {
+            return json!({
+                "isError": true,
+                "content": [{ "type": "text", "text": format!("Delegate timed out waiting for headers ({}s)", ttft_wait.as_secs()) }],
+            });
+        }
+    };
 
-            let content = parsed
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": format!("Gateway error ({}): {}", status.as_u16(), truncate_utf8(&text, 512)) }],
+        });
+    }
+
+    let is_sse = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    let mut content = String::new();
+    let mut reasoning_content = String::new();
+    let mut usage = json!({});
+    let mut request_id = String::new();
+
+    if is_sse {
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Delegate timed out after {timeout_secs}s") }],
+                });
+            }
+            let chunk_wait = remaining.min(Duration::from_secs(45.min(timeout_secs)));
+            let chunk_opt = match timeout(chunk_wait, resp.chunk()).await {
+                Ok(Ok(opt)) => opt,
+                Ok(Err(e)) => {
+                    return json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("Delegate stream error: {e}") }],
+                    });
+                }
+                Err(_) => {
+                    return json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": format!("Delegate stream stalled for {}s", chunk_wait.as_secs()) }],
+                    });
+                }
+            };
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+            pending.extend_from_slice(&chunk);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                accumulate_delegate_sse_line(
+                    &line,
+                    &mut content,
+                    &mut reasoning_content,
+                    &mut usage,
+                    &mut request_id,
+                );
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            accumulate_delegate_sse_line(
+                &line,
+                &mut content,
+                &mut reasoning_content,
+                &mut usage,
+                &mut request_id,
+            );
+        }
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let text = match timeout(remaining.max(Duration::from_secs(1)), resp.text()).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                return json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Delegate read failed: {e}") }],
+                });
+            }
+            Err(_) => {
+                return json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": format!("Delegate timed out after {timeout_secs}s") }],
+                });
+            }
+        };
+        if text.lines().any(|l| l.trim_start().starts_with("data:")) {
+            for line in text.lines() {
+                accumulate_delegate_sse_line(
+                    line,
+                    &mut content,
+                    &mut reasoning_content,
+                    &mut usage,
+                    &mut request_id,
+                );
+            }
+        } else {
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+            content = parsed
                 .get("choices")
                 .and_then(|c| c.get(0))
                 .and_then(|c0| c0.get("message"))
@@ -706,8 +1037,7 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
                 .and_then(|c| c.as_str())
                 .unwrap_or("")
                 .to_string();
-
-            let reasoning_content = parsed
+            reasoning_content = parsed
                 .get("choices")
                 .and_then(|c| c.get(0))
                 .and_then(|c0| c0.get("message"))
@@ -715,34 +1045,80 @@ async fn handle_delegate(state: &Arc<DaemonState>, args: &Value) -> Value {
                 .and_then(|c| c.as_str())
                 .unwrap_or("")
                 .to_string();
-
-            let usage = parsed.get("usage").cloned().unwrap_or(json!({}));
-            let request_id = parsed
+            usage = parsed.get("usage").cloned().unwrap_or(json!({}));
+            request_id = parsed
                 .get("id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+        }
+    }
 
-            if status.is_success() {
-                json!({
-                    "ok": true,
-                    "model": model,
-                    "content": content,
-                    "reasoning_content": reasoning_content,
-                    "usage": usage,
-                    "request_id": request_id,
-                })
-            } else {
-                json!({
-                    "isError": true,
-                    "content": [{ "type": "text", "text": format!("Gateway error ({}): {}", status.as_u16(), truncate_utf8(&text, 512)) }],
-                })
+    let mut out = json!({
+        "ok": true,
+        "model": model,
+        "content": content,
+        "usage": usage,
+        "request_id": request_id,
+    });
+    if include_reasoning && !reasoning_content.is_empty() {
+        out["reasoning_content"] = json!(reasoning_content);
+    }
+    out
+}
+
+fn accumulate_delegate_sse_line(
+    line: &str,
+    content: &mut String,
+    reasoning: &mut String,
+    usage: &mut Value,
+    request_id: &mut String,
+) {
+    let trimmed = line.trim();
+    let Some(payload) = trimmed.strip_prefix("data:") else {
+        return;
+    };
+    let payload = payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(payload) else {
+        return;
+    };
+    if request_id.is_empty()
+        && let Some(id) = val.get("id").and_then(Value::as_str)
+    {
+        *request_id = id.to_string();
+    }
+    if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+        if let Some(delta) = choice.get("delta") {
+            if let Some(piece) = delta.get("content").and_then(Value::as_str) {
+                content.push_str(piece);
+            }
+            if let Some(reas) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                reasoning.push_str(reas);
+            }
+        } else if let Some(msg) = choice.get("message") {
+            if let Some(piece) = msg.get("content").and_then(Value::as_str) {
+                content.push_str(piece);
+            }
+            if let Some(reas) = msg
+                .get("reasoning_content")
+                .or_else(|| msg.get("reasoning"))
+                .and_then(Value::as_str)
+            {
+                reasoning.push_str(reas);
             }
         }
-        Err(e) => json!({
-            "isError": true,
-            "content": [{ "type": "text", "text": format!("Request failed: {e}") }],
-        }),
+    }
+    if let Some(u) = val.get("usage")
+        && u.is_object()
+    {
+        *usage = u.clone();
     }
 }
 
@@ -972,17 +1348,53 @@ async fn handle_route_task(state: &Arc<DaemonState>, args: &Value) -> Value {
         .unwrap_or(RoutingScope::LocalOnly);
     let node = args.get("node").and_then(Value::as_str);
     let model = args.get("model").and_then(Value::as_str);
-    let resp =
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(12)
+        .clamp(1, 500) as usize;
+    let mut resp =
         crate::orchestrator::worker::recommend_for_state(state, task_type, routing_scope, node, model)
             .await;
-    serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+    let total_candidates = resp.candidates.len();
+    let total_unprofiled = resp.unprofiled_models.len();
+    resp.candidates.truncate(limit);
+    resp.unprofiled_models.truncate(limit);
+    let mut val = serde_json::to_value(resp)
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    if let Some(obj) = val.as_object_mut() {
+        if total_candidates > limit {
+            obj.insert("total_candidates".to_string(), json!(total_candidates));
+        }
+        if total_unprofiled > limit {
+            obj.insert("total_unprofiled".to_string(), json!(total_unprofiled));
+        }
+    }
+    val
 }
 
 async fn handle_orchestrate_file(state: &Arc<DaemonState>, args: &Value) -> Value {
     let req: OrchestrateFileRequest = match serde_json::from_value(args.clone()) {
         Ok(r) => r,
-        Err(e) => return json!({ "ok": false, "error": format!("Invalid orchestrate_file args: {e}") }),
+        Err(e) => {
+            return json!({ "ok": false, "error": format!("Invalid orchestrate_file args: {e}") });
+        }
     };
+    if req.background {
+        let target = req.target.clone();
+        let job_id = state.orchestrate_jobs.spawn_file_job(Arc::clone(state), req);
+        let resp = OrchestrateSpawnResponse {
+            ok: true,
+            background: true,
+            job_id: Some(job_id.clone()),
+            job_ids: vec![job_id],
+            target: Some(target),
+            count: 1,
+            hint: "Call orchestrate_jobs(action='wait', job_ids=[...], wait_mode='any') to collect completions with zero polling.".to_string(),
+        };
+        return serde_json::to_value(resp)
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    }
     let resp = crate::orchestrator::worker::run_orchestrate_file(Arc::clone(state), req).await;
     serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
 }
@@ -994,7 +1406,65 @@ async fn handle_orchestrate_batch(state: &Arc<DaemonState>, args: &Value) -> Val
             return json!({ "ok": false, "error": format!("Invalid orchestrate_batch args: {e}") });
         }
     };
+    if req.background {
+        let job_ids = state
+            .orchestrate_jobs
+            .spawn_batch_jobs(Arc::clone(state), req)
+            .await;
+        let count = job_ids.len();
+        let resp = OrchestrateSpawnResponse {
+            ok: true,
+            background: true,
+            job_id: None,
+            job_ids,
+            target: None,
+            count,
+            hint: "Call orchestrate_jobs(action='wait', job_ids=[...], wait_mode='any') to collect results as each worker finishes with zero polling.".to_string(),
+        };
+        return serde_json::to_value(resp)
+            .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+    }
     let resp = crate::orchestrator::worker::run_orchestrate_batch(Arc::clone(state), req).await;
+    serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+}
+
+async fn handle_orchestrate_jobs(state: &Arc<DaemonState>, args: &Value) -> Value {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("wait");
+    let mut job_ids: Vec<String> = args
+        .get("job_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(single) = args.get("job_id").and_then(Value::as_str)
+        && !single.trim().is_empty()
+    {
+        job_ids.push(single.to_string());
+    }
+    let resp = match action {
+        "wait" => {
+            let wait_all = args
+                .get("wait_mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("all"));
+            let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64);
+            state
+                .orchestrate_jobs
+                .wait(&job_ids, wait_all, timeout_secs)
+                .await
+        }
+        "status" => state.orchestrate_jobs.status(&job_ids),
+        "cancel" => state.orchestrate_jobs.cancel(&job_ids),
+        "list" => state.orchestrate_jobs.list(),
+        other => return json!({ "ok": false, "error": format!("unsupported action: {other}") }),
+    };
     serde_json::to_value(resp).unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
 }
 
@@ -1338,7 +1808,7 @@ mod tests {
     #[test]
     fn mcp_tool_definitions_exposes_all_four_core_tools_with_valid_schemas() {
         let tools = mcp_tool_definitions();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
 
         let names: Vec<&str> = tools
             .iter()
@@ -1354,6 +1824,7 @@ mod tests {
                 "route_task",
                 "orchestrate_file",
                 "orchestrate_batch",
+                "orchestrate_jobs",
                 "orchestrator_mode",
                 "profile_model",
                 "schedule_task",
@@ -1446,5 +1917,59 @@ mod tests {
         let result_no_id = jsonrpc_result(no_id, json!({}));
         assert!(result_no_id.get("id").is_none());
         assert_eq!(result_no_id["jsonrpc"], "2.0");
+    }
+
+    #[test]
+    fn compact_node_models_filters_auxiliary_and_prioritizes_known_coding_models() {
+        let mut raw = vec![
+            "anthropic/claude-opus-5.6:batch".to_string(),
+            "text-embedding-3-large".to_string(),
+            "whisper-large-v3".to_string(),
+            "flux-1-dev-image".to_string(),
+            "random/misc-chat-v1".to_string(),
+            "deepseek/deepseek-v4-flash".to_string(),
+            "qwen/qwen3.8-27b".to_string(),
+            "custom/eval-winner".to_string(),
+        ];
+        for i in 0..30 {
+            raw.push(format!("vendor/generic-model-{i}"));
+        }
+        let mut known = HashSet::new();
+        known.insert(murmur_core::canonical_model_key("custom/eval-winner"));
+
+        let (kept, truncated) = compact_node_models(&raw, 5, &known);
+        assert!(truncated);
+        assert_eq!(kept.len(), 5);
+        assert_eq!(kept[0], "custom/eval-winner");
+        assert!(kept.iter().any(|m| m.contains("deepseek")));
+        assert!(kept.iter().any(|m| m.contains("qwen")));
+        assert!(kept.iter().all(|m| !is_auxiliary_fleet_model(m)));
+    }
+
+    #[test]
+    fn accumulate_delegate_sse_line_collects_content_reasoning_and_usage() {
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut usage = json!({});
+        let mut req_id = String::new();
+
+        accumulate_delegate_sse_line(
+            r#"data: {"id":"cmpl-1","choices":[{"delta":{"reasoning_content":"step 1"}}]}"#,
+            &mut content,
+            &mut reasoning,
+            &mut usage,
+            &mut req_id,
+        );
+        accumulate_delegate_sse_line(
+            r#"data: {"id":"cmpl-1","choices":[{"delta":{"content":"hello world"}}],"usage":{"prompt_tokens":12,"completion_tokens":5}}"#,
+            &mut content,
+            &mut reasoning,
+            &mut usage,
+            &mut req_id,
+        );
+        assert_eq!(req_id, "cmpl-1");
+        assert_eq!(reasoning, "step 1");
+        assert_eq!(content, "hello world");
+        assert_eq!(usage["completion_tokens"], 5);
     }
 }

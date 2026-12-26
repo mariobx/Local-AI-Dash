@@ -1287,6 +1287,7 @@ async fn run_cli_async(base: String, cmd: CliCommand) -> Result<(), String> {
                     workspace: workspace.to_string_lossy().into_owned(),
                     tasks,
                     max_parallel: args.max_parallel,
+                    background: false,
                 }
             } else {
                 let mut batch: OrchestrateBatchRequest = serde_json::from_str(&raw)

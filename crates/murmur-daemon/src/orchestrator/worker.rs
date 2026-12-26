@@ -2,8 +2,9 @@
 
 //! Native Rust single-file and parallel-batch coding worker engine.
 //!
-//! Builds prompts, calls Murmur's loopback or CLI bridges, extracts code,
-//! runs verification, and records results.
+//! Builds prompts, calls Murmur's loopback or CLI bridges via SSE streaming with
+//! live reasoning circuit-breakers and timeouts, extracts code, runs verification,
+//! and records results.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,22 +12,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tokio::process::Command;
-use tokio::sync::Mutex;
-use tokio::time::{timeout, Duration};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Duration, timeout};
 
-use super::router::{recommend_routes, select_anti_thrash_per_node, LiveModelOffer};
+use super::router::{LiveModelOffer, recommend_routes, select_anti_thrash_per_node};
 use super::signatures::{
     extract_api_signatures, extract_code_from_response, resolve_jailed_path, resolve_workspace_root,
 };
 use crate::cli_bridge::run_cli_bridge_prompt;
-use crate::router::with_sanitized_header;
-use crate::state::{now_epoch_ms, DaemonState};
+use crate::router::{resolve_remote_node, with_sanitized_header};
+use crate::state::{DaemonState, now_epoch_ms};
 use murmur_core::{
-    CodingEvalRecord, OrchestrateAttemptSummary, OrchestrateBatchRequest,
+    CodingEvalRecord, MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_GOAL,
+    MURMUR_HDR_ORCHESTRATOR, MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_TASK,
+    MURMUR_HDR_WORKSPACE, OrchestrateAttemptSummary, OrchestrateBatchRequest,
     OrchestrateBatchResponse, OrchestrateFileRequest, OrchestrateFileResponse, RouteCandidate,
     RouteRecommendationResponse, RoutingScope, SubscriptionBridgeKind, SwarmEvent, TaskKind,
-    MURMUR_HDR_AGENT, MURMUR_HDR_ATTEMPT, MURMUR_HDR_GOAL, MURMUR_HDR_ORCHESTRATOR,
-    MURMUR_HDR_PARENT, MURMUR_HDR_REASON, MURMUR_HDR_TASK, MURMUR_HDR_WORKSPACE,
 };
 
 /// Maximum size (in bytes) for a single context or API signature file.
@@ -41,6 +42,30 @@ const VERIFY_TIMEOUT_SECS: u64 = 120;
 /// Default retries if not specified.
 const DEFAULT_RETRIES: u32 = 2;
 
+/// Default per-attempt wall-clock cap (kept under 180s MCP client timeouts).
+const DEFAULT_ATTEMPT_TIMEOUT_SECS: u64 = 150;
+const MIN_ATTEMPT_TIMEOUT_SECS: u64 = 15;
+const MAX_ATTEMPT_TIMEOUT_SECS: u64 = 600;
+
+/// Max wait for HTTP response headers / TTFT and inter-chunk SSE stalls.
+const MAX_TTFT_TIMEOUT_SECS: u64 = 90;
+const MAX_CHUNK_STALL_SECS: u64 = 45;
+
+/// Reasoning circuit-breaker thresholds when zero visible output has been emitted.
+const NO_THINK_REASONING_ABORT_CHARS: usize = 2_400;
+const THINK_BUDGET_MIN_TOKENS: u64 = 1_500;
+const CHARS_PER_TOKEN_EST: f64 = 3.6;
+
+/// Verification output caps to avoid bloating retry prompts or orchestrator context.
+const VERIFY_FAIL_HEAD_BYTES: usize = 1_024;
+const VERIFY_FAIL_TAIL_BYTES: usize = 2_048;
+const VERIFY_PASS_HEAD_BYTES: usize = 200;
+const VERIFY_PASS_TAIL_BYTES: usize = 200;
+
+/// Batch concurrency defaults.
+pub const DEFAULT_BATCH_PARALLEL: usize = 6;
+pub const MAX_BATCH_PARALLEL: usize = 16;
+
 /// Returns `true` if the URL indicates a cloud endpoint.
 fn is_cloud_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
@@ -51,12 +76,19 @@ fn is_cloud_url(url: &str) -> bool {
             || lower.contains("10.")
             || lower.contains("172.16.")
             || lower.contains("192.168.")
+            || lower.contains("100.")
         {
             return false;
         }
         return true;
     }
     false
+}
+
+/// Returns `true` for a single-GPU tunnel (e.g. Colab via trycloudflare) that should be
+/// locked 1-at-a-time like a physical GPU node rather than fanned out concurrently.
+fn is_single_gpu_tunnel_url(url: &str) -> bool {
+    url.trim().to_ascii_lowercase().contains(".trycloudflare.com")
 }
 
 /// Returns `true` if the node name corresponds to a subscription CLI bridge.
@@ -71,6 +103,31 @@ fn cli_bridge_kind(node: &str) -> Option<SubscriptionBridgeKind> {
         "codex-cli" => Some(SubscriptionBridgeKind::CodexCli),
         _ => None,
     }
+}
+
+/// UTF-8-safe head+tail truncation so error messages retain both the root cause and final summary.
+pub(crate) fn truncate_head_tail(input: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    let max_total = head_bytes.saturating_add(tail_bytes);
+    if input.len() <= max_total {
+        return input.to_string();
+    }
+    let mut head_end = head_bytes.min(input.len());
+    while head_end > 0 && !input.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = input.len().saturating_sub(tail_bytes);
+    while tail_start < input.len() && !input.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if head_end >= tail_start {
+        return input.to_string();
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    format!(
+        "{}\n... [{omitted} bytes omitted] ...\n{}",
+        &input[..head_end],
+        &input[tail_start..]
+    )
 }
 
 /// Read a file, returning its content truncated to `MAX_FILE_BYTES`.
@@ -93,13 +150,14 @@ fn read_file_capped(path: &Path) -> String {
     }
 }
 
-/// Combines online local backend models, remote/ephemeral/cloud nodes, and
-/// logged-in official CLI subscription bridges into a list of live offers.
+/// Combines online local backend models, live remote/ephemeral/cloud nodes (including runtime
+/// mutations in `effective_config()`), and logged-in official CLI subscription bridges.
 pub async fn collect_live_offers(state: &DaemonState) -> Vec<LiveModelOffer> {
     let mut offers: Vec<LiveModelOffer> = Vec::new();
+    let eff_cfg = state.effective_config();
 
     // 1. Local backends from prober snapshot
-    let local_snap = state.prober.probe_all(&state.config, false).await;
+    let local_snap = state.prober.probe_all(&eff_cfg, false).await;
     let local_backends = [
         (murmur_core::BackendKind::Ollama, "ollama"),
         (murmur_core::BackendKind::LmStudio, "lmstudio"),
@@ -128,18 +186,22 @@ pub async fn collect_live_offers(state: &DaemonState) -> Vec<LiveModelOffer> {
         }
     }
 
-    // 2. Remote / ephemeral / cloud nodes
-    let remote_nodes = state.remote_prober.probe_all(&state.config, false).await;
+    // 2. Remote / ephemeral / cloud nodes (using live effective_config so newly added or updated
+    //    runtime nodes like angjelo-3090ti and refreshed Colab URLs are always visible).
+    let remote_nodes = state.remote_prober.probe_all(&eff_cfg, false).await;
     for node in remote_nodes {
+        if !node.online {
+            continue;
+        }
         let is_cloud = is_cloud_url(&node.url);
         for m in &node.models {
             offers.push(LiveModelOffer {
                 node: node.name.clone(),
                 model: m.clone(),
-                asked_model: m.clone(),
+                asked_model: format!("{}/{m}", node.name),
                 is_cloud,
                 ephemeral: node.ephemeral,
-                loaded: node.online,
+                loaded: true,
                 bench_tok_s: None,
             });
         }
@@ -194,58 +256,77 @@ pub async fn recommend_for_state(
     )
 }
 
-/// Orchestrates a single file: builds prompt, calls model, extracts code,
-/// writes atomically, runs verification, and records the result.
+/// Orchestrates a single file synchronously (without background job tracking).
 pub async fn run_orchestrate_file(
     state: Arc<DaemonState>,
     req: OrchestrateFileRequest,
 ) -> OrchestrateFileResponse {
+    run_orchestrate_file_tracked(state, req, None).await
+}
+
+/// Orchestrates a single file, optionally updating live progress for `job_id`.
+pub async fn run_orchestrate_file_tracked(
+    state: Arc<DaemonState>,
+    req: OrchestrateFileRequest,
+    job_id: Option<String>,
+) -> OrchestrateFileResponse {
     let start = Instant::now();
+
+    let update_job = |node: &str,
+                      model: &str,
+                      attempt: u32,
+                      phase: &str,
+                      content_chars: usize,
+                      reasoning_chars: usize| {
+        if let Some(ref jid) = job_id {
+            state.orchestrate_jobs.update_progress(
+                jid,
+                node,
+                model,
+                attempt,
+                phase,
+                content_chars,
+                reasoning_chars,
+            );
+        }
+    };
+
+    update_job("", "", 0, "routing", 0, 0);
 
     let workspace_root = match resolve_workspace_root(&req.workspace) {
         Ok(p) => p,
         Err(e) => {
-            return OrchestrateFileResponse {
-                ok: false,
-                target: req.target.clone(),
-                node: String::new(),
-                model: String::new(),
-                attempts: 0,
-                attempt_1_pass: false,
-                final_pass: false,
-                lines_written: 0,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                effective_tok_s: 0.0,
-                verify_output: String::new(),
-                error: Some(e),
-                history: Vec::new(),
-            };
+            return error_file_response(req.target, start, e);
         }
     };
 
     let target_path = match resolve_jailed_path(&workspace_root, &req.target) {
         Ok(p) => p,
         Err(e) => {
-            return OrchestrateFileResponse {
-                ok: false,
-                target: req.target.clone(),
-                node: String::new(),
-                model: String::new(),
-                attempts: 0,
-                attempt_1_pass: false,
-                final_pass: false,
-                lines_written: 0,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                effective_tok_s: 0.0,
-                verify_output: String::new(),
-                error: Some(e),
-                history: Vec::new(),
-            };
+            return error_file_response(req.target, start, e);
         }
     };
 
     let policy = state.get_workspace_policy(Some(&req.workspace));
-    let routing_scope = req.routing_scope.unwrap_or(policy.routing_scope);
+    let has_explicit_pin = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+        || req
+            .node
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"));
+
+    // When a caller explicitly pins a model or node without passing `routing_scope`, widen to
+    // `All` so an explicit remote/cloud pin (e.g. `colab/...`, `nous/...`, `angjelo-3090ti/...`)
+    // is never silently dropped by a workspace's default `local_only` policy.
+    let routing_scope = req.routing_scope.unwrap_or(if has_explicit_pin {
+        RoutingScope::All
+    } else {
+        policy.routing_scope
+    });
 
     let recommendation = recommend_for_state(
         &state,
@@ -258,23 +339,77 @@ pub async fn run_orchestrate_file(
 
     let mut candidates = select_anti_thrash_per_node(&recommendation.candidates);
 
+    // If an explicit model pin matched a configured remote node whose probe cache missed or is
+    // still warming up, synthesize a direct candidate rather than falling back to bogus "default".
+    if candidates.is_empty()
+        && let Some(explicit_model) = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+    {
+        let eff_cfg = state.effective_config();
+        let eff_nodes = eff_cfg.effective_remote_nodes();
+        if let Some((rn, stripped)) = resolve_remote_node(&eff_nodes, explicit_model) {
+            candidates.push(RouteCandidate {
+                node: rn.name.clone(),
+                model: stripped.to_string(),
+                asked_model: format!("{}/{stripped}", rn.name),
+                is_cloud: is_cloud_url(&rn.url),
+                ephemeral: rn.ephemeral,
+                loaded: true,
+                prior_score: 0.5,
+                empirical_score: None,
+                blended_score: 0.5,
+                first_try_pass_rate: None,
+                final_pass_rate: None,
+                runs: 0,
+                prefer_no_think: false,
+                avg_tok_s: None,
+                route_reason: "direct remote pin".to_string(),
+            });
+        }
+    }
+
     if let Some(ref node) = req.node
-        && let Some(pos) = candidates.iter().position(|c| c.node == *node)
+        && let Some(pos) = candidates
+            .iter()
+            .position(|c| c.node.eq_ignore_ascii_case(node))
     {
         let exact = candidates.remove(pos);
         candidates.insert(0, exact);
     }
     if let Some(ref model) = req.model
-        && let Some(pos) = candidates.iter().position(|c| c.asked_model == *model)
+        && let Some(pos) = candidates.iter().position(|c| {
+            c.asked_model.eq_ignore_ascii_case(model) || c.model.eq_ignore_ascii_case(model)
+        })
     {
         let exact = candidates.remove(pos);
         candidates.insert(0, exact);
     }
 
-    let system_prompt = build_system_prompt(&req, &workspace_root);
+    if candidates.is_empty() {
+        let requested_desc = match (req.node.as_deref(), req.model.as_deref()) {
+            (Some(n), Some(m)) => format!("node='{n}', model='{m}'"),
+            (None, Some(m)) => format!("model='{m}'"),
+            (Some(n), None) => format!("node='{n}'"),
+            (None, None) => format!("routing_scope='{}'", routing_scope.as_str()),
+        };
+        return error_file_response(
+            req.target,
+            start,
+            format!("No online model matched {requested_desc}. Call list_fleet to inspect online nodes."),
+        );
+    }
+
+    let base_system_prompt = build_system_prompt(&req, &workspace_root);
     let base_user_prompt = build_user_prompt(&req, &workspace_root, &target_path);
 
     let max_attempts = (req.retries.unwrap_or(DEFAULT_RETRIES) + 1).min(MAX_ATTEMPTS);
+    let attempt_timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_ATTEMPT_TIMEOUT_SECS)
+        .clamp(MIN_ATTEMPT_TIMEOUT_SECS, MAX_ATTEMPT_TIMEOUT_SECS);
 
     let mut history: Vec<OrchestrateAttemptSummary> = Vec::new();
     let mut final_ok = false;
@@ -285,6 +420,7 @@ pub async fn run_orchestrate_file(
     let mut lines_written: usize = 0;
     let mut total_prompt_tokens: u64 = 0;
     let mut total_completion_tokens: u64 = 0;
+    let mut last_no_think = req.no_think.unwrap_or(false);
 
     let verify_cmd = req
         .verify_cmd
@@ -309,36 +445,48 @@ pub async fn run_orchestrate_file(
         )),
     );
 
-    let fallback = RouteCandidate {
-        node: "local".to_string(),
-        model: "default".to_string(),
-        asked_model: "default".to_string(),
-        is_cloud: false,
-        ephemeral: false,
-        loaded: true,
-        prior_score: 0.5,
-        empirical_score: None,
-        blended_score: 0.5,
-        first_try_pass_rate: None,
-        final_pass_rate: None,
-        runs: 0,
-        prefer_no_think: false,
-        avg_tok_s: None,
-        route_reason: "fallback".to_string(),
-    };
-
-    let mut current_user_prompt = base_user_prompt;
+    let mut current_user_prompt = base_user_prompt.clone();
+    let mut blacklisted_nodes: HashSet<String> = HashSet::new();
+    let mut blacklisted_models: HashSet<(String, String)> = HashSet::new();
+    let mut forced_no_think: HashSet<(String, String)> = HashSet::new();
+    let mut stall_counts: HashMap<(String, String), u32> = HashMap::new();
+    let mut rr_cursor: usize = 0;
 
     for attempt in 0..max_attempts {
-        let candidate = if candidates.is_empty() {
-            &fallback
+        let Some(candidate_idx) = pick_next_candidate(
+            &candidates,
+            rr_cursor,
+            &blacklisted_nodes,
+            &blacklisted_models,
+        ) else {
+            if final_error.is_none() {
+                final_error = Some("all candidate models failed or were blacklisted".to_string());
+            }
+            break;
+        };
+        rr_cursor = (candidate_idx + 1) % candidates.len();
+        let candidate = &candidates[candidate_idx];
+
+        let node = candidate.node.clone();
+        let model = candidate.asked_model.clone();
+        let model_key = (node.to_ascii_lowercase(), model.to_ascii_lowercase());
+        let effective_no_think = if forced_no_think.contains(&model_key) {
+            true
         } else {
-            &candidates[(attempt as usize) % candidates.len()]
+            req.no_think.unwrap_or(candidate.prefer_no_think)
+        };
+        last_no_think = effective_no_think;
+
+        let max_tokens = req.max_tokens.unwrap_or(4096);
+        let system_prompt = if !effective_no_think && max_tokens <= 8192 {
+            format!(
+                "{base_system_prompt}\n\nKeep internal reasoning concise (<25% of token budget) so you always emit the complete final code block."
+            )
+        } else {
+            base_system_prompt.clone()
         };
 
-        let node = &candidate.node;
-        let model = &candidate.asked_model;
-
+        update_job(&node, &model, attempt + 1, "streaming", 0, 0);
         emit_pulse(
             &state,
             &req,
@@ -352,21 +500,23 @@ pub async fn run_orchestrate_file(
         );
 
         let attempt_start = Instant::now();
-        let max_tokens = req.max_tokens.unwrap_or(4096);
-
-        let call_result = if is_cli_bridge_node(node) {
-            call_cli_bridge(node, model, &system_prompt, &current_user_prompt, &workspace_root)
+        let call_result = if is_cli_bridge_node(&node) {
+            call_cli_bridge(&node, &model, &system_prompt, &current_user_prompt, &workspace_root)
                 .await
+                .map_err(CallError::Transient)
         } else {
             call_loopback(
                 &state,
-                node,
-                model,
+                &node,
+                &model,
                 &system_prompt,
                 &current_user_prompt,
                 &req,
                 attempt,
                 max_tokens,
+                effective_no_think,
+                attempt_timeout_secs,
+                job_id.as_deref(),
             )
             .await
         };
@@ -394,8 +544,13 @@ pub async fn run_orchestrate_file(
                             error: Some(err_msg.clone()),
                         });
                         final_error = Some(err_msg);
-                        final_node = node.clone();
-                        final_model = model.clone();
+                        final_node = node;
+                        final_model = model;
+                        if !effective_no_think {
+                            forced_no_think.insert(model_key);
+                        } else {
+                            blacklisted_models.insert(model_key);
+                        }
                         continue;
                     }
                 };
@@ -414,11 +569,14 @@ pub async fn run_orchestrate_file(
                         error: Some(err_msg.clone()),
                     });
                     final_error = Some(err_msg);
-                    continue;
+                    final_node = node;
+                    final_model = model;
+                    break;
                 }
                 lines_written = code.lines().count();
 
                 let (verify_passed, verify_output) = if let Some(ref cmd) = verify_cmd {
+                    update_job(&node, &model, attempt + 1, "verifying", code.len(), 0);
                     emit_pulse(
                         &state,
                         &req,
@@ -433,9 +591,12 @@ pub async fn run_orchestrate_file(
                     (true, String::new())
                 };
 
-                final_verify_output = verify_output.clone();
-
                 if verify_passed {
+                    final_verify_output = truncate_head_tail(
+                        verify_output.trim(),
+                        VERIFY_PASS_HEAD_BYTES,
+                        VERIFY_PASS_TAIL_BYTES,
+                    );
                     history.push(OrchestrateAttemptSummary {
                         attempt: attempt + 1,
                         node: node.clone(),
@@ -451,6 +612,7 @@ pub async fn run_orchestrate_file(
                     final_ok = true;
                     final_node = node.clone();
                     final_model = model.clone();
+                    final_error = None;
                     emit_pulse(
                         &state,
                         &req,
@@ -460,7 +622,13 @@ pub async fn run_orchestrate_file(
                     break;
                 }
 
-                let err_msg = format!("verify failed: {}", verify_output.trim());
+                let capped_verify = truncate_head_tail(
+                    verify_output.trim(),
+                    VERIFY_FAIL_HEAD_BYTES,
+                    VERIFY_FAIL_TAIL_BYTES,
+                );
+                final_verify_output = capped_verify.clone();
+                let err_msg = format!("verify failed: {capped_verify}");
                 history.push(OrchestrateAttemptSummary {
                     attempt: attempt + 1,
                     node: node.clone(),
@@ -476,10 +644,11 @@ pub async fn run_orchestrate_file(
                 final_error = Some(err_msg);
                 final_node = node.clone();
                 final_model = model.clone();
-                current_user_prompt.push_str(&format!(
-                    "\n\n# Previous verification failure\n{}\nFix all reported errors.",
-                    verify_output.trim()
-                ));
+                // Replace previous verification failure instead of stacking unbounded logs.
+                current_user_prompt = format!(
+                    "{base_user_prompt}\n\n# Previous verification failure (attempt {})\n{capped_verify}\nFix all reported errors.",
+                    attempt + 1
+                );
                 emit_pulse(
                     &state,
                     &req,
@@ -487,8 +656,46 @@ pub async fn run_orchestrate_file(
                     Some(format!("verify FAIL · {} on {node}/{model}", req.target)),
                 );
             }
-            Err(e) => {
-                let err_msg = format!("call error: {e}");
+            Err(err) => {
+                let (pt, ct, err_msg) = match &err {
+                    CallError::PermanentModel { msg, .. } => {
+                        blacklisted_models.insert(model_key.clone());
+                        (0, 0, msg.clone())
+                    }
+                    CallError::NodeOffline(msg) => {
+                        blacklisted_nodes.insert(node.to_ascii_lowercase());
+                        (0, 0, msg.clone())
+                    }
+                    CallError::ReasoningBudgetExhausted {
+                        msg,
+                        prompt_tokens,
+                        completion_tokens,
+                    } => {
+                        if !effective_no_think {
+                            forced_no_think.insert(model_key.clone());
+                        } else {
+                            blacklisted_models.insert(model_key.clone());
+                        }
+                        (*prompt_tokens, *completion_tokens, msg.clone())
+                    }
+                    CallError::StallOrTimeout {
+                        msg,
+                        prompt_tokens,
+                        completion_tokens,
+                    } => {
+                        let count = stall_counts.entry(model_key.clone()).or_insert(0);
+                        *count += 1;
+                        if candidates.len() > 1 || *count >= 2 {
+                            blacklisted_models.insert(model_key.clone());
+                        }
+                        (*prompt_tokens, *completion_tokens, msg.clone())
+                    }
+                    CallError::Transient(msg) => (0, 0, msg.clone()),
+                };
+
+                total_prompt_tokens += pt;
+                total_completion_tokens += ct;
+                let summary_err = format!("call error: {err_msg}");
                 history.push(OrchestrateAttemptSummary {
                     attempt: attempt + 1,
                     node: node.clone(),
@@ -496,14 +703,14 @@ pub async fn run_orchestrate_file(
                     ok: false,
                     verify_passed: false,
                     elapsed_ms: attempt_elapsed,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    effective_tok_s: 0.0,
-                    error: Some(err_msg.clone()),
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    effective_tok_s: tok_s(ct, attempt_elapsed),
+                    error: Some(summary_err.clone()),
                 });
-                final_error = Some(err_msg);
-                final_node = node.clone();
-                final_model = model.clone();
+                final_error = Some(summary_err);
+                final_node = node;
+                final_model = model;
             }
         }
     }
@@ -515,27 +722,29 @@ pub async fn run_orchestrate_file(
         .map(|h| h.ok && h.verify_passed)
         .unwrap_or(false);
 
-    let record = CodingEvalRecord {
-        ts: now_epoch_ms().to_string(),
-        node: final_node.clone(),
-        model_id: final_model.clone(),
-        backend: if is_cli_bridge_node(&final_node) {
-            "cli_bridge".to_string()
-        } else {
-            "loopback".to_string()
-        },
-        task_type: req.task_type.as_str().to_string(),
-        no_think: req.no_think.unwrap_or(false),
-        attempts: history.len() as u32,
-        attempt_1_pass,
-        final_pass: final_ok,
-        elapsed_s: elapsed_ms as f64 / 1000.0,
-        prompt_tokens: total_prompt_tokens,
-        completion_tokens: total_completion_tokens,
-        effective_tok_s,
-        verify_cmd: verify_cmd.unwrap_or_default(),
-    };
-    state.record_coding_eval(&record);
+    if !history.is_empty() {
+        let record = CodingEvalRecord {
+            ts: now_epoch_ms().to_string(),
+            node: final_node.clone(),
+            model_id: final_model.clone(),
+            backend: if is_cli_bridge_node(&final_node) {
+                "cli_bridge".to_string()
+            } else {
+                "loopback".to_string()
+            },
+            task_type: req.task_type.as_str().to_string(),
+            no_think: last_no_think,
+            attempts: history.len() as u32,
+            attempt_1_pass,
+            final_pass: final_ok,
+            elapsed_s: elapsed_ms as f64 / 1000.0,
+            prompt_tokens: total_prompt_tokens,
+            completion_tokens: total_completion_tokens,
+            effective_tok_s,
+            verify_cmd: verify_cmd.unwrap_or_default(),
+        };
+        state.record_coding_eval(&record);
+    }
 
     OrchestrateFileResponse {
         ok: final_ok,
@@ -554,34 +763,182 @@ pub async fn run_orchestrate_file(
     }
 }
 
-/// Dispatches tasks in parallel, at most one per physical node at a time.
+fn error_file_response(target: String, start: Instant, error: String) -> OrchestrateFileResponse {
+    OrchestrateFileResponse {
+        ok: false,
+        target,
+        node: String::new(),
+        model: String::new(),
+        attempts: 0,
+        attempt_1_pass: false,
+        final_pass: false,
+        lines_written: 0,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        effective_tok_s: 0.0,
+        verify_output: String::new(),
+        error: Some(error),
+        history: Vec::new(),
+    }
+}
+
+/// Select the next non-blacklisted candidate starting at `cursor`.
+fn pick_next_candidate(
+    candidates: &[RouteCandidate],
+    cursor: usize,
+    blacklisted_nodes: &HashSet<String>,
+    blacklisted_models: &HashSet<(String, String)>,
+) -> Option<usize> {
+    let n = candidates.len();
+    for offset in 0..n {
+        let idx = (cursor + offset) % n;
+        let c = &candidates[idx];
+        let node_l = c.node.to_ascii_lowercase();
+        let model_l = c.asked_model.to_ascii_lowercase();
+        if !blacklisted_nodes.contains(&node_l) && !blacklisted_models.contains(&(node_l, model_l)) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Concurrency limiter for parallel batch orchestration:
+/// - Caps total concurrent workers via a global semaphore (`max_parallel`).
+/// - Serializes physical GPU / single-GPU tunnel nodes 1-at-a-time to prevent VRAM thrashing.
+/// - Allows concurrent calls on multi-tenant cloud APIs (`nous`, `kimi`, CLI bridges).
+pub struct BatchConcurrencyLimiter {
+    semaphore: Arc<Semaphore>,
+    node_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Map of lowercase remote node name -> `should_serialize` (true for LAN/single-GPU tunnel, false for cloud APIs).
+    remote_serialize_map: HashMap<String, bool>,
+}
+
+pub struct BatchTaskGuard {
+    _permit: OwnedSemaphorePermit,
+    _node_guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl BatchConcurrencyLimiter {
+    pub async fn from_state(state: &DaemonState, max_parallel: usize) -> Self {
+        let eff_cfg = state.effective_config();
+        let mut remote_serialize_map = HashMap::new();
+        for rn in eff_cfg.effective_remote_nodes() {
+            let serialize = !is_cloud_url(&rn.url) || is_single_gpu_tunnel_url(&rn.url);
+            remote_serialize_map.insert(rn.name.to_ascii_lowercase(), serialize);
+        }
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_parallel.clamp(1, MAX_BATCH_PARALLEL))),
+            node_locks: Mutex::new(HashMap::new()),
+            remote_serialize_map,
+        }
+    }
+
+    #[cfg(test)]
+    fn for_test(max_parallel: usize, remote_serialize_map: HashMap<String, bool>) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_parallel.clamp(1, MAX_BATCH_PARALLEL))),
+            node_locks: Mutex::new(HashMap::new()),
+            remote_serialize_map,
+        }
+    }
+
+    /// Infer which physical node lock (if any) a batch task should acquire.
+    /// Returns `None` for concurrent cloud APIs (`nous`, `kimi`, CLI bridges).
+    pub fn infer_lock_key(&self, task: &OrchestrateFileRequest) -> Option<String> {
+        let resolved_node = task
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("auto"))
+            .map(|n| n.to_ascii_lowercase())
+            .or_else(|| {
+                let model = task.model.as_deref()?.trim();
+                let (prefix, _) = model.split_once('/')?;
+                let p_lower = prefix.trim().to_ascii_lowercase();
+                if self.remote_serialize_map.contains_key(&p_lower) || is_cli_bridge_node(&p_lower)
+                {
+                    return Some(p_lower);
+                }
+                if matches!(
+                    p_lower.as_str(),
+                    "local"
+                        | "ollama"
+                        | "lmstudio"
+                        | "llama_server"
+                        | "vllm"
+                        | "sglang"
+                        | "mlx"
+                        | "unsloth"
+                        | "strata"
+                ) {
+                    return Some("local".to_string());
+                }
+                None
+            });
+
+        match resolved_node {
+            Some(ref n) if is_cli_bridge_node(n) => None,
+            Some(ref n) if n == "local" => Some("local".to_string()),
+            Some(n) => {
+                let should_serialize = self.remote_serialize_map.get(&n).copied().unwrap_or(true);
+                if should_serialize { Some(n) } else { None }
+            }
+            None => {
+                // Auto-routed cloud-only tasks don't need a local GPU mutex.
+                if task.routing_scope == Some(RoutingScope::CloudOnly) {
+                    None
+                } else {
+                    Some("local".to_string())
+                }
+            }
+        }
+    }
+
+    pub async fn acquire_for_task(&self, task: &OrchestrateFileRequest) -> BatchTaskGuard {
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .expect("batch semaphore closed");
+        let node_guard = if let Some(lock_key) = self.infer_lock_key(task) {
+            let mutex = {
+                let mut map = self.node_locks.lock().await;
+                map.entry(lock_key)
+                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                    .clone()
+            };
+            Some(mutex.lock_owned().await)
+        } else {
+            None
+        };
+        BatchTaskGuard {
+            _permit: permit,
+            _node_guard: node_guard,
+        }
+    }
+}
+
+/// Dispatches tasks in parallel across physical nodes (1 per physical GPU, concurrent cloud).
 pub async fn run_orchestrate_batch(
     state: Arc<DaemonState>,
     req: OrchestrateBatchRequest,
 ) -> OrchestrateBatchResponse {
-    let max_parallel = req.max_parallel.unwrap_or(4).clamp(1, 8);
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_parallel));
-
-    let node_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let max_parallel = req
+        .max_parallel
+        .unwrap_or(DEFAULT_BATCH_PARALLEL)
+        .clamp(1, MAX_BATCH_PARALLEL);
+    let limiter = Arc::new(BatchConcurrencyLimiter::from_state(&state, max_parallel).await);
+    let workspace_default = req.workspace.clone();
 
     let mut handles = Vec::with_capacity(req.tasks.len());
 
-    for task in req.tasks {
-        let state = state.clone();
-        let sem = semaphore.clone();
-        let locks = node_locks.clone();
+    for mut task in req.tasks {
+        if task.workspace.trim().is_empty() {
+            task.workspace = workspace_default.clone();
+        }
+        let state = Arc::clone(&state);
+        let limiter = Arc::clone(&limiter);
 
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.expect("semaphore closed");
-            let node = task.node.clone().unwrap_or_else(|| "local".to_string());
-            let node_mutex = {
-                let mut map = locks.lock().await;
-                map.entry(node)
-                    .or_insert_with(|| Arc::new(Mutex::new(())))
-                    .clone()
-            };
-            let _node_guard = node_mutex.lock().await;
+            let _guards = limiter.acquire_for_task(&task).await;
             run_orchestrate_file(state, task).await
         }));
     }
@@ -701,6 +1058,37 @@ struct ModelCallResult {
     completion_tokens: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CallError {
+    PermanentModel {
+        status: u16,
+        msg: String,
+    },
+    NodeOffline(String),
+    ReasoningBudgetExhausted {
+        msg: String,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    },
+    StallOrTimeout {
+        msg: String,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    },
+    Transient(String),
+}
+
+fn classify_http_status(status: reqwest::StatusCode, body: &str) -> CallError {
+    let code = status.as_u16();
+    let snippet = truncate_head_tail(body.trim(), 256, 256);
+    let msg = format!("loopback returned {status}: {snippet}");
+    match code {
+        401 | 403 | 404 | 422 | 429 => CallError::PermanentModel { status: code, msg },
+        502..=504 => CallError::NodeOffline(msg),
+        _ => CallError::Transient(msg),
+    }
+}
+
 /// Prefix `model` with `"{node}/"` when routing to a non-local node so Murmur's
 /// gateway dispatches to that remote/cloud node instead of returning 404.
 fn resolve_gateway_model(node: &str, model: &str) -> String {
@@ -747,68 +1135,173 @@ fn build_loopback_body(
     body
 }
 
-/// Accumulate one SSE line (`data: {...}`) into content and usage counters.
-fn accumulate_sse_line(
-    line: &str,
-    content: &mut String,
-    prompt_tokens: &mut u64,
-    completion_tokens: &mut u64,
-) {
-    let trimmed = line.trim();
-    let Some(payload) = trimmed.strip_prefix("data:") else {
-        return;
-    };
-    let payload = payload.trim();
-    if payload.is_empty() || payload == "[DONE]" {
-        return;
-    }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
-        return;
-    };
-    if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
-        if let Some(piece) = choice
-            .get("delta")
-            .and_then(|d| d.get("content"))
-            .and_then(|c| c.as_str())
-        {
-            content.push_str(piece);
-        } else if let Some(piece) = choice
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-        {
-            content.push_str(piece);
+/// Streaming accumulator tracking both visible output and reasoning tokens (structured fields +
+/// inline `<think>...</think>` blocks) so runaway reasoning loops abort before burning `max_tokens`.
+#[derive(Default)]
+struct SseStreamTracker {
+    content: String,
+    visible_content_chars: usize,
+    reasoning_chars: usize,
+    in_inline_think: bool,
+    tag_tail: String,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+}
+
+impl SseStreamTracker {
+    fn push_content_piece(&mut self, piece: &str) {
+        self.content.push_str(piece);
+        // Track inline `<think>...</think>` across chunk boundaries using a small rolling window.
+        let mut combined = String::with_capacity(self.tag_tail.len() + piece.len());
+        combined.push_str(&self.tag_tail);
+        combined.push_str(piece);
+        self.tag_tail.clear();
+
+        let lower = combined.to_ascii_lowercase();
+        let bytes = combined.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if !self.in_inline_think {
+                if let Some(rel) = lower[pos..].find("<think>") {
+                    let seg = &combined[pos..pos + rel];
+                    self.visible_content_chars += seg.chars().filter(|c| !c.is_whitespace()).count();
+                    self.in_inline_think = true;
+                    pos += rel + "<think>".len();
+                    continue;
+                }
+                // Hold trailing partial `<think` prefix across chunk boundary.
+                let hold = trailing_tag_prefix_len(&lower[pos..], "<think>");
+                let emit_end = bytes.len() - hold;
+                let seg = &combined[pos..emit_end];
+                self.visible_content_chars += seg.chars().filter(|c| !c.is_whitespace()).count();
+                if hold > 0 {
+                    self.tag_tail.push_str(&combined[emit_end..]);
+                }
+                break;
+            } else {
+                if let Some(rel) = lower[pos..].find("</think>") {
+                    self.reasoning_chars += rel;
+                    self.in_inline_think = false;
+                    pos += rel + "</think>".len();
+                    continue;
+                }
+                let hold = trailing_tag_prefix_len(&lower[pos..], "</think>");
+                let emit_end = bytes.len() - hold;
+                self.reasoning_chars += emit_end - pos;
+                if hold > 0 {
+                    self.tag_tail.push_str(&combined[emit_end..]);
+                }
+                break;
+            }
         }
     }
-    if let Some(usage) = val.get("usage") {
-        if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64())
-            && pt > 0
-        {
-            *prompt_tokens = pt;
+
+    fn accumulate_sse_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        let Some(payload) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return;
         }
-        if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64())
-            && ct > 0
-        {
-            *completion_tokens = ct;
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
+            return;
+        };
+        if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+            if let Some(delta) = choice.get("delta") {
+                if let Some(reas) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(|r| r.as_str())
+                {
+                    self.reasoning_chars += reas.len();
+                }
+                if let Some(piece) = delta.get("content").and_then(|c| c.as_str()) {
+                    self.push_content_piece(piece);
+                }
+            } else if let Some(msg) = choice.get("message") {
+                if let Some(reas) = msg
+                    .get("reasoning_content")
+                    .or_else(|| msg.get("reasoning"))
+                    .and_then(|r| r.as_str())
+                {
+                    self.reasoning_chars += reas.len();
+                }
+                if let Some(piece) = msg.get("content").and_then(|c| c.as_str()) {
+                    self.push_content_piece(piece);
+                }
+            }
+        }
+        if let Some(usage) = val.get("usage") {
+            if let Some(pt) = usage.get("prompt_tokens").and_then(|v| v.as_u64())
+                && pt > 0
+            {
+                self.prompt_tokens = pt;
+            }
+            if let Some(ct) = usage.get("completion_tokens").and_then(|v| v.as_u64())
+                && ct > 0
+            {
+                self.completion_tokens = ct;
+            }
         }
     }
+
+    fn estimated_completion_tokens(&self) -> u64 {
+        if self.completion_tokens > 0 {
+            self.completion_tokens
+        } else {
+            let total_chars = self.content.len().max(self.reasoning_chars);
+            if total_chars == 0 {
+                0
+            } else {
+                ((total_chars as f64) / CHARS_PER_TOKEN_EST).ceil() as u64
+            }
+        }
+    }
+
+    fn check_reasoning_breaker(&self, no_think: bool, max_tokens: u64) -> Option<String> {
+        if self.visible_content_chars > 0 {
+            return None;
+        }
+        let threshold_chars = if no_think {
+            NO_THINK_REASONING_ABORT_CHARS
+        } else {
+            let budget_toks = (max_tokens.saturating_mul(65) / 100).max(THINK_BUDGET_MIN_TOKENS);
+            ((budget_toks as f64) * CHARS_PER_TOKEN_EST) as usize
+        };
+        if self.reasoning_chars >= threshold_chars {
+            Some(format!(
+                "aborted runaway reasoning ({} chars reasoning, 0 chars output, no_think={no_think})",
+                self.reasoning_chars
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+fn trailing_tag_prefix_len(s: &str, tag: &str) -> usize {
+    let max_k = s.len().min(tag.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if s.ends_with(&tag[..k]) {
+            return k;
+        }
+    }
+    0
 }
 
 /// Parse a non-streaming JSON response (or fallback SSE payload) into `ModelCallResult`.
 fn parse_loopback_text_response(text: &str) -> Result<ModelCallResult, String> {
     if text.lines().any(|l| l.trim_start().starts_with("data:")) {
-        let mut content = String::new();
-        let mut prompt_tokens = 0u64;
-        let mut completion_tokens = 0u64;
+        let mut tracker = SseStreamTracker::default();
         for line in text.lines() {
-            accumulate_sse_line(line, &mut content, &mut prompt_tokens, &mut completion_tokens);
+            tracker.accumulate_sse_line(line);
         }
-        if completion_tokens == 0 && !content.is_empty() {
-            completion_tokens = ((content.len() as f64) / 3.6).ceil() as u64;
-        }
+        let completion_tokens = tracker.estimated_completion_tokens();
         return Ok(ModelCallResult {
-            content,
-            prompt_tokens,
+            content: tracker.content,
+            prompt_tokens: tracker.prompt_tokens,
             completion_tokens,
         });
     }
@@ -840,7 +1333,8 @@ fn extract_non_empty_code(raw_content: &str, markdown: bool) -> Result<String, S
     }
 }
 
-/// Call Murmur's loopback `/v1/chat/completions` endpoint.
+/// Call Murmur's loopback `/v1/chat/completions` endpoint with TTFT, inter-chunk stall,
+/// total attempt deadline, and live reasoning-runaway circuit breaking.
 #[allow(clippy::too_many_arguments)]
 async fn call_loopback(
     state: &DaemonState,
@@ -851,15 +1345,11 @@ async fn call_loopback(
     req: &OrchestrateFileRequest,
     attempt: u32,
     max_tokens: u64,
-) -> Result<ModelCallResult, String> {
-    let body = build_loopback_body(
-        node,
-        model,
-        system,
-        user,
-        max_tokens,
-        req.no_think.unwrap_or(false),
-    );
+    no_think: bool,
+    attempt_timeout_secs: u64,
+    job_id: Option<&str>,
+) -> Result<ModelCallResult, CallError> {
+    let body = build_loopback_body(node, model, system, user, max_tokens, no_think);
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", state.config.port);
     let orch_name =
@@ -918,18 +1408,34 @@ async fn call_loopback(
         );
     }
 
-    let mut resp = rb
-        .send()
-        .await
-        .map_err(|e| format!("loopback request failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(attempt_timeout_secs);
+    let ttft_wait = Duration::from_secs(MAX_TTFT_TIMEOUT_SECS.min(attempt_timeout_secs));
+    let mut resp = match timeout(ttft_wait, rb.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if e.is_connect() {
+                return Err(CallError::NodeOffline(format!(
+                    "loopback connect failed: {e}"
+                )));
+            }
+            return Err(CallError::Transient(format!("loopback request failed: {e}")));
+        }
+        Err(_) => {
+            return Err(CallError::StallOrTimeout {
+                msg: format!("TTFT timed out after {}s waiting for headers", ttft_wait.as_secs()),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            });
+        }
+    };
 
     let status = resp.status();
     if !status.is_success() {
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("failed to read loopback error body: {e}"))?;
-        return Err(format!("loopback returned {status}: {text}"));
+            .unwrap_or_else(|e| format!("failed reading error body: {e}"));
+        return Err(classify_http_status(status, &text));
     }
 
     let is_sse = resp
@@ -939,42 +1445,110 @@ async fn call_loopback(
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
     if is_sse {
-        let mut content = String::new();
-        let mut prompt_tokens = 0u64;
-        let mut completion_tokens = 0u64;
+        let mut tracker = SseStreamTracker::default();
         let mut pending: Vec<u8> = Vec::new();
+        let mut last_progress_push = Instant::now();
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("failed reading loopback SSE chunk: {e}"))?
-        {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CallError::StallOrTimeout {
+                    msg: format!("attempt exceeded {attempt_timeout_secs}s wall-clock timeout"),
+                    prompt_tokens: tracker.prompt_tokens,
+                    completion_tokens: tracker.estimated_completion_tokens(),
+                });
+            }
+            let chunk_wait = remaining.min(Duration::from_secs(
+                MAX_CHUNK_STALL_SECS.min(attempt_timeout_secs),
+            ));
+            let chunk_opt = match timeout(chunk_wait, resp.chunk()).await {
+                Ok(Ok(opt)) => opt,
+                Ok(Err(e)) => {
+                    return Err(CallError::Transient(format!(
+                        "failed reading loopback SSE chunk: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(CallError::StallOrTimeout {
+                        msg: format!(
+                            "SSE stream stalled for {}s without chunks",
+                            chunk_wait.as_secs()
+                        ),
+                        prompt_tokens: tracker.prompt_tokens,
+                        completion_tokens: tracker.estimated_completion_tokens(),
+                    });
+                }
+            };
+
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+
             pending.extend_from_slice(&chunk);
             while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line_bytes);
-                accumulate_sse_line(&line, &mut content, &mut prompt_tokens, &mut completion_tokens);
+                tracker.accumulate_sse_line(&line);
+                if let Some(reason) = tracker.check_reasoning_breaker(no_think, max_tokens) {
+                    return Err(CallError::ReasoningBudgetExhausted {
+                        msg: reason,
+                        prompt_tokens: tracker.prompt_tokens,
+                        completion_tokens: tracker.estimated_completion_tokens(),
+                    });
+                }
+            }
+
+            if let Some(jid) = job_id
+                && last_progress_push.elapsed() >= Duration::from_millis(800)
+            {
+                last_progress_push = Instant::now();
+                let phase = if tracker.visible_content_chars > 0 {
+                    "streaming"
+                } else if tracker.reasoning_chars > 0 {
+                    "thinking"
+                } else {
+                    "prefill"
+                };
+                state.orchestrate_jobs.update_progress(
+                    jid,
+                    node,
+                    model,
+                    attempt + 1,
+                    phase,
+                    tracker.visible_content_chars,
+                    tracker.reasoning_chars,
+                );
             }
         }
         if !pending.is_empty() {
             let line = String::from_utf8_lossy(&pending);
-            accumulate_sse_line(&line, &mut content, &mut prompt_tokens, &mut completion_tokens);
+            tracker.accumulate_sse_line(&line);
         }
-        if completion_tokens == 0 && !content.is_empty() {
-            completion_tokens = ((content.len() as f64) / 3.6).ceil() as u64;
-        }
+        let completion_tokens = tracker.estimated_completion_tokens();
         return Ok(ModelCallResult {
-            content,
-            prompt_tokens,
+            content: tracker.content,
+            prompt_tokens: tracker.prompt_tokens,
             completion_tokens,
         });
     }
 
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed to read loopback response body: {e}"))?;
-    parse_loopback_text_response(&text)
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let text = match timeout(remaining.max(Duration::from_secs(1)), resp.text()).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            return Err(CallError::Transient(format!(
+                "failed to read loopback response body: {e}"
+            )));
+        }
+        Err(_) => {
+            return Err(CallError::StallOrTimeout {
+                msg: format!("response body timed out after {attempt_timeout_secs}s"),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            });
+        }
+    };
+    parse_loopback_text_response(&text).map_err(CallError::Transient)
 }
 
 /// Call a logged-in subscription CLI bridge.
@@ -1100,7 +1674,11 @@ mod tests {
         assert!(!is_cloud_url("http://127.0.0.1:8080"));
         assert!(!is_cloud_url("https://localhost:8443"));
         assert!(!is_cloud_url("https://192.168.1.10:8080"));
+        assert!(!is_cloud_url("https://100.91.142.4:11434"));
         assert!(is_cloud_url("https://api.example.com/v1"));
+        assert!(is_single_gpu_tunnel_url(
+            "https://wage-aviation-python-earn.trycloudflare.com"
+        ));
     }
 
     #[test]
@@ -1155,6 +1733,51 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_limiter_infers_nodes_and_allows_cloud_concurrency() {
+        let mut remote_map = HashMap::new();
+        remote_map.insert("nyx".to_string(), true);
+        remote_map.insert("angjelo-3090ti".to_string(), true);
+        remote_map.insert("1070".to_string(), true);
+        remote_map.insert("colab".to_string(), true);
+        remote_map.insert("nous".to_string(), false);
+        remote_map.insert("kimi".to_string(), false);
+        let limiter = BatchConcurrencyLimiter::for_test(8, remote_map);
+
+        let mk = |node: Option<&str>, model: Option<&str>| OrchestrateFileRequest {
+            node: node.map(str::to_string),
+            model: model.map(str::to_string),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            limiter.infer_lock_key(&mk(None, Some("NYX/ornith"))),
+            Some("nyx".to_string())
+        );
+        assert_eq!(
+            limiter.infer_lock_key(&mk(None, Some("angjelo-3090ti/qwen3.8-27b-coder390:latest"))),
+            Some("angjelo-3090ti".to_string())
+        );
+        assert_eq!(
+            limiter.infer_lock_key(&mk(None, Some("colab/Qwen3.8-27B-Coder390"))),
+            Some("colab".to_string())
+        );
+        assert_eq!(
+            limiter.infer_lock_key(&mk(None, Some("unsloth/Ornith-1.5-35B-A3B"))),
+            Some("local".to_string())
+        );
+        // Cloud APIs run concurrently with no per-node 1-at-a-time mutex!
+        assert_eq!(
+            limiter.infer_lock_key(&mk(None, Some("nous/~anthropic/claude-haiku-latest"))),
+            None
+        );
+        assert_eq!(
+            limiter.infer_lock_key(&mk(None, Some("kimi/k3.2-flash"))),
+            None
+        );
+        assert_eq!(limiter.infer_lock_key(&mk(Some("claude-cli"), None)), None);
+    }
+
+    #[test]
     fn test_resolve_gateway_model_prefixing() {
         assert_eq!(
             resolve_gateway_model("nous", "deepseek/deepseek-v4-flash"),
@@ -1184,6 +1807,7 @@ mod tests {
             build_loopback_body("nous", "deepseek/deepseek-v4-flash", "sys", "usr", 512, true);
         assert_eq!(with_no_think["model"], "nous/deepseek/deepseek-v4-flash");
         assert_eq!(with_no_think["stream"], true);
+        assert_eq!(with_no_think["no_think"], true);
         assert_eq!(
             with_no_think["chat_template_kwargs"]["enable_thinking"],
             false
@@ -1192,6 +1816,7 @@ mod tests {
         let with_think = build_loopback_body("local", "qwen3-coder", "sys", "usr", 512, false);
         assert_eq!(with_think["model"], "qwen3-coder");
         assert_eq!(with_think["stream"], true);
+        assert_eq!(with_think["no_think"], false);
         assert!(with_think.get("chat_template_kwargs").is_none());
     }
 
@@ -1214,6 +1839,71 @@ mod tests {
         assert_eq!(parsed_json.content, "plain json");
         assert_eq!(parsed_json.prompt_tokens, 10);
         assert_eq!(parsed_json.completion_tokens, 3);
+    }
+
+    #[test]
+    fn test_sse_reasoning_circuit_breaker_structured_and_inline() {
+        // 1. Structured delta.reasoning_content runaway under no_think=true aborts at 2400 chars
+        let mut t = SseStreamTracker::default();
+        let big = "r".repeat(2500);
+        t.accumulate_sse_line(&format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{big}\"}}}}]}}"
+        ));
+        assert_eq!(t.visible_content_chars, 0);
+        assert!(t.check_reasoning_breaker(true, 4096).is_some());
+
+        // 2. Once visible output begins, breaker does NOT fire
+        t.accumulate_sse_line(r#"data: {"choices":[{"delta":{"content":"fn main() {}"}}]}"#);
+        assert!(t.visible_content_chars > 0);
+        assert!(t.check_reasoning_breaker(true, 4096).is_none());
+
+        // 3. Inline <think> split across chunks tracks reasoning vs visible output accurately
+        let mut t2 = SseStreamTracker::default();
+        t2.push_content_piece("<thi");
+        t2.push_content_piece("nk>");
+        t2.push_content_piece(&"x".repeat(10_000));
+        assert_eq!(t2.visible_content_chars, 0);
+        assert!(t2.check_reasoning_breaker(false, 4096).is_some());
+        t2.push_content_piece("</thi");
+        t2.push_content_piece("nk>pub fn ok() {}");
+        assert!(t2.visible_content_chars > 0);
+        assert!(t2.check_reasoning_breaker(false, 4096).is_none());
+    }
+
+    #[test]
+    fn test_pick_next_candidate_respects_blacklists() {
+        let mk = |node: &str, model: &str| RouteCandidate {
+            node: node.to_string(),
+            model: model.to_string(),
+            asked_model: model.to_string(),
+            is_cloud: false,
+            ephemeral: false,
+            loaded: true,
+            prior_score: 0.8,
+            empirical_score: None,
+            blended_score: 0.8,
+            first_try_pass_rate: None,
+            final_pass_rate: None,
+            runs: 0,
+            prefer_no_think: false,
+            avg_tok_s: None,
+            route_reason: String::new(),
+        };
+        let cands = vec![mk("kimi", "kimi/bad"), mk("nyx", "nyx/ok")];
+        let mut bl_nodes = HashSet::new();
+        let mut bl_models = HashSet::new();
+        bl_models.insert(("kimi".to_string(), "kimi/bad".to_string()));
+        assert_eq!(pick_next_candidate(&cands, 0, &bl_nodes, &bl_models), Some(1));
+        bl_nodes.insert("nyx".to_string());
+        assert_eq!(pick_next_candidate(&cands, 0, &bl_nodes, &bl_models), None);
+    }
+
+    #[test]
+    fn test_truncate_head_tail_utf8_safe() {
+        let s = format!("{}€{}", "a".repeat(600), "b".repeat(600));
+        let out = truncate_head_tail(&s, 200, 200);
+        assert!(out.contains("bytes omitted"));
+        assert!(out.len() < 460);
     }
 
     #[test]

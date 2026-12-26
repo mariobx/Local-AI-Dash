@@ -469,13 +469,34 @@ pub(super) fn draw_core_inspector_body(
                 format!("Scope: {scope_lbl}")
             };
             ui.styled_text(&meta, TextStyle::new(10.5), TEXT_SECONDARY);
-            if pol.mode != murmur_core::OrchestratorMode::Off {
-                ui.space(6.0);
-                let target_ws = ws_opt.clone().or_else(|| {
-                    (pol.scope_key != "global").then(|| pol.scope_key.clone())
-                });
-                ui.horizontal(|ui| {
-                    ui.spacing = 6.0;
+            let target_ws = ws_opt
+                .clone()
+                .or_else(|| (pol.scope_key != "global").then(|| pol.scope_key.clone()));
+            ui.space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing = 6.0;
+                let (next_scope, scope_btn_lbl, scope_accent) = match pol.routing_scope {
+                    murmur_core::RoutingScope::All => (
+                        murmur_core::RoutingScope::LocalOnly,
+                        "Local only",
+                        TEXT_SECONDARY,
+                    ),
+                    _ => (
+                        murmur_core::RoutingScope::All,
+                        "Use all fleet",
+                        SEMANTIC_TEAL,
+                    ),
+                };
+                if swarm_compact_pill_btn(ui, scope_btn_lbl, 84.0, false, Some(scope_accent)) {
+                    *action = SwarmAction::UpdateOrchMode(
+                        murmur_core::OrchestratorModeUpdateRequest {
+                            workspace: target_ws.clone(),
+                            routing_scope: Some(next_scope),
+                            ..Default::default()
+                        },
+                    );
+                }
+                if pol.mode != murmur_core::OrchestratorMode::Off {
                     if pol.mode != murmur_core::OrchestratorMode::Triage
                         && swarm_compact_pill_btn(ui, "Triage", 62.0, false, Some(SEMANTIC_AMBER))
                     {
@@ -496,8 +517,8 @@ pub(super) fn draw_core_inspector_body(
                             },
                         );
                     }
-                });
-            }
+                }
+            });
         });
     }
 

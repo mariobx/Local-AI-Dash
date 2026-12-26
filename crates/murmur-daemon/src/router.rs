@@ -1094,6 +1094,49 @@ impl Drop for SwarmRunGuard {
     }
 }
 
+/// Translates Murmur's internal `"no_think"` flag into provider-native fields and strips
+/// non-standard keys before forwarding upstream.
+pub(crate) fn normalize_upstream_thinking_flags(
+    obj: &mut serde_json::Map<String, Value>,
+    local_target: Option<BackendKind>,
+    target_endpoint: &str,
+    target_model: &str,
+) {
+    let no_think = obj.remove("no_think").and_then(|v| v.as_bool());
+    let ep_lower = target_endpoint.to_ascii_lowercase();
+    let is_ollama = local_target == Some(BackendKind::Ollama) || ep_lower.contains(":11434");
+    let is_local_or_tunnel = local_target.is_some()
+        || ep_lower.starts_with("http://")
+        || ep_lower.contains(".trycloudflare.com");
+
+    if no_think == Some(true) {
+        if is_ollama {
+            obj.insert("think".to_string(), Value::Bool(false));
+            obj.remove("chat_template_kwargs");
+        } else if is_local_or_tunnel {
+            let kwargs = obj
+                .entry("chat_template_kwargs".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(map) = kwargs.as_object_mut() {
+                map.insert("enable_thinking".to_string(), Value::Bool(false));
+            }
+        } else {
+            // Strict proprietary cloud APIs reject `chat_template_kwargs`; keep it only for
+            // open-weight models on OpenAI-compatible gateways that honor template kwargs.
+            let m_lower = target_model.to_ascii_lowercase();
+            let is_strict_proprietary = m_lower.contains("claude")
+                || m_lower.contains("gpt-")
+                || m_lower.contains("gemini")
+                || m_lower.starts_with("o1")
+                || m_lower.starts_with("o3")
+                || m_lower.starts_with("o4");
+            if is_strict_proprietary {
+                obj.remove("chat_template_kwargs");
+            }
+        }
+    }
+}
+
 async fn proxy_openai_request(
     state: Arc<DaemonState>,
     path: &str,
@@ -1308,6 +1351,7 @@ async fn proxy_openai_request(
 
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("model".to_string(), Value::String(target_model.clone()));
+        normalize_upstream_thinking_flags(obj, local_target, &target_endpoint, &target_model);
     }
     let rewritten_body = match serde_json::to_vec(&payload) {
         Ok(b) => b,
@@ -2429,5 +2473,56 @@ mod tests {
             summarize_upstream_error(false, false, "broken pipe"),
             "broken pipe"
         );
+    }
+
+    #[test]
+    fn normalize_upstream_thinking_flags_translates_for_ollama_vllm_and_cloud() {
+        // 1. Remote Ollama (:11434) -> think: false, strips no_think & chat_template_kwargs
+        let mut ollama_body = serde_json::json!({
+            "model": "qwen3.8-27b-coder390:latest",
+            "no_think": true,
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+        normalize_upstream_thinking_flags(
+            ollama_body.as_object_mut().unwrap(),
+            None,
+            "http://100.91.142.4:11434/v1/chat/completions",
+            "qwen3.8-27b-coder390:latest",
+        );
+        assert!(ollama_body.get("no_think").is_none());
+        assert!(ollama_body.get("chat_template_kwargs").is_none());
+        assert_eq!(ollama_body["think"], false);
+
+        // 2. Colab trycloudflare vLLM -> strips no_think, preserves chat_template_kwargs
+        let mut colab_body = serde_json::json!({
+            "model": "Qwen3.8-27B-Coder390",
+            "no_think": true
+        });
+        normalize_upstream_thinking_flags(
+            colab_body.as_object_mut().unwrap(),
+            None,
+            "https://example.trycloudflare.com/v1/chat/completions",
+            "Qwen3.8-27B-Coder390",
+        );
+        assert!(colab_body.get("no_think").is_none());
+        assert_eq!(
+            colab_body["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+
+        // 3. Strict cloud Anthropic via aggregator -> strips both no_think and chat_template_kwargs
+        let mut cloud_body = serde_json::json!({
+            "model": "~anthropic/claude-haiku-latest",
+            "no_think": true,
+            "chat_template_kwargs": { "enable_thinking": false }
+        });
+        normalize_upstream_thinking_flags(
+            cloud_body.as_object_mut().unwrap(),
+            None,
+            "https://inference-api.nousresearch.com/v1/chat/completions",
+            "~anthropic/claude-haiku-latest",
+        );
+        assert!(cloud_body.get("no_think").is_none());
+        assert!(cloud_body.get("chat_template_kwargs").is_none());
     }
 }

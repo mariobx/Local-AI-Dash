@@ -3666,8 +3666,8 @@ pub(super) fn draw_live_fleet_dock(
     let name_st = TextStyle::new(9.2).weight(Weight::Semibold).mono();
     let meta_st = TextStyle::new(8.8).weight(Weight::Medium).mono();
     let chip_h = 22.0;
-    let chip_gap = 6.0;
-    let dock_pad_x = 10.0;
+    let chip_gap = if entries.len() > 5 { 4.5 } else { 6.0 };
+    let dock_pad_x = if entries.len() > 5 { 7.0 } else { 10.0 };
 
     // Pre-measure every pill so the dock hugs its exact content width without clipping
     struct MeasuredChip {
@@ -3676,11 +3676,13 @@ pub(super) fn draw_live_fleet_dock(
         meta_text: String,
         width: f32,
     }
+    let total_entries = entries.len();
     let mut visible: Vec<MeasuredChip> = Vec::new();
     let mut total_chips_w = 0.0_f32;
     let avail_inner_w = (max_dock_w - dock_pad_x * 2.0).max(0.0);
+    let overflow_badge_reserve = 38.0_f32;
 
-    for entry in entries {
+    for (idx, entry) in entries.into_iter().enumerate() {
         let meta_text = if entry.active_threads > 1 && entry.live_tps >= 1.0 {
             format!("{}× {}", entry.active_threads, format_compact_tps(entry.live_tps))
         } else if entry.active_threads > 1 {
@@ -3712,13 +3714,19 @@ pub(super) fn draw_live_fleet_dock(
         let nw = ctx.text.layout(&entry.display_name, &name_st).size.x;
         let mw = ctx.text.layout(&meta_text, &meta_st).size.x;
         let logo_extra = if brand_img.is_some() { 15.0 } else { 0.0 };
-        let w = (19.0 + logo_extra + nw + 6.0 + mw + 10.0).clamp(68.0, 200.0);
+        let w = (17.0 + logo_extra + nw + 5.0 + mw + 8.0).clamp(64.0, 200.0);
         let next_w = if visible.is_empty() {
             w
         } else {
             total_chips_w + chip_gap + w
         };
-        if next_w > avail_inner_w {
+        let more_after = idx + 1 < total_entries;
+        let needed_w = if more_after {
+            next_w + chip_gap + overflow_badge_reserve
+        } else {
+            next_w
+        };
+        if !visible.is_empty() && needed_w > avail_inner_w {
             break;
         }
         total_chips_w = next_w;
@@ -3734,7 +3742,19 @@ pub(super) fn draw_live_fleet_dock(
         return None;
     }
 
-    let dock_w = (total_chips_w + dock_pad_x * 2.0).min(max_dock_w);
+    let hidden_count = total_entries.saturating_sub(visible.len());
+    let overflow_label = (hidden_count > 0).then(|| format!("+{hidden_count}"));
+    let overflow_w = overflow_label
+        .as_deref()
+        .map(|lbl| (ctx.text.layout(lbl, &meta_st).size.x + 14.0).max(28.0))
+        .unwrap_or(0.0);
+    let content_w = if overflow_w > 0.0 {
+        total_chips_w + chip_gap + overflow_w
+    } else {
+        total_chips_w
+    };
+
+    let dock_w = (content_w + dock_pad_x * 2.0).min(max_dock_w);
     let dock_h = 32.0;
     let dock_x = (area.min.x + (usable_w - dock_w) * 0.5)
         .clamp(area.min.x + 28.0, (area.max.x - 28.0 - dock_w).max(area.min.x + 28.0));
@@ -3888,6 +3908,15 @@ pub(super) fn draw_live_fleet_dock(
                 );
 
                 x += chip.width + chip_gap;
+            }
+
+            if let Some(ref lbl) = overflow_label {
+                let r = Rect::from_min_size(vec2(x, row_y), vec2(overflow_w, chip_h));
+                let lay = ui.layout_text(lbl, &meta_st);
+                let mut p = ui.painter();
+                p.fill(r, Corner::Capsule, BG_BLACK.alpha(0.62));
+                p.stroke(r, Corner::Capsule, 1.0, BORDER);
+                p.text_centered(r, &lay, TEXT_SECONDARY, 1.0);
             }
         });
 

@@ -1387,6 +1387,7 @@ pub struct DaemonState {
     external_subagents: Mutex<HashMap<String, ExternalSubagentEntry>>,
     tasks_global_paused: AtomicBool,
     external_tasks: Mutex<HashMap<String, ScheduledTaskRecord>>,
+    pub orchestrate_jobs: Arc<crate::orchestrator::jobs::OrchestrateJobRegistry>,
     next_request_seq: AtomicU64,
 }
 
@@ -1511,6 +1512,7 @@ impl DaemonState {
             external_subagents: Mutex::new(HashMap::new()),
             tasks_global_paused: AtomicBool::new(false),
             external_tasks: Mutex::new(initial_external_tasks),
+            orchestrate_jobs: Arc::new(crate::orchestrator::jobs::OrchestrateJobRegistry::new()),
             next_request_seq: AtomicU64::new(1),
         }
     }

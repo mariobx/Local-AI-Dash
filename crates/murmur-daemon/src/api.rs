@@ -94,6 +94,15 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/orchestrator/route", get(route_orchestrator_handler))
         .route("/api/v1/orchestrator/run", post(run_orchestrate_file_handler))
         .route("/api/v1/orchestrator/batch", post(run_orchestrate_batch_handler))
+        .route("/api/v1/orchestrator/jobs", get(list_orchestrate_jobs_handler))
+        .route(
+            "/api/v1/orchestrator/jobs/wait",
+            post(wait_orchestrate_jobs_handler),
+        )
+        .route(
+            "/api/v1/orchestrator/jobs/{id}/cancel",
+            post(cancel_orchestrate_job_handler),
+        )
         .route(
             "/api/v1/orchestrator/profiles",
             get(list_orch_profiles_handler).post(upsert_orch_profile_handler),
@@ -1954,6 +1963,20 @@ async fn run_orchestrate_file_handler(
     if let Err(resp) = ensure_local_admin_request(peer, &headers) {
         return resp;
     }
+    if req.background {
+        let target = req.target.clone();
+        let job_id = state.orchestrate_jobs.spawn_file_job(Arc::clone(&state), req);
+        let resp = murmur_core::OrchestrateSpawnResponse {
+            ok: true,
+            background: true,
+            job_id: Some(job_id.clone()),
+            job_ids: vec![job_id],
+            target: Some(target),
+            count: 1,
+            hint: "POST /api/v1/orchestrator/jobs/wait to await completion.".to_string(),
+        };
+        return (StatusCode::ACCEPTED, Json(resp)).into_response();
+    }
     let resp = crate::orchestrator::worker::run_orchestrate_file(state, req).await;
     let status = if resp.ok {
         StatusCode::OK
@@ -1972,8 +1995,76 @@ async fn run_orchestrate_batch_handler(
     if let Err(resp) = ensure_local_admin_request(peer, &headers) {
         return resp;
     }
+    if req.background {
+        let job_ids = state
+            .orchestrate_jobs
+            .spawn_batch_jobs(Arc::clone(&state), req)
+            .await;
+        let count = job_ids.len();
+        let resp = murmur_core::OrchestrateSpawnResponse {
+            ok: true,
+            background: true,
+            job_id: None,
+            job_ids,
+            target: None,
+            count,
+            hint: "POST /api/v1/orchestrator/jobs/wait to await completions.".to_string(),
+        };
+        return (StatusCode::ACCEPTED, Json(resp)).into_response();
+    }
     let resp = crate::orchestrator::worker::run_orchestrate_batch(state, req).await;
     Json(resp).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OrchestrateJobsWaitBody {
+    job_ids: Vec<String>,
+    wait_mode: Option<String>,
+    timeout_secs: Option<u64>,
+}
+
+async fn list_orchestrate_jobs_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    Json(state.orchestrate_jobs.list()).into_response()
+}
+
+async fn wait_orchestrate_jobs_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Json(body): Json<OrchestrateJobsWaitBody>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    let wait_all = body
+        .wait_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("all"));
+    let resp = state
+        .orchestrate_jobs
+        .wait(&body.job_ids, wait_all, body.timeout_secs)
+        .await;
+    Json(resp).into_response()
+}
+
+async fn cancel_orchestrate_job_handler(
+    State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+    Json(state.orchestrate_jobs.cancel(&[id])).into_response()
 }
 
 async fn list_orch_profiles_handler(State(state): State<Arc<DaemonState>>) -> Response {
