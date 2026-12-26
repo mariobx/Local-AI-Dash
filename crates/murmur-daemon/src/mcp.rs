@@ -6,7 +6,7 @@ use axum::{
     Json,
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use futures_util::future::join_all;
 use murmur_core::{
@@ -19,6 +19,7 @@ use murmur_core::{
 };
 use serde_json::{Value, json};
 
+use crate::api::{OptionalPeerAddr, ensure_no_cross_origin};
 use crate::state::{DaemonState, now_epoch_ms};
 
 /// Returns the four MCP tool definitions with JSON Schema `inputSchema`.
@@ -310,12 +311,32 @@ pub async fn mcp_get_handler(State(state): State<Arc<DaemonState>>) -> impl Into
     (StatusCode::OK, Json(body))
 }
 
+/// Tools that callers on other machines may use when the daemon listens beyond loopback.
+///
+/// Every other tool can run shell commands, write files, or change daemon settings, so it is
+/// limited to loopback like its REST counterpart. This is an allowlist so that new tools are
+/// local-only until someone decides otherwise.
+const REMOTE_SAFE_TOOLS: &[&str] = &[
+    "list_fleet",
+    "delegate",
+    "delegate_parallel",
+    "report_status",
+    "route_task",
+];
+
 /// POST /mcp — JSON-RPC 2.0 MCP handler.
-pub async fn mcp_post_handler(
+///
+/// Rejects cross-origin browser requests, and limits non-loopback peers to
+/// [`REMOTE_SAFE_TOOLS`].
+pub(crate) async fn mcp_post_handler(
     State(state): State<Arc<DaemonState>>,
+    peer: OptionalPeerAddr,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> impl IntoResponse {
+) -> Response {
+    if let Err(resp) = ensure_no_cross_origin(&headers) {
+        return resp;
+    }
     let id = body.get("id").cloned();
     let method = body["method"].as_str().unwrap_or("").to_string();
     let params = body
@@ -331,7 +352,7 @@ pub async fn mcp_post_handler(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    match method.as_str() {
+    let (status, reply) = match method.as_str() {
         "initialize" => {
             let raw_client = params
                 .get("clientInfo")
@@ -373,6 +394,13 @@ pub async fn mcp_post_handler(
                 .unwrap_or_else(|| json!({}));
 
             let tool_res = match tool_name {
+                name if peer.is_remote() && !REMOTE_SAFE_TOOLS.contains(&name) => json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": format!("Tool '{name}' is restricted to loopback (127.0.0.1 / ::1)")
+                    }]
+                }),
                 "list_fleet" => handle_list_fleet(&state, &args).await,
                 "delegate" => wrap_tool_json(handle_delegate(&state, &args).await),
                 "delegate_parallel" => wrap_tool_json(handle_delegate_parallel(&state, &args).await),
@@ -402,7 +430,8 @@ pub async fn mcp_post_handler(
             });
             (StatusCode::OK, Json(jsonrpc_error(id, err)))
         }
-    }
+    };
+    (status, reply).into_response()
 }
 
 fn wrap_tool_json(val: Value) -> Value {

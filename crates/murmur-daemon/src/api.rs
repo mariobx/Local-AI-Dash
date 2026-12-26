@@ -114,7 +114,7 @@ pub fn router() -> Router<Arc<DaemonState>> {
 
 /// Extractor that yields `Some(SocketAddr)` under `into_make_service_with_connect_info`
 /// and `None` in in-memory unit tests using `tower::ServiceExt::oneshot`.
-struct OptionalPeerAddr(Option<SocketAddr>);
+pub(crate) struct OptionalPeerAddr(Option<SocketAddr>);
 
 impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerAddr {
     type Rejection = std::convert::Infallible;
@@ -128,6 +128,45 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerAddr {
     }
 }
 
+impl OptionalPeerAddr {
+    /// `true` when the request is known to come from another machine.
+    pub(crate) fn is_remote(&self) -> bool {
+        self.0.is_some_and(|addr| !addr.ip().is_loopback())
+    }
+}
+
+/// Returns `true` only when `origin` is `http://` on exactly `localhost`, `127.0.0.1`, or
+/// `[::1]` (any port). The host is parsed rather than prefix-matched so that lookalikes such
+/// as `http://localhost.example.com` are rejected.
+fn is_loopback_origin(origin: &str) -> bool {
+    reqwest::Url::parse(origin.trim()).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
+}
+
+/// Rejects browser requests sent by a page on any non-loopback origin. Requests without an
+/// `Origin` header (CLI tools, MCP clients, hooks) are allowed.
+pub(crate) fn ensure_no_cross_origin(headers: &HeaderMap) -> Result<(), Response> {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let allowed = origin
+        .to_str()
+        .is_ok_and(|o| o.trim().is_empty() || is_loopback_origin(o));
+    if allowed {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "cross-origin browser requests are not permitted on local admin endpoints"
+        })),
+    )
+        .into_response())
+}
+
 /// Security guard for sensitive local-host admin mutations (`secrets`, `onboarding`,
 /// `providers/test`): blocks non-loopback peers (even when `host = "0.0.0.0"`) AND rejects
 /// cross-origin browser `Origin` headers (CSRF / DNS-rebinding protection).
@@ -135,9 +174,7 @@ fn ensure_local_admin_request(
     peer: OptionalPeerAddr,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
-    if let Some(addr) = peer.0
-        && !addr.ip().is_loopback()
-    {
+    if peer.is_remote() {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -147,23 +184,7 @@ fn ensure_local_admin_request(
         )
             .into_response());
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let lower = origin.trim().to_ascii_lowercase();
-        let allowed = lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("http://localhost")
-            || lower.starts_with("http://[::1]");
-        if !lower.is_empty() && !allowed {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "ok": false,
-                    "error": "cross-origin browser requests are not permitted on local admin endpoints"
-                })),
-            )
-                .into_response());
-        }
-    }
-    Ok(())
+    ensure_no_cross_origin(headers)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2219,4 +2240,48 @@ async fn delete_task_handler(
         },
     })
     .into_response()
+}
+
+#[cfg(test)]
+mod origin_guard_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn check(origin: &[u8]) -> bool {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ORIGIN, HeaderValue::from_bytes(origin).unwrap());
+        ensure_no_cross_origin(&headers).is_ok()
+    }
+
+    #[test]
+    fn loopback_origins_and_missing_origin_are_allowed() {
+        assert!(ensure_no_cross_origin(&HeaderMap::new()).is_ok());
+        for origin in [
+            "http://localhost",
+            "http://localhost:3000",
+            "HTTP://LOCALHOST:3000",
+            "http://127.0.0.1:11435",
+            "http://[::1]:11435",
+        ] {
+            assert!(check(origin.as_bytes()), "should allow {origin}");
+        }
+    }
+
+    #[test]
+    fn foreign_lookalike_and_malformed_origins_are_rejected() {
+        for origin in [
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "http://localhostevil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost@evil.example",
+            "http://[::1].evil.example",
+            "http://192.168.1.10:11435",
+            "null",
+            "localhost",
+        ] {
+            assert!(!check(origin.as_bytes()), "should reject {origin}");
+        }
+        assert!(!check(b"http://localhost\xff"));
+    }
 }

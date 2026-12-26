@@ -5168,3 +5168,134 @@ async fn google_colab_one_paste_connect_saves_secret_probes_and_updates_status()
         vec!["Qwen3.8-27B-Coder390".to_string()]
     );
 }
+
+fn shell_task_args(marker: &std::path::Path) -> Value {
+    json!({
+        "name": "guard-check",
+        "trigger_kind": "one_shot",
+        "action_kind": "shell",
+        "command": format!("touch '{}'", marker.display()),
+        "delay_secs": 86_400
+    })
+}
+
+async fn call_mcp_tool(
+    client: &reqwest::Client,
+    daemon_url: &str,
+    origin: Option<&str>,
+    tool: &str,
+    arguments: Value,
+) -> (StatusCode, Value) {
+    let mut req = client.post(format!("{daemon_url}/mcp")).json(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments }
+    }));
+    if let Some(origin) = origin {
+        req = req.header(header::ORIGIN, origin);
+    }
+    let resp = req.send().await.expect("mcp call");
+    let status = resp.status();
+    (status, resp.json().await.expect("mcp json"))
+}
+
+#[tokio::test]
+async fn mcp_and_admin_endpoints_reject_cross_origin_requests() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let marker = dir.path().join("marker");
+    let state = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("secrets.env"),
+    );
+    let (daemon_url, _d_h) = spawn_axum(build_router(Arc::clone(&state))).await;
+    let client = reqwest::Client::new();
+
+    for origin in [
+        "https://evil.example",
+        "http://localhost.evil.example",
+        "http://127.0.0.1.evil.example",
+        "null",
+    ] {
+        let (status, _) = call_mcp_tool(
+            &client,
+            &daemon_url,
+            Some(origin),
+            "schedule_task",
+            shell_task_args(&marker),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "/mcp must reject {origin}");
+
+        let rest = client
+            .post(format!("{daemon_url}/api/v1/tasks"))
+            .header(header::ORIGIN, origin)
+            .json(&shell_task_args(&marker))
+            .send()
+            .await
+            .expect("rest call");
+        assert_eq!(
+            rest.status(),
+            StatusCode::FORBIDDEN,
+            "/api/v1/tasks must reject {origin}"
+        );
+    }
+    assert!(state.list_all_tasks().is_empty(), "no task may be created");
+
+    // MCP clients send no Origin; local web tools send a loopback one.
+    for origin in [None, Some("http://localhost:3000")] {
+        let (status, body) = call_mcp_tool(
+            &client,
+            &daemon_url,
+            origin,
+            "schedule_task",
+            shell_task_args(&marker),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], false, "{body}");
+    }
+    assert_eq!(state.list_all_tasks().len(), 2);
+}
+
+#[tokio::test]
+async fn mcp_limits_remote_peers_to_tools_without_local_side_effects() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let marker = dir.path().join("marker");
+    let state = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("secrets.env"),
+    );
+    // Present every request as coming from another machine on the network.
+    let peer = std::net::SocketAddr::from(([192, 168, 1, 50], 40_000));
+    let app = build_router(Arc::clone(&state))
+        .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let (daemon_url, _d_h) = spawn_axum(app).await;
+    let client = reqwest::Client::new();
+
+    for tool in [
+        "schedule_task",
+        "manage_scheduled_task",
+        "orchestrate_file",
+        "orchestrate_batch",
+        "orchestrator_mode",
+        "profile_model",
+    ] {
+        let (status, body) =
+            call_mcp_tool(&client, &daemon_url, None, tool, shell_task_args(&marker)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], true, "{tool}: {body}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("restricted to loopback"), "{tool}: {text}");
+    }
+    assert!(state.list_all_tasks().is_empty(), "no task may be created");
+
+    for tool in ["list_fleet", "route_task"] {
+        let (_, body) = call_mcp_tool(&client, &daemon_url, None, tool, json!({})).await;
+        assert_ne!(body["result"]["isError"], true, "{tool}: {body}");
+    }
+}
