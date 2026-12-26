@@ -89,6 +89,8 @@ Murmur runs with zero configuration required. To customize bind address, engine 
 ```toml
 host = "127.0.0.1"
 port = 11435
+# Web apps on other sites that may call Murmur from a browser (localhost always can).
+allowed_origins = ["https://chat.example.com"]
 models_dir = "/path/to/models"
 secrets_env_path = "/home/you/.config/murmur/secrets.env"
 wake_lock = "on-inference"
@@ -136,6 +138,7 @@ protocol = "openai"
 - **Memory Safety:** `#![forbid(unsafe_code)]` is enforced across `murmur-core`, `murmur-daemon`, and `murmur-gui`.
 - **Safe Default Bind:** `murmurd` binds exclusively to `127.0.0.1:11435` unless explicitly configured otherwise.
 - **Loopback + CSRF Protection:** Local admin endpoints (`/api/v1/secrets`, `/api/v1/providers/test`, `/api/v1/providers/nodes`, `/api/v1/onboarding/*`) reject non-loopback peers (even if `host = "0.0.0.0"`) and block cross-origin browser `Origin` headers with `403 Forbidden`.
+- **Browser Guard:** Web pages can only use the gateway, traces, and live stream if they are served from localhost or listed in `allowed_origins`. Admin endpoints and `/mcp` accept localhost pages only. Behind a reverse proxy on the same machine, list the public origin in `allowed_origins`. CLI tools, SDKs, hooks, and peer Murmur nodes are unaffected.
 - **MCP Guard:** `/mcp` blocks cross-origin browser requests the same way. Clients on other machines can use `list_fleet`, `delegate`, `delegate_parallel`, `report_status`, and `route_task`; tools that run commands, write files, or change settings work only over loopback.
 - **Secret Isolation:** API keys saved through the GUI are written atomically to `~/.config/murmur/secrets.env` with `chmod 0600` permissions, wrapped in redacted `SecretString` types, never echoed by API endpoints, and never written to `config.toml` or logs.
 - **Non-Destructive Auto-Configure:** Optional orchestrator setup previews exact target files before writing and creates a `.murmur.bak` backup of any pre-existing file.

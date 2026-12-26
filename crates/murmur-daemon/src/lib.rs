@@ -3,6 +3,7 @@
 pub mod api;
 pub mod backends;
 pub mod benchmark;
+mod browser_guard;
 pub mod cli_bridge;
 pub mod google_auth;
 pub mod harness_connect;
@@ -21,11 +22,11 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::{get, post};
-use tower_http::cors::CorsLayer;
 
 pub use state::{DaemonState, spawn_sampler_task};
 
 pub fn build_router(state: Arc<DaemonState>) -> Router {
+    let policy = Arc::new(browser_guard::BrowserPolicy::new(&state.config.allowed_origins));
     Router::new()
         .route("/mcp", get(mcp::mcp_get_handler).post(mcp::mcp_post_handler))
         .route("/api/v1/hooks/antigravity", post(hooks::antigravity_hook))
@@ -37,6 +38,8 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/v1/hooks/generic", post(hooks::generic_hook))
         .merge(router::router())
         .merge(api::router())
-        .layer(CorsLayer::permissive())
+        .layer(browser_guard::cors_layer(Arc::clone(&policy)))
+        // Added last so it runs first, ahead of CORS and every handler.
+        .layer(axum::middleware::from_fn_with_state(policy, browser_guard::guard))
         .with_state(state)
 }
