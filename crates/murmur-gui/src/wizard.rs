@@ -9,6 +9,7 @@ use rust_glass::context::Cursor;
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 
+use crate::platform;
 use crate::brands::{BrandIconKey, BrandTextureAtlas};
 use crate::client::{ClientCommand, LiveDataState};
 use crate::theme::{
@@ -66,61 +67,13 @@ pub fn open_https_url(url: &str) -> bool {
     if !trimmed.starts_with("https://") || trimmed.contains('\n') || trimmed.contains('\r') {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(trimmed);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(trimmed);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", trimmed]);
-        c
-    };
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+    platform::open_url(trimmed)
 }
 
 /// Reads plain text from the system clipboard across Wayland, X11, macOS, and Windows.
 /// Tries `arboard` first (with `wayland-data-control` on Linux), then falls back to `wl-paste`.
 pub fn read_system_clipboard() -> Option<String> {
-    if let Ok(mut cb) = arboard::Clipboard::new()
-        && let Ok(text) = cb.get_text()
-        && !text.is_empty()
-    {
-        return Some(text);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        for (bin, args) in [
-            ("wl-paste", &["--no-newline"][..]),
-            ("xclip", &["-o", "-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--output"][..]),
-        ] {
-            if let Ok(out) = std::process::Command::new(bin)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                && out.status.success()
-                && let Ok(s) = String::from_utf8(out.stdout)
-                && !s.is_empty()
-            {
-                return Some(s);
-            }
-        }
-    }
-    None
+    platform::read_clipboard()
 }
 
 /// Formats a safe, unmistakable preview pill confirming an API key was pasted or typed

@@ -5299,3 +5299,96 @@ async fn mcp_limits_remote_peers_to_tools_without_local_side_effects() {
         assert_ne!(body["result"]["isError"], true, "{tool}: {body}");
     }
 }
+
+#[tokio::test]
+async fn browser_guard_covers_gateway_traces_and_stream() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let base = build_test_daemon(
+        closed_local_url(),
+        closed_local_url(),
+        closed_local_url(),
+        dir.path().join("secrets.env"),
+    );
+    let mut config = base.config.clone();
+    config.allowed_origins = vec!["https://chat.example.com".to_string()];
+    let store = TelemetryStore::open_in_memory().expect("sqlite");
+    let state = Arc::new(DaemonState::new(config, store, TelemetryCollector::new()));
+    let (daemon_url, _d_h) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    let get = |path: &str, name: header::HeaderName, value: &str| {
+        let req = client.get(format!("{daemon_url}{path}")).header(name, value);
+        async move { req.send().await.expect("get") }
+    };
+
+    for path in ["/v1/models", "/api/v1/traces", "/api/v1/traces/export", "/api/v1/snapshot"] {
+        let evil = get(path, header::ORIGIN, "https://evil.example").await;
+        assert_eq!(evil.status(), StatusCode::FORBIDDEN, "{path}");
+        assert!(evil.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        let rebound = get(path, header::HOST, "evil.example:11435").await;
+        assert_eq!(rebound.status(), StatusCode::FORBIDDEN, "rebinding {path}");
+
+        for origin in ["http://localhost:3000", "https://chat.example.com"] {
+            let ok = get(path, header::ORIGIN, origin).await;
+            assert_eq!(ok.status(), StatusCode::OK, "{path} from {origin}");
+            assert_eq!(ok.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+        }
+        let plain = client.get(format!("{daemon_url}{path}")).send().await.expect("get");
+        assert_eq!(plain.status(), StatusCode::OK, "{path} without Origin");
+    }
+
+    // A form or text/plain POST needs no preflight, so the request itself must be refused.
+    let prompt = client
+        .post(format!("{daemon_url}/v1/chat/completions"))
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(r#"{"model":"x","messages":[]}"#)
+        .send()
+        .await
+        .expect("post");
+    assert_eq!(prompt.status(), StatusCode::FORBIDDEN);
+
+    let preflight = |origin: &'static str| {
+        client
+            .request(reqwest::Method::OPTIONS, format!("{daemon_url}/v1/chat/completions"))
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization,content-type")
+            .send()
+    };
+    assert_eq!(
+        preflight("https://evil.example").await.expect("preflight").status(),
+        StatusCode::FORBIDDEN
+    );
+    let allowed = preflight("https://chat.example.com").await.expect("preflight");
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(
+        allowed.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+        "authorization,content-type"
+    );
+
+    // An allowed site may use the gateway but not the localhost-only tools.
+    let (status, _) = call_mcp_tool(
+        &client,
+        &daemon_url,
+        Some("https://chat.example.com"),
+        "list_fleet",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let ws_url = format!("{}/api/v1/stream", daemon_url.replacen("http", "ws", 1));
+    let connect = |origin: Option<&'static str>| {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = ws_url.as_str().into_client_request().expect("ws request");
+        if let Some(origin) = origin {
+            req.headers_mut().insert("origin", origin.parse().expect("origin"));
+        }
+        connect_async(req)
+    };
+    assert!(connect(Some("https://evil.example")).await.is_err());
+    assert!(connect(Some("https://chat.example.com")).await.is_ok());
+    assert!(connect(None).await.is_ok());
+}

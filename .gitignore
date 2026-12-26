@@ -4,3 +4,4 @@
 *.sqlite3-shm
 *.log
 .DS_Store
+crates/murmur-daemon/web-dist/

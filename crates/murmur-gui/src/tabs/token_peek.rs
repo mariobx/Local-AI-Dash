@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use rust_glass::context::Cursor;
 use rust_glass::prelude::*;

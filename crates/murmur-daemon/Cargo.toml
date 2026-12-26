@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "murmurd"
 path = "src/main.rs"
 
+[features]
+# Serves the browser build of the GUI at /app/. Run scripts/build-web.sh first.
+web-ui = []
+
 [dependencies]
 murmur-core.workspace = true
 axum.workspace = true

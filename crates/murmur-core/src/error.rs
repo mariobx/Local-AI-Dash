@@ -11,6 +11,7 @@ pub enum CoreError {
     #[error("failed to serialize TOML configuration: {0}")]
     ConfigSerialize(#[from] toml::ser::Error),
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 

@@ -138,7 +138,7 @@ impl OptionalPeerAddr {
 /// Returns `true` only when `origin` is `http://` on exactly `localhost`, `127.0.0.1`, or
 /// `[::1]` (any port). The host is parsed rather than prefix-matched so that lookalikes such
 /// as `http://localhost.example.com` are rejected.
-fn is_loopback_origin(origin: &str) -> bool {
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     reqwest::Url::parse(origin.trim()).is_ok_and(|url| {
         url.scheme() == "http"
             && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
