@@ -759,6 +759,17 @@ fn strip_dsml_tags(input: &str) -> String {
     out
 }
 
+/// Whether a line holds nothing but the name of a common language.
+fn is_language_tag(line: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "bash", "c", "cpp", "csharp", "css", "go", "html", "java", "javascript", "js", "json",
+        "jsx", "kotlin", "php", "python", "ruby", "rust", "sh", "sql", "swift", "toml", "ts",
+        "tsx", "typescript", "yaml",
+    ];
+    let line = line.trim();
+    TAGS.iter().any(|t| line.eq_ignore_ascii_case(t))
+}
+
 pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
     let mut owned = strip_dsml_tags(raw);
 
@@ -805,7 +816,8 @@ pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
     let mut best_block = String::new();
     let mut in_block = false;
     let mut current_block = String::new();
-    for line in text.lines() {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
         if line.trim_start().starts_with("```") {
             if in_block {
                 // end of block
@@ -816,6 +828,18 @@ pub fn extract_code_from_response(raw: &str, markdown: bool) -> String {
                 in_block = false;
             } else {
                 in_block = true;
+                // Small models sometimes put the language on the line below a bare fence.
+                if line.trim() == "```" && lines.peek().is_some_and(|l| is_language_tag(l)) {
+                    let mut rest = lines.clone();
+                    rest.next();
+                    // Keep it when more names follow: then it is a list, not a tag.
+                    if rest
+                        .next()
+                        .is_some_and(|l| !l.trim_start().starts_with("```") && !is_language_tag(l))
+                    {
+                        lines.next();
+                    }
+                }
                 // skip the ```lang line
                 continue;
             }
@@ -1211,6 +1235,23 @@ int add(int a, int b);
         let input = "just some text";
         let result = extract_code_from_response(input, false);
         assert_eq!(result, "just some text");
+    }
+
+    #[test]
+    fn test_extract_code_from_response_language_below_fence() {
+        let code = "def f():\n    return 1";
+        for tag in ["python", "Python", " python "] {
+            let input = format!("```\n{tag}\n{code}\n```");
+            assert_eq!(extract_code_from_response(&input, false), code);
+        }
+        // Real content stays: a lone word, a list of names, code under a tagged fence.
+        for (input, want) in [
+            ("```\npython\n```", "python"),
+            ("```\npython\nrust\n```", "python\nrust"),
+            ("```sh\npython\necho done\n```", "python\necho done"),
+        ] {
+            assert_eq!(extract_code_from_response(input, false), want);
+        }
     }
 
     #[test]
