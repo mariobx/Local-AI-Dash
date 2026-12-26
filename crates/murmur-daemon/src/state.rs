@@ -1465,6 +1465,12 @@ impl DaemonState {
                 if task.state == TaskOrbState::Killed {
                     continue;
                 }
+                // Purge any legacy persisted external shell/daemon tasks — only recurring
+                // external crons should resurrect across `murmurd` restarts.
+                if !Self::should_persist_task(&task) {
+                    let _ = guard.delete_scheduled_task(&task.id);
+                    continue;
+                }
                 // Roll recurring cron next_run_at_ms forward past restart downtime.
                 if let Some(ref expr) = task.cron_expr
                     && task.next_run_at_ms.is_none_or(|n| n <= boot_now_ms)
@@ -1640,15 +1646,14 @@ impl DaemonState {
     }
 
     /// Returns `true` for tasks that should survive `murmurd` restarts in SQLite:
-    /// all native tasks plus recurring external cron/interval tasks (never ephemeral `[CMD]` shells).
+    /// all native tasks plus recurring external cron schedules (never ephemeral `[CMD]` or
+    /// host `ext-daemon-*` shell commands whose lifetime is not tracked across restarts).
     fn should_persist_task(task: &ScheduledTaskRecord) -> bool {
         !task.is_external
             || (!task.id.starts_with("ext-cmd-")
+                && !task.id.starts_with("ext-daemon-")
                 && !task.ephemeral_oneshot
-                && matches!(
-                    task.trigger_kind,
-                    TaskTriggerKind::Cron | TaskTriggerKind::Daemon
-                ))
+                && task.trigger_kind == TaskTriggerKind::Cron)
     }
 
     /// Persists native tasks and recurring external cron/interval tasks to SQLite while keeping
@@ -3713,8 +3718,36 @@ mod tests {
                 created_at_ms: now,
                 updated_at_ms: now,
             };
+            let daemon_cmd = ScheduledTaskRecord {
+                id: "ext-daemon-arena-1".to_string(),
+                name: "Start live Arena v3 server".to_string(),
+                orchestrator: "Antigravity · FuzzerLLM".to_string(),
+                workspace: Some("/home/mario/Work/FuzzerLLM".to_string()),
+                parent_request_id: None,
+                trigger_kind: TaskTriggerKind::Daemon,
+                action_kind: murmur_core::TaskActionKind::External,
+                state: TaskOrbState::Running,
+                is_external: true,
+                ephemeral_oneshot: false,
+                cron_expr: None,
+                check_cmd: None,
+                check_match_pattern: None,
+                command: Some("arena serve".to_string()),
+                prompt: None,
+                model: None,
+                target_file: None,
+                timeout_secs: 0,
+                next_run_at_ms: None,
+                last_run_at_ms: Some(now),
+                run_count: 1,
+                last_ok: None,
+                last_output: String::new(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
             state.upsert_scheduled_task(&cron, true);
             state.upsert_scheduled_task(&cmd, true);
+            state.upsert_scheduled_task(&daemon_cmd, true);
         }
 
         // Boot 2: daemon restarts against the same SQLite DB.
@@ -3732,6 +3765,10 @@ mod tests {
         assert!(
             state2.get_task("ext-cmd-build-1").is_none(),
             "ephemeral shell [CMD] tasks must NOT resurrect after restart"
+        );
+        assert!(
+            state2.get_task("ext-daemon-arena-1").is_none(),
+            "external shell daemon tasks must NOT resurrect as stale ghosts after restart"
         );
     }
 }

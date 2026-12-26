@@ -850,6 +850,29 @@ async fn handle_report_status(state: &Arc<DaemonState>, args: &Value) -> Value {
     };
     state.record_swarm_event(pulse);
 
+    // When an orchestrator explicitly reports `idle`, reconcile any stale in-flight
+    // external shell commands (and daemon shell cards older than 5m) anchored to it
+    // without touching armed recurring crons.
+    if status.eq_ignore_ascii_case("idle") {
+        for mut task in state.list_all_tasks() {
+            if !task.is_external
+                || task.state != murmur_core::TaskOrbState::Running
+                || !task.orchestrator.eq_ignore_ascii_case(&orchestrator)
+            {
+                continue;
+            }
+            let is_cmd = task.id.starts_with("ext-cmd-");
+            let is_stale_daemon = task.id.starts_with("ext-daemon-")
+                && ts_ms.saturating_sub(task.updated_at_ms) > 300_000;
+            if is_cmd || is_stale_daemon {
+                task.state = murmur_core::TaskOrbState::Done;
+                task.last_ok = Some(true);
+                task.updated_at_ms = ts_ms;
+                state.upsert_scheduled_task(&task, false);
+            }
+        }
+    }
+
     // Emit subagent lifecycle events
     if let Some(ref event) = subagent_event {
         let sub_id = subagent_id.clone().unwrap_or_else(|| "sub-unknown".to_string());

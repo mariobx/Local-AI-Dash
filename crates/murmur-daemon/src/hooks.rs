@@ -2368,12 +2368,12 @@ fn capture_antigravity_external_task_orb(
                     })
                     .cloned()
             });
-            // Never kill an unrelated Armed recurring cron when killing a background shell task
-            // whose TaskId does not match any `ext-sched-*` ID.
+            // Never kill an unrelated Armed recurring cron when killing a background shell/daemon
+            // task whose TaskId does not match any `ext-sched-*` ID.
             let matched = exact_match.or_else(|| {
                 all.into_iter().find(|t| {
                     t.is_external
-                        && t.id.starts_with("ext-cmd-")
+                        && (t.id.starts_with("ext-cmd-") || t.id.starts_with("ext-daemon-"))
                         && t.state == TaskOrbState::Running
                         && t.orchestrator.eq_ignore_ascii_case(orchestrator)
                 })
@@ -2480,6 +2480,16 @@ fn capture_antigravity_external_task_orb(
                     task.last_ok = Some(!bg_failed);
                     task.updated_at_ms = now_ms;
                     state.upsert_scheduled_task(&task, true);
+                }
+                continue;
+            }
+            if task.id.starts_with("ext-daemon-") && task.state == TaskOrbState::Running {
+                let stale = now_ms.saturating_sub(task.updated_at_ms) > 1_800_000;
+                if stale {
+                    task.state = TaskOrbState::Done;
+                    task.last_ok = Some(true);
+                    task.updated_at_ms = now_ms;
+                    state.upsert_scheduled_task(&task, false);
                 }
                 continue;
             }
