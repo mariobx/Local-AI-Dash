@@ -182,9 +182,36 @@ pub struct GoogleCloudStatusResponse {
     pub vertex_openai_url: Option<String>,
     pub colab_notebook_url: String,
     pub colab_local_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colab_connected_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colab_models: Vec<String>,
     pub ai_studio_key_set: bool,
     pub ai_studio_key_url: String,
     pub gcloud_install_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColabConnectRequest {
+    /// Accepts a `murmur-colab://https://.../v1#KEY` link, a plain tunnel/localhost URL,
+    /// or raw copy-pasted Colab notebook cell output containing both an API key and URL.
+    pub input: String,
+    /// Optional target remote node name (defaults to `"colab"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColabConnectResponse {
+    pub ok: bool,
+    pub node: String,
+    pub url: String,
+    pub key_saved: bool,
+    pub online: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub latency_ms: f64,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

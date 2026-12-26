@@ -5076,3 +5076,95 @@ async fn multi_project_hooks_and_murmur_run_preserve_single_core_and_bounded_tas
         );
     }
 }
+
+#[tokio::test]
+async fn google_colab_one_paste_connect_saves_secret_probes_and_updates_status() {
+    // Mock authenticated Colab OpenAI endpoint requiring Bearer auth.
+    let expected_key = "ColabTestBearerKey987654";
+    let expected_auth = format!("Bearer {expected_key}");
+    let auth_header_expect = expected_auth.clone();
+    let mock_colab = Router::new().route(
+        "/v1/models",
+        get(move |headers: axum::http::HeaderMap| {
+            let want = auth_header_expect.clone();
+            async move {
+                let got = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if got == want {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "object": "list",
+                            "data": [{"id": "Qwen3.8-27B-Coder390", "object": "model"}]
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "missing or invalid api key"})),
+                    )
+                }
+            }
+        }),
+    );
+    let (colab_url, _colab_task) = spawn_axum(mock_colab).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig {
+        secrets_env_path: tmp.path().join("secrets.env"),
+        ..Default::default()
+    };
+    cfg.storage.dynamic_nodes_path = tmp.path().join("nodes.json");
+    let cfg_path = tmp.path().join("config.toml");
+    let store = TelemetryStore::open_in_memory().unwrap();
+    let state = Arc::new(
+        DaemonState::new(cfg, store, TelemetryCollector::new()).with_config_path(cfg_path.clone()),
+    );
+    let (daemon_url, _daemon_task) = spawn_axum(build_router(state)).await;
+    let client = reqwest::Client::new();
+
+    // Connect using our 1-line `murmur-colab://` URI.
+    let uri = format!("murmur-colab://{colab_url}/v1#{expected_key}");
+    let resp: murmur_core::ColabConnectResponse = client
+        .post(format!("{daemon_url}/api/v1/google/colab/connect"))
+        .json(&murmur_core::ColabConnectRequest {
+            input: uri,
+            node_name: None,
+        })
+        .send()
+        .await
+        .expect("connect colab")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(resp.ok);
+    assert!(resp.key_saved);
+    assert!(resp.online);
+    assert_eq!(resp.node, "colab");
+    assert_eq!(resp.models, vec!["Qwen3.8-27B-Coder390".to_string()]);
+    assert!(
+        !resp.message.contains(expected_key),
+        "response message must never echo raw API key"
+    );
+
+    // Verify /api/v1/google/status now reports Colab online with the live model name.
+    let status: murmur_core::GoogleCloudStatusResponse = client
+        .get(format!("{daemon_url}/api/v1/google/status"))
+        .send()
+        .await
+        .expect("google status")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    assert!(status.colab_local_online);
+    assert_eq!(
+        status.colab_models,
+        vec!["Qwen3.8-27B-Coder390".to_string()]
+    );
+}

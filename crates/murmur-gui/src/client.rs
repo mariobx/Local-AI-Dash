@@ -9,7 +9,8 @@ use futures_util::StreamExt;
 use murmur_core::{
     AutoConfigureRequest, AutoConfigureResponse, BackendKind, BenchmarkRecord,
     BenchmarkRunRequest, BenchmarkRunResponse, BenchmarksResponse, CodingEvalSummary,
-    CodingEvalsResponse, DashboardSnapshot, GoogleCloudStatusResponse, GoogleLoginResponse,
+    CodingEvalsResponse, ColabConnectRequest, ColabConnectResponse, DashboardSnapshot,
+    GoogleCloudStatusResponse, GoogleLoginResponse,
     HarnessConnectRequest, HarnessConnectResponse, HarnessStatus, HistoryBucket, HistoryResponse,
     LlmSpanSummary, LocalEngineStatus, ModelActionRequest, ModelActionResponse,
     OnboardingStatusResponse, OrchestratorModeResponse, OrchestratorModeUpdateRequest,
@@ -114,6 +115,7 @@ pub struct LiveDataState {
     /// Official Google Cloud CLI ADC + AI Studio + Colab Companion status from `/api/v1/google/status`.
     pub google_status: Option<GoogleCloudStatusResponse>,
     pub google_login_msg: Option<String>,
+    pub colab_connecting: bool,
     /// Live 5-harness detection status from `/api/v1/harnesses`.
     pub harnesses: Vec<HarnessStatus>,
     /// Official subscription CLI bridges from `/api/v1/subscriptions`.
@@ -176,6 +178,7 @@ impl Default for LiveDataState {
             auto_config_busy: false,
             google_status: None,
             google_login_msg: None,
+            colab_connecting: false,
             harnesses: Vec::new(),
             subscriptions: Vec::new(),
             orch_policies: Vec::new(),
@@ -248,6 +251,9 @@ pub enum ClientCommand {
     },
     FetchGoogleStatus,
     TriggerGoogleLogin,
+    ConnectColab {
+        input: String,
+    },
     FetchHarnesses,
     ConnectHarness(HarnessConnectRequest),
     FetchSubscriptions,
@@ -827,6 +833,46 @@ async fn trigger_google_login_task(
         Err(_) => "Daemon offline while starting Google sign-in".to_string(),
     };
     if let Ok(mut g) = state.lock() {
+        g.google_login_msg = Some(msg.clone());
+        g.status_toast = Some(msg);
+    }
+    wake_ui(&waker);
+}
+
+async fn connect_colab_task(
+    http: reqwest::Client,
+    base_url: String,
+    input: String,
+    state: Arc<Mutex<LiveDataState>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) {
+    if let Ok(mut g) = state.lock() {
+        g.colab_connecting = true;
+        g.google_login_msg = Some("Connecting Colab GPU (waiting for tunnel DNS)...".to_string());
+    }
+    wake_ui(&waker);
+
+    let req = ColabConnectRequest {
+        input,
+        node_name: None,
+    };
+    let msg = match http
+        .post(format!("{base_url}/api/v1/google/colab/connect"))
+        .timeout(Duration::from_secs(35))
+        .json(&req)
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.json::<ColabConnectResponse>().await {
+            Ok(r) => r.message,
+            Err(_) => "Updated Colab GPU endpoint".to_string(),
+        },
+        Err(_) => "Daemon offline while connecting Colab GPU".to_string(),
+    };
+
+    let _ = fetch_providers_and_onboarding_inner(&http, &base_url, &state).await;
+    if let Ok(mut g) = state.lock() {
+        g.colab_connecting = false;
         g.google_login_msg = Some(msg.clone());
         g.status_toast = Some(msg);
     }
@@ -2710,6 +2756,15 @@ async fn worker_loop(
                                         Arc::clone(&waker),
                                     ));
                                 }
+                                Some(ClientCommand::ConnectColab { input }) => {
+                                    tokio::spawn(connect_colab_task(
+                                        http.clone(),
+                                        base_url.clone(),
+                                        input,
+                                        Arc::clone(&state),
+                                        Arc::clone(&waker),
+                                    ));
+                                }
                                 Some(ClientCommand::FetchHarnesses) => {
                                     let h = http.clone();
                                     let b = base_url.clone();
@@ -2919,6 +2974,7 @@ async fn worker_loop(
                     | Some(ClientCommand::AutoConfigure { .. })
                     | Some(ClientCommand::FetchGoogleStatus)
                     | Some(ClientCommand::TriggerGoogleLogin)
+                    | Some(ClientCommand::ConnectColab { .. })
                     | Some(ClientCommand::FetchHarnesses)
                     | Some(ClientCommand::ConnectHarness(_))
                     | Some(ClientCommand::FetchSubscriptions)

@@ -610,6 +610,8 @@ fn default_google_status() -> GoogleCloudStatusResponse {
             "https://colab.research.google.com/github/mariobx/Murmur/blob/main/contrib/colab-serve.ipynb"
                 .to_string(),
         colab_local_online: false,
+        colab_connected_url: None,
+        colab_models: Vec::new(),
         ai_studio_key_set: false,
         ai_studio_key_url: "https://aistudio.google.com/apikey".to_string(),
         gcloud_install_url: "https://cloud.google.com/sdk/docs/install".to_string(),
@@ -799,31 +801,51 @@ pub(crate) fn draw_google_colab_companion_card(
 
         ui.space(6.0);
 
-        // Row 2: Official Google Colab GPU Companion Notebook + :8000 Auto-Detect
-        let wrap_row2 = avail_w < 500.0;
+        // Row 2: 1-Click Google Colab GPU Companion Notebook + Paste & Connect
+        let colab_paste_id = ui.make_id("colab_quick_connect_input");
+        let mut colab_input: String = ui.ctx.get(colab_paste_id);
+
         let colab_txt = if gs.colab_local_online {
-            "Colab :8000 ONLINE".to_string()
+            if let Some(first_model) = gs.colab_models.first() {
+                format!("Colab ONLINE · {}", truncate_chars(first_model, 22))
+            } else {
+                "Colab ONLINE".to_string()
+            }
         } else {
-            "Colab GPU (:8000 standby)".to_string()
+            "Colab GPU standby".to_string()
         };
         let colab_dot = if gs.colab_local_online {
             DOT_OK
         } else {
             SEMANTIC_AMBER
         };
-        let draw_row2_actions = |ui: &mut Ui, pending_cmds: &mut Vec<ClientCommand>| {
+        let colab_pill_w = ui
+            .layout_text(&colab_txt, &TextStyle::new(10.0).weight(Weight::Medium).mono())
+            .size
+            .x
+            + 28.0;
+        let row2_btns_w = 116.0 + 118.0 + 74.0 + 62.0 + 18.0;
+        let wrap_row2 = colab_pill_w + 6.0 + row2_btns_w > avail_w;
+        let paste_btn_lbl = if live.colab_connecting {
+            "Connecting..."
+        } else {
+            "Paste & Connect"
+        };
+        let draw_row2_actions = |ui: &mut Ui,
+                                 colab_input: &mut String,
+                                 pending_cmds: &mut Vec<ClientCommand>| {
             if wizard_button(
                 ui,
                 "Open in Colab →",
                 Some(SEMANTIC_AMBER),
-                120.0,
+                116.0,
                 true,
-                true,
+                !gs.colab_local_online,
             ) {
                 if open_https_url(&gs.colab_notebook_url) {
                     ui.ctx.toast(
                         Some(Icon::Link),
-                        "Opened Murmur Colab GPU launcher notebook",
+                        "Opened Colab notebook — click Runtime -> Run all, then Paste & Connect",
                     );
                 } else {
                     ui.ctx.copy_text(gs.colab_notebook_url.clone());
@@ -831,21 +853,35 @@ pub(crate) fn draw_google_colab_companion_card(
             }
             if wizard_button(
                 ui,
-                "Add Colab (:8000)",
+                paste_btn_lbl,
                 Some(DOT_OK),
-                122.0,
+                118.0,
+                !live.colab_connecting,
                 true,
-                gs.colab_local_online,
             ) {
-                pending_cmds.push(ClientCommand::SaveRemoteNode(RemoteNode {
-                    name: "colab".to_string(),
-                    url: "http://127.0.0.1:8000/v1".to_string(),
-                    ephemeral: true,
-                    api_key_env: None,
-                    protocol: RemoteProtocol::OpenAi,
-                }));
+                let candidate = if !colab_input.trim().is_empty() {
+                    Some(colab_input.trim().to_string())
+                } else {
+                    read_system_clipboard()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                };
+                if let Some(raw) = candidate {
+                    colab_input.clear();
+                    pending_cmds.push(ClientCommand::ConnectColab { input: raw });
+                } else {
+                    ui.ctx.toast(
+                        None,
+                        "Copy the murmur-colab:// line from Colab Cell 3 first",
+                    );
+                }
             }
-            if wizard_button(ui, "Refresh", None, 64.0, true, false) {
+            if wizard_button(ui, "Use :8000", Some(SEMANTIC_TEAL), 74.0, true, false) {
+                pending_cmds.push(ClientCommand::ConnectColab {
+                    input: "http://127.0.0.1:8000/v1".to_string(),
+                });
+            }
+            if wizard_button(ui, "Refresh", None, 62.0, true, false) {
                 pending_cmds.push(ClientCommand::FetchGoogleStatus);
             }
         };
@@ -854,15 +890,48 @@ pub(crate) fn draw_google_colab_companion_card(
             ui.space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing = 6.0;
-                draw_row2_actions(ui, pending_cmds);
+                draw_row2_actions(ui, &mut colab_input, pending_cmds);
             });
         } else {
             ui.horizontal(|ui| {
                 ui.spacing = 6.0;
                 draw_rfc_pill(ui, &colab_txt, Some(colab_dot), gs.colab_local_online);
-                draw_row2_actions(ui, pending_cmds);
+                draw_row2_actions(ui, &mut colab_input, pending_cmds);
             });
         }
+
+        ui.space(5.0);
+        ui.styled_text(
+            "In Colab: Runtime -> Run all, copy the murmur-colab:// link from Cell 3, then click Paste & Connect.",
+            TextStyle::new(10.0),
+            TEXT_MUTED,
+        );
+        ui.space(3.0);
+        // Row 3: Manual 1-paste connect box (accepts murmur-colab://, raw cell output, or plain URL)
+        let connect_btn_w = 74.0;
+        let input_w = (avail_w - connect_btn_w - 6.0).max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing = 6.0;
+            ui.add(
+                TextEdit::new(&mut colab_input)
+                    .hint("Paste murmur-colab:// link or Colab cell output (Ctrl+V)")
+                    .width(input_w),
+            );
+            let can_submit = !live.colab_connecting && !colab_input.trim().is_empty();
+            if wizard_button(
+                ui,
+                if live.colab_connecting { "..." } else { "Connect" },
+                Some(DOT_OK),
+                connect_btn_w,
+                can_submit,
+                can_submit,
+            ) {
+                let raw = colab_input.trim().to_string();
+                colab_input.clear();
+                pending_cmds.push(ClientCommand::ConnectColab { input: raw });
+            }
+        });
+        ui.ctx.set(colab_paste_id, colab_input);
 
         if let Some(ref msg) = live.google_login_msg {
             ui.space(4.0);

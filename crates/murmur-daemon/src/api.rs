@@ -84,6 +84,10 @@ pub fn router() -> Router<Arc<DaemonState>> {
         .route("/api/v1/google/status", get(google_status_handler))
         .route("/api/v1/google/login", post(google_login_handler))
         .route(
+            "/api/v1/google/colab/connect",
+            post(google_colab_connect_handler),
+        )
+        .route(
             "/api/v1/orchestrator/mode",
             get(get_orchestrator_mode_handler).post(update_orchestrator_mode_handler),
         )
@@ -591,6 +595,196 @@ async fn google_login_handler(
             install_url: None,
         });
     Json(resp).into_response()
+}
+
+/// Keeps `~/.local/state/local-orch/nodes.json` in sync if it already tracks the same node
+/// so dynamic legacy nodes never shadow a newly connected Colab tunnel URL.
+fn sync_dynamic_node_if_present(
+    path: &std::path::Path,
+    node_name: &str,
+    url: &str,
+    api_key_env: Option<&str>,
+) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(arr) = val.as_array_mut() else {
+        return;
+    };
+    let mut changed = false;
+    for entry in arr.iter_mut() {
+        if entry
+            .get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(node_name))
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("url".to_string(), serde_json::Value::String(url.to_string()));
+            if let Some(env_name) = api_key_env {
+                obj.insert(
+                    "api_key_env".to_string(),
+                    serde_json::Value::String(env_name.to_string()),
+                );
+            }
+            changed = true;
+        }
+    }
+    if changed && let Ok(pretty) = serde_json::to_string_pretty(&val) {
+        let _ = std::fs::write(path, format!("{pretty}\n"));
+    }
+}
+
+async fn google_colab_connect_handler(
+    peer: OptionalPeerAddr,
+    headers: HeaderMap,
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<murmur_core::ColabConnectRequest>,
+) -> Response {
+    if let Err(resp) = ensure_local_admin_request(peer, &headers) {
+        return resp;
+    }
+
+    let parsed = match crate::google_auth::parse_colab_connect_input(&req.input) {
+        Ok(p) => p,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(murmur_core::ColabConnectResponse {
+                    ok: false,
+                    node: "colab".to_string(),
+                    url: String::new(),
+                    key_saved: false,
+                    online: false,
+                    models: Vec::new(),
+                    latency_ms: 0.0,
+                    message: msg,
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    let node_name = req
+        .node_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && s.len() <= 64)
+        .unwrap_or("colab")
+        .to_string();
+
+    let mut key_saved = false;
+    if let Some(ref key_val) = parsed.api_key {
+        if let Err(err) = murmur_core::save_secret_env_var(
+            &state.config.secrets_env_path,
+            crate::google_auth::COLAB_API_KEY_ENV,
+            key_val,
+        ) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(murmur_core::ColabConnectResponse {
+                    ok: false,
+                    node: node_name,
+                    url: parsed.url,
+                    key_saved: false,
+                    online: false,
+                    models: Vec::new(),
+                    latency_ms: 0.0,
+                    message: format!("Could not save Colab API key: {err}"),
+                }),
+            )
+                .into_response();
+        }
+        key_saved = true;
+    }
+
+    let has_existing_key = state
+        .config
+        .resolve_env_secret(crate::google_auth::COLAB_API_KEY_ENV)
+        .is_some();
+    let api_key_env = (key_saved || has_existing_key)
+        .then(|| crate::google_auth::COLAB_API_KEY_ENV.to_string());
+
+    let node = RemoteNode {
+        name: node_name.clone(),
+        url: parsed.url.clone(),
+        ephemeral: true,
+        api_key_env: api_key_env.clone(),
+        protocol: RemoteProtocol::OpenAi,
+    };
+
+    state.upsert_remote_node(node.clone());
+    if let Some(ref cfg_path) = state.config_path {
+        let mut disk_cfg = AppConfig::load_or_default(Some(cfg_path))
+            .unwrap_or_else(|_| state.effective_config());
+        if let Some(existing) = disk_cfg
+            .remote_nodes
+            .iter_mut()
+            .find(|n| n.name.eq_ignore_ascii_case(&node.name))
+        {
+            *existing = node.clone();
+        } else {
+            disk_cfg.remote_nodes.push(node.clone());
+        }
+        if let Err(err) = disk_cfg.save(cfg_path) {
+            warn!(error = %err, "failed to persist colab node to config.toml");
+        }
+    }
+    sync_dynamic_node_if_present(
+        &state.config.storage.dynamic_nodes_path,
+        &node_name,
+        &parsed.url,
+        api_key_env.as_deref(),
+    );
+
+    state.remote_prober.invalidate().await;
+    let probe_key = parsed.api_key.as_deref().map(str::to_string).or_else(|| {
+        state
+            .config
+            .resolve_env_secret(crate::google_auth::COLAB_API_KEY_ENV)
+            .map(|s| s.expose().to_string())
+    });
+    let max_attempts = if parsed.url.contains("trycloudflare.com") {
+        4
+    } else {
+        2
+    };
+    let (online, models, latency_ms, probe_err) = crate::google_auth::probe_colab_endpoint(
+        &state.client,
+        &parsed.url,
+        probe_key.as_deref(),
+        max_attempts,
+    )
+    .await;
+    if online {
+        state.remote_prober.invalidate().await;
+    }
+
+    let message = if online {
+        if let Some(first_model) = models.first() {
+            format!("Colab online ({first_model}) in {:.0}ms", latency_ms)
+        } else {
+            format!("Colab online in {:.0}ms", latency_ms)
+        }
+    } else if let Some(err) = probe_err {
+        format!("Saved Colab endpoint, waiting for tunnel ({err}). Click Refresh in ~10s.")
+    } else {
+        "Saved Colab endpoint; click Refresh once Colab finishes booting.".to_string()
+    };
+
+    Json(murmur_core::ColabConnectResponse {
+        ok: true,
+        node: node_name,
+        url: parsed.url,
+        key_saved,
+        online,
+        models,
+        latency_ms,
+        message,
+    })
+    .into_response()
 }
 
 async fn providers_handler(State(state): State<Arc<DaemonState>>) -> Json<ProvidersResponse> {

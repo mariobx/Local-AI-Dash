@@ -26,11 +26,12 @@ pub use config::{
     WakeLockMode, load_dynamic_nodes,
 };
 pub use engines::{
-    AutoConfigureFilePreview, AutoConfigureRequest, AutoConfigureResponse, GCLOUD_ADC_ENV_MARKER,
-    GoogleCloudStatusResponse, GoogleLoginResponse, LocalEnginePreset, LocalEngineStatus,
-    OnboardingStatusResponse, ProviderTestRequest, ProviderTestResponse, SecretActionResponse,
-    SecretSaveRequest, SecretsListResponse, default_local_engine_presets, delete_secret_env_var,
-    list_secret_env_keys, save_secret_env_var, validate_env_key,
+    AutoConfigureFilePreview, AutoConfigureRequest, AutoConfigureResponse, ColabConnectRequest,
+    ColabConnectResponse, GCLOUD_ADC_ENV_MARKER, GoogleCloudStatusResponse, GoogleLoginResponse,
+    LocalEnginePreset, LocalEngineStatus, OnboardingStatusResponse, ProviderTestRequest,
+    ProviderTestResponse, SecretActionResponse, SecretSaveRequest, SecretsListResponse,
+    default_local_engine_presets, delete_secret_env_var, list_secret_env_keys,
+    save_secret_env_var, validate_env_key,
 };
 pub use error::{CoreError, CoreResult};
 pub use fit::{

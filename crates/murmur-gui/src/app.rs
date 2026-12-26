@@ -995,6 +995,9 @@ impl App for MurmurApp {
                     ClientCommand::TriggerGoogleLogin => {
                         ctx.toast(Some(Icon::Link), "Demo: official Google Cloud ADC sign-in");
                     }
+                    ClientCommand::ConnectColab { .. } => {
+                        ctx.toast(Some(Icon::Check), "Demo: connected Colab GPU endpoint");
+                    }
                     _ => {}
                 }
             }
@@ -2205,6 +2208,8 @@ Verification passed across **all 11 local models** with zero memory growth and l
                 "https://colab.research.google.com/github/mariobx/Murmur/blob/main/contrib/colab-serve.ipynb"
                     .to_string(),
             colab_local_online: true,
+            colab_connected_url: Some("https://demo-gpu.trycloudflare.com/v1".to_string()),
+            colab_models: vec!["Qwen3.8-27B-Coder390".to_string()],
             ai_studio_key_set: true,
             ai_studio_key_url: "https://aistudio.google.com/apikey".to_string(),
             gcloud_install_url: "https://cloud.google.com/sdk/docs/install".to_string(),

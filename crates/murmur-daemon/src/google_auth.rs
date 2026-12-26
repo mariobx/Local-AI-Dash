@@ -4,7 +4,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use murmur_core::{AppConfig, GCLOUD_ADC_ENV_MARKER, GoogleCloudStatusResponse, GoogleLoginResponse, SecretString};
+use murmur_core::{
+    AppConfig, GCLOUD_ADC_ENV_MARKER, GoogleCloudStatusResponse, GoogleLoginResponse, SecretString,
+};
+
+pub const COLAB_API_KEY_ENV: &str = "COLAB_VLLM_API_KEY";
 
 const GCLOUD_INSTALL_URL: &str = "https://cloud.google.com/sdk/docs/install";
 const COLAB_NOTEBOOK_URL: &str =
@@ -97,8 +101,263 @@ pub fn build_vertex_openai_url(project_id: &str, region: &str) -> String {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedColabConnect {
+    pub url: String,
+    pub api_key: Option<String>,
+}
+
+fn trim_url_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '|'
+            )
+    })
+}
+
+fn normalize_colab_v1_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = trim_url_token(raw_url);
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("Colab URL must start with http:// or https://".to_string());
+    }
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let mut base = without_query.trim_end_matches('/').to_string();
+    for suffix in ["/v1/chat/completions", "/v1/models", "/chat/completions", "/models"] {
+        if base.to_ascii_lowercase().ends_with(suffix) {
+            base.truncate(base.len() - suffix.len());
+            base = base.trim_end_matches('/').to_string();
+        }
+    }
+    if base.len() <= "https://".len() {
+        return Err("Colab URL is missing a host".to_string());
+    }
+    if !base.to_ascii_lowercase().ends_with("/v1") {
+        base.push_str("/v1");
+    }
+    Ok(base)
+}
+
+fn clean_key_candidate(raw: &str) -> Option<String> {
+    let tok = trim_url_token(raw);
+    if tok.len() >= 12
+        && tok.len() <= 256
+        && !tok.contains("://")
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'='))
+    {
+        Some(tok.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses a 1-paste Colab connection payload from any of:
+/// 1. `murmur-colab://https://<slug>.trycloudflare.com/v1#<API_KEY>`
+/// 2. Raw Colab notebook cell output containing both `API_KEY...: <key>` and a tunnel URL
+/// 3. Plain `https://<slug>.trycloudflare.com` / `http://127.0.0.1:8000` (optionally with key)
+pub fn parse_colab_connect_input(raw: &str) -> Result<ParsedColabConnect, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(
+            "Paste a murmur-colab:// link, a trycloudflare.com URL, or the Colab cell output."
+                .to_string(),
+        );
+    }
+
+    // 1. Check for our 1-line `murmur-colab://...` URI anywhere in the pasted text.
+    for token in text.split_whitespace() {
+        let cleaned = trim_url_token(token);
+        if let Some(rest) = cleaned
+            .strip_prefix("murmur-colab://")
+            .or_else(|| cleaned.strip_prefix("MURMUR-COLAB://"))
+        {
+            let (url_part, key_part) = match rest.split_once('#') {
+                Some((u, k)) => (u, clean_key_candidate(k)),
+                None => (rest, None),
+            };
+            let url = normalize_colab_v1_url(url_part)?;
+            return Ok(ParsedColabConnect {
+                url,
+                api_key: key_part,
+            });
+        }
+    }
+
+    // 2. Scan for any URL (preferring trycloudflare.com / ngrok / non-docs endpoints over cloudflare docs links).
+    let mut best_url: Option<String> = None;
+    let mut fallback_url: Option<String> = None;
+    let mut fragment_key: Option<String> = None;
+
+    for token in text.split_whitespace() {
+        let cleaned = trim_url_token(token);
+        let lower = cleaned.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            continue;
+        }
+        // Skip informational docs/terms links printed by cloudflared banners.
+        if lower.contains("cloudflare.com/")
+            || lower.contains("developers.cloudflare.com")
+            || lower.contains("github.com/quic-go")
+        {
+            continue;
+        }
+        let frag_k = cleaned
+            .split_once('#')
+            .and_then(|(_, k)| clean_key_candidate(k));
+        if let Ok(norm) = normalize_colab_v1_url(cleaned) {
+            if lower.contains("trycloudflare.com")
+                || lower.contains("ngrok")
+                || lower.contains("127.0.0.1")
+                || lower.contains("localhost")
+            {
+                best_url = Some(norm);
+                if frag_k.is_some() {
+                    fragment_key = frag_k;
+                }
+                break;
+            } else if fallback_url.is_none() {
+                fallback_url = Some(norm);
+                if frag_k.is_some() {
+                    fragment_key = frag_k;
+                }
+            }
+        }
+    }
+
+    let url = best_url.or(fallback_url).ok_or_else(|| {
+        "No Colab tunnel URL found. Copy the murmur-colab:// line or https://...trycloudflare.com URL from Cell 3."
+            .to_string()
+    })?;
+
+    // 3. Extract optional API key from `API_KEY ...: <val>`, `Bearer <val>`, or standalone token.
+    let mut api_key = fragment_key;
+    if api_key.is_none() {
+        for line in text.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("api_key") || lower.contains("api key") {
+                if let Some((_, after)) = line.rsplit_once(':')
+                    && let Some(k) = clean_key_candidate(after)
+                {
+                    api_key = Some(k);
+                    break;
+                }
+                if let Some((_, after)) = line.rsplit_once('=')
+                    && let Some(k) = clean_key_candidate(after)
+                {
+                    api_key = Some(k);
+                    break;
+                }
+            }
+            if let Some(pos) = lower.find("bearer ")
+                && let Some(first) = line[pos + 7..].split_whitespace().next()
+                && let Some(k) = clean_key_candidate(first)
+            {
+                api_key = Some(k);
+                break;
+            }
+        }
+    }
+    // Support compact two-item pastes (`<url> <key>` or `<key>\n<url>`).
+    if api_key.is_none() {
+        let non_url_tokens: Vec<&str> = text
+            .split_whitespace()
+            .filter(|t| {
+                let l = trim_url_token(t).to_ascii_lowercase();
+                !(l.starts_with("http://") || l.starts_with("https://"))
+            })
+            .collect();
+        if non_url_tokens.len() == 1 {
+            api_key = clean_key_candidate(non_url_tokens[0]);
+        }
+    }
+
+    Ok(ParsedColabConnect { url, api_key })
+}
+
+/// Probes an OpenAI-compatible Colab endpoint `/models` with automatic retry backoff
+/// to absorb newly-created `trycloudflare.com` DNS propagation delays.
+pub async fn probe_colab_endpoint(
+    http: &reqwest::Client,
+    v1_url: &str,
+    api_key: Option<&str>,
+    max_attempts: usize,
+) -> (bool, Vec<String>, f64, Option<String>) {
+    let models_url = format!("{}/models", v1_url.trim_end_matches('/'));
+    let attempts = max_attempts.max(1);
+    let mut last_err: Option<String> = None;
+    let mut last_latency = 0.0;
+
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            let wait_secs = (attempt as u64 + 1).min(4);
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+        }
+        let started = Instant::now();
+        let mut req = http
+            .get(&models_url)
+            .header(reqwest::header::USER_AGENT, crate::state::GATEWAY_USER_AGENT)
+            .timeout(Duration::from_secs(6));
+        if let Some(key) = api_key
+            && !key.trim().is_empty()
+        {
+            req = req.bearer_auth(key.trim());
+        }
+        match req.send().await {
+            Ok(resp) => {
+                last_latency = started.elapsed().as_secs_f64() * 1_000.0;
+                let code = resp.status();
+                if code.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    let models = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("data").and_then(|d| d.as_array()).map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| {
+                                        m.get("id").and_then(|id| id.as_str()).map(str::to_string)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .unwrap_or_default();
+                    return (true, models, last_latency, None);
+                }
+                if code == reqwest::StatusCode::UNAUTHORIZED
+                    || code == reqwest::StatusCode::FORBIDDEN
+                {
+                    return (
+                        false,
+                        Vec::new(),
+                        last_latency,
+                        Some(format!(
+                            "Colab endpoint rejected the API key (HTTP {}). Re-copy the murmur-colab:// line from Cell 3.",
+                            code.as_u16()
+                        )),
+                    );
+                }
+                last_err = Some(format!("HTTP {}", code.as_u16()));
+            }
+            Err(err) => {
+                last_latency = started.elapsed().as_secs_f64() * 1_000.0;
+                last_err = Some(if err.is_timeout() {
+                    "timed out waiting for tunnel".to_string()
+                } else {
+                    err.without_url().to_string()
+                });
+            }
+        }
+    }
+
+    (false, Vec::new(), last_latency, last_err)
+}
+
 /// Probes official Google Cloud CLI (`gcloud` ADC), Google AI Studio API key status,
-/// and local Google Colab GPU tunnel availability (`127.0.0.1:8000`).
+/// and Google Colab GPU availability (configured `colab` remote tunnel OR local `127.0.0.1:8000`).
 pub async fn probe_google_cloud_status(
     http: &reqwest::Client,
     config: &AppConfig,
@@ -106,12 +365,48 @@ pub async fn probe_google_cloud_status(
     let ai_studio_key_set = config.resolve_env_secret("GEMINI_API_KEY").is_some()
         || config.resolve_env_secret("GOOGLE_API_KEY").is_some();
 
-    let colab_local_online = http
-        .get("http://127.0.0.1:8000/v1/models")
-        .timeout(Duration::from_millis(900))
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success());
+    let configured_colab = config
+        .effective_remote_nodes()
+        .into_iter()
+        .find(|n| n.name.eq_ignore_ascii_case("colab"));
+
+    let (colab_local_online, colab_connected_url, colab_models) =
+        if let Some(ref node) = configured_colab {
+            let api_key = node
+                .api_key_env
+                .as_deref()
+                .and_then(|k| resolve_node_api_key(config, k))
+                .map(|s| s.expose().to_string());
+            let base = node.openai_endpoint_url("");
+            let base_v1 = base.trim_end_matches('/').to_string();
+            let (ok, models, _, _) =
+                probe_colab_endpoint(http, &base_v1, api_key.as_deref(), 1).await;
+            if ok {
+                (true, Some(node.url.clone()), models)
+            } else if !node.url.contains("127.0.0.1:8000") {
+                // Also check local :8000 SSH tunnel fallback.
+                let (loc_ok, loc_models, _, _) =
+                    probe_colab_endpoint(http, "http://127.0.0.1:8000/v1", api_key.as_deref(), 1)
+                        .await;
+                if loc_ok {
+                    (true, Some("http://127.0.0.1:8000/v1".to_string()), loc_models)
+                } else {
+                    (false, Some(node.url.clone()), Vec::new())
+                }
+            } else {
+                (false, Some(node.url.clone()), Vec::new())
+            }
+        } else {
+            let api_key = resolve_node_api_key(config, COLAB_API_KEY_ENV)
+                .map(|s| s.expose().to_string());
+            let (loc_ok, loc_models, _, _) =
+                probe_colab_endpoint(http, "http://127.0.0.1:8000/v1", api_key.as_deref(), 1).await;
+            (
+                loc_ok,
+                loc_ok.then(|| "http://127.0.0.1:8000/v1".to_string()),
+                loc_models,
+            )
+        };
 
     let gcloud_info = tokio::task::spawn_blocking(|| {
         if !is_gcloud_installed() {
@@ -148,6 +443,8 @@ pub async fn probe_google_cloud_status(
         vertex_openai_url,
         colab_notebook_url: COLAB_NOTEBOOK_URL.to_string(),
         colab_local_online,
+        colab_connected_url,
+        colab_models,
         ai_studio_key_set,
         ai_studio_key_url: AI_STUDIO_KEY_URL.to_string(),
         gcloud_install_url: GCLOUD_INSTALL_URL.to_string(),
@@ -207,5 +504,46 @@ mod tests {
             build_vertex_openai_url("my-gcp-proj", "europe-west4"),
             "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/my-gcp-proj/locations/europe-west4/endpoints/openapi"
         );
+    }
+
+    #[test]
+    fn parse_colab_connect_input_handles_uri_raw_output_and_plain_url() {
+        // 1. 1-line murmur-colab:// URI
+        let p1 = parse_colab_connect_input(
+            "murmur-colab://https://wage-aviation-python-earn.trycloudflare.com/v1#TestSecretKey123456",
+        )
+        .unwrap();
+        assert_eq!(
+            p1.url,
+            "https://wage-aviation-python-earn.trycloudflare.com/v1"
+        );
+        assert_eq!(p1.api_key.as_deref(), Some("TestSecretKey123456"));
+
+        // 2. Raw copy-pasted Colab notebook cell output with cloudflared banner links
+        let raw_cell = concat!(
+            "API_KEY (paste into Murmur Providers): DemoKeyAbc1234567890\n",
+            "2026-12-25 INF Visit https://www.cloudflare.com/website-terms/ for terms\n",
+            "2026-12-25 INF |  https://cool-gpu-demo-link.trycloudflare.com  |\n",
+        );
+        let p2 = parse_colab_connect_input(raw_cell).unwrap();
+        assert_eq!(p2.url, "https://cool-gpu-demo-link.trycloudflare.com/v1");
+        assert_eq!(p2.api_key.as_deref(), Some("DemoKeyAbc1234567890"));
+
+        // 3. Plain URL without /v1 or with /v1/models
+        let p3 = parse_colab_connect_input("http://127.0.0.1:8000/v1/models").unwrap();
+        assert_eq!(p3.url, "http://127.0.0.1:8000/v1");
+        assert_eq!(p3.api_key, None);
+
+        // 4. Two-token paste (key + url)
+        let p4 = parse_colab_connect_input(
+            "PlainTokenValue12345 https://fast-box.trycloudflare.com",
+        )
+        .unwrap();
+        assert_eq!(p4.url, "https://fast-box.trycloudflare.com/v1");
+        assert_eq!(p4.api_key.as_deref(), Some("PlainTokenValue12345"));
+
+        // 5. Rejects empty or non-HTTP input
+        assert!(parse_colab_connect_input("   ").is_err());
+        assert!(parse_colab_connect_input("file:///etc/passwd").is_err());
     }
 }
